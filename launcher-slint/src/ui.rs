@@ -1070,7 +1070,7 @@ fn wire(w: &AppWindow, l: &Arc<Launcher>) {
     w.on_host_play_here(on(host_play_here));
     w.on_saves_backup(on(|w, l| saves_with_folder(w, l, "Where to put the backup", Launcher::back_up_saves)));
     w.on_saves_restore(on(|w, l| {
-        saves_with_folder(w, l, "The \"Cross-Com saves …\" backup folder to restore", Launcher::restore_saves)
+        saves_with_folder(w, l, "A backup, a profiles folder, or one account's folder to bring in", Launcher::restore_saves)
     }));
     w.on_saves_open(on(|w, l| {
         if let Err(e) = l.open_profiles() {

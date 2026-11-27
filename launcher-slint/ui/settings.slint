@@ -606,8 +606,8 @@ export component SettingsScreen inherits Rectangle {
                         Btn { text: "Back up…"; enabled: !root.saves-busy; busy: root.saves-busy; clicked => { root.saves-backup(); } }
                     }
                     SettingRow {
-                        title: "Restore";
-                        sub: "Puts back a backup: choose its \"Cross-Com saves …\" folder. What's there now is kept first, in the launcher's folder.";
+                        title: "Restore or import";
+                        sub: "Puts back a backup (its \"Cross-Com saves …\" folder), or brings in profiles from another PC: a profiles folder, or one account's folder from it. What's there now is kept first, in the launcher's folder.";
                         Btn { text: "Restore…"; enabled: !root.saves-busy && !root.playing; clicked => { root.saves-restore(); } }
                         Btn { text: "Open folder"; clicked => { root.saves-open(); } }
                     }

@@ -207,12 +207,92 @@ pub fn use_for(root: &Path, from: &str, account: &str, backups: &Path) -> io::Re
     let target = root.join(folder);
     if target.exists() {
         fs::create_dir_all(backups)?;
-        let kept = backups.join(format!("{folder} before {}", stamp()));
+        let kept = unused(&backups.join(format!("{folder} before {}", stamp())));
         copy_dir(&target, &kept)?;
         fs::remove_dir_all(&target)?;
     }
     copy_dir(&root.join(from), &target)?;
     rename(&target, account)
+}
+
+/// What a folder chosen to import holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Import {
+    /// A profiles folder (every account's): the game's own, or the one in a Cross-Com backup or
+    /// in a copy of the game's Documents folder.
+    All(PathBuf),
+    /// One account's profiles (a folder of profile IDs), going in as `account`.
+    Account { from: PathBuf, account: String },
+    /// One profile (a folder with `profile.dat` in it), going in as `account`, in a folder
+    /// named `id`.
+    Profile { from: PathBuf, account: String, id: String },
+}
+
+/// What `dir` holds that [`import`] can bring in, if anything.
+#[must_use]
+pub fn what_is(dir: &Path) -> Option<Import> {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+    if dir.join(PROFILE_FILE).is_file() {
+        // The game's IDs are numbers: a folder renamed gets a new one.
+        let id = name(dir).filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).unwrap_or_else(new_id);
+        let from_name = fs::read(dir.join(PROFILE_FILE)).ok().as_deref().and_then(name_in);
+        let account = dir
+            .parent()
+            .and_then(name)
+            .filter(|a| folder_for(a).is_some())
+            .or(from_name.filter(|a| folder_for(a).is_some()))
+            .unwrap_or_else(|| "Imported".into());
+        return Some(Import::Profile {
+            from: dir.to_owned(),
+            account,
+            id,
+        });
+    }
+    if !profile_files(dir).is_empty() {
+        let account = name(dir).filter(|a| folder_for(a).is_some()).unwrap_or_else(|| "Imported".into());
+        return Some(Import::Account { from: dir.to_owned(), account });
+    }
+    [dir.join("profiles"), dir.to_owned()].into_iter().find(|d| !list(d).is_empty()).map(Import::All)
+}
+
+/// Whether `dir` is `root`, in it, or holds it: nothing [`import`] can bring in.
+#[must_use]
+pub fn overlaps(root: &Path, dir: &Path) -> bool {
+    let inside = |a: &Path, b: &Path| fs::canonicalize(a).ok().zip(fs::canonicalize(b).ok()).is_some_and(|(a, b)| a.starts_with(&b));
+    inside(dir, root) || inside(root, dir)
+}
+
+/// Brings `what` into `root`: every account's profiles over what's there, or one account's in
+/// place of its own. Keeping what it replaces is for the caller. The account it went in as.
+///
+/// # Errors
+/// What's chosen is in `root` already, or copying failed.
+pub fn import(root: &Path, what: &Import) -> io::Result<Option<String>> {
+    let from = match what {
+        Import::All(from) | Import::Account { from, .. } | Import::Profile { from, .. } => from,
+    };
+    fs::create_dir_all(root)?;
+    if overlaps(root, from) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "it's the game's own profiles folder, or in it"));
+    }
+    match what {
+        Import::All(from) => {
+            copy_dir(from, root)?;
+            Ok(None)
+        }
+        Import::Account { from, account } | Import::Profile { from, account, .. } => {
+            let target = root.join(account);
+            if target.exists() {
+                fs::remove_dir_all(&target)?;
+            }
+            let to = match what {
+                Import::Profile { id, .. } => target.join(id),
+                _ => target,
+            };
+            copy_dir(from, &to)?;
+            Ok(Some(account.clone()))
+        }
+    }
 }
 
 /// Gives every profile in `folder` the name `account`.
@@ -247,6 +327,19 @@ pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `path`, or, when something's there already (a copy made the same minute), `path (2)`,
+/// `path (3)`...: a copy never goes over another.
+#[must_use]
+pub fn unused(path: &Path) -> PathBuf {
+    let mut n = 2;
+    let mut free = path.to_owned();
+    while free.exists() {
+        free = PathBuf::from(format!("{} ({n})", path.display()));
+        n += 1;
+    }
+    free
 }
 
 /// A new profile ID: a seven-digit number, as the game's are.
@@ -358,6 +451,74 @@ mod tests {
         for bad in ["", "..", "a/b", "a\\b", "c:x"] {
             assert!(ensure(dir.path(), bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn imports_what_a_folder_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("game").join("profiles");
+        profile(&root, "Kozak", "Kozak", false);
+        // Elsewhere: a backup (a profiles folder in it), and a copy of another PC's profiles.
+        let other = dir.path().join("other");
+        profile(&other.join("Backup").join("profiles"), "Friend", "friend", true);
+        profile(&other.join("pc").join("profiles"), "OldPc", "oldpc", true);
+        assert_eq!(what_is(&other.join("Backup")), Some(Import::All(other.join("Backup").join("profiles"))));
+        assert_eq!(what_is(&other.join("pc").join("profiles")), Some(Import::All(other.join("pc").join("profiles"))));
+        let account = other.join("pc").join("profiles").join("OldPc");
+        assert_eq!(
+            what_is(&account),
+            Some(Import::Account {
+                from: account.clone(),
+                account: "OldPc".into()
+            })
+        );
+        let one = account.join("5505194");
+        assert_eq!(
+            what_is(&one),
+            Some(Import::Profile {
+                from: one.clone(),
+                account: "OldPc".into(),
+                id: "5505194".into()
+            })
+        );
+        assert_eq!(what_is(&other), None, "two levels up is too far");
+        assert_eq!(what_is(dir.path().join("nothing").as_path()), None);
+
+        assert_eq!(import(&root, &what_is(&other.join("Backup")).unwrap()).unwrap(), None);
+        assert_eq!(import(&root, &what_is(&one).unwrap()).unwrap().as_deref(), Some("OldPc"));
+        let mut accounts: Vec<_> = list(&root).into_iter().map(|p| p.account).collect();
+        accounts.sort();
+        assert_eq!(accounts, ["Friend", "Kozak", "OldPc"]);
+        assert!(has_campaign(&root.join("OldPc")));
+
+        // One account's, in place of what it had: no profile of the old one left beside it.
+        let renamed = dir.path().join("Kozak");
+        copy_dir(&account.join("5505194"), &renamed.join("my profile")).unwrap();
+        match what_is(&renamed.join("my profile")).unwrap() {
+            Import::Profile { account, id, .. } => assert!(account == "Kozak" && id.len() == 7 && id != "my profile"),
+            other => panic!("{other:?}"),
+        }
+        import(&root, &what_is(&renamed).unwrap()).unwrap();
+        assert_eq!(profile_files(&root.join("Kozak")).len(), 1);
+        assert!(has_campaign(&root.join("Kozak")));
+
+        for own in [root.clone(), root.join("Kozak"), root.parent().unwrap().to_owned()] {
+            assert!(import(&root, &Import::All(own)).is_err(), "not onto itself");
+        }
+    }
+
+    #[test]
+    fn copies_made_the_same_minute_dont_go_over_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("profiles");
+        let backups = dir.path().join("backups");
+        profile(&root, "Kozak", "Kozak", false);
+        profile(&root, "A", "a", false);
+        profile(&root, "B", "b", false);
+        use_for(&root, "A", "Kozak", &backups).unwrap();
+        use_for(&root, "B", "Kozak", &backups).unwrap();
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 2);
+        assert!(unused(&backups.join("new")).ends_with("new"));
     }
 
     #[test]

@@ -573,27 +573,36 @@ impl Launcher {
     /// the player.
     pub fn back_up_saves(&self, to: &Path) -> Result<String, String> {
         let root = profiles::root().ok_or("This needs Windows.")?;
-        let backup = to.join(format!("Cross-Com saves {}", profiles::stamp()));
+        let backup = profiles::unused(&to.join(format!("Cross-Com saves {}", profiles::stamp())));
         copy_saves(&root, &self.dir().join(SAVES), &backup)?;
         Ok(format!("Backed up to {}.", backup.display()))
     }
 
-    /// Puts back a backup made by [`Launcher::back_up_saves`] (the profiles and saves there now
-    /// kept in the launcher's folder first). What to tell the player.
+    /// Brings in game profiles from `from`: a backup made by [`Launcher::back_up_saves`] (its
+    /// Cross-Com saves too), a profiles folder copied from another PC, one account's folder or
+    /// one profile's ([`profiles::what_is`]). The profiles and saves there now are kept in the
+    /// launcher's folder first. What to tell the player.
     pub fn restore_saves(&self, from: &Path) -> Result<String, String> {
         let root = profiles::root().ok_or("This needs Windows.")?;
-        if !from.join(BACKUP_PROFILES).is_dir() {
-            return Err(format!(
-                "That isn't a Cross-Com saves backup: choose the folder named \"Cross-Com saves …\" (it has a {BACKUP_PROFILES} folder in it)."
-            ));
+        let what = profiles::what_is(from).ok_or(
+            "That folder has no game profiles in it. Choose a \"Cross-Com saves …\" backup, a profiles folder, or one account's folder from it (one with folders that have profile.dat in them).",
+        )?;
+        if profiles::overlaps(&root, from) {
+            return Err("That's the game's own profiles folder, or in it: choose a backup, or profiles from another PC.".into());
         }
-        let kept = self.dir().join(PROFILE_BACKUPS).join(format!("before restoring {}", profiles::stamp()));
+        let kept = profiles::unused(&self.dir().join(PROFILE_BACKUPS).join(format!("before restoring {}", profiles::stamp())));
         copy_saves(&root, &self.dir().join(SAVES), &kept)?;
-        profiles::copy_dir(&from.join(BACKUP_PROFILES), &root).map_err(|e| format!("Couldn't put the profiles back: {e}"))?;
-        if from.join(BACKUP_SAVES).is_dir() {
+        let account = profiles::import(&root, &what).map_err(|e| format!("Couldn't bring the profiles in: {e}"))?;
+        if matches!(what, profiles::Import::All(_)) && from.join(BACKUP_SAVES).is_dir() {
             profiles::copy_dir(&from.join(BACKUP_SAVES), &self.dir().join(SAVES)).map_err(|e| format!("Couldn't put the saves back: {e}"))?;
         }
-        Ok(format!("Restored. What was there before is kept in the launcher's folder, in {PROFILE_BACKUPS}."))
+        let playing = self.game_dir().map(|dir| settings::client(&dir).username).unwrap_or_default();
+        let then = match account {
+            Some(account) if account == playing => format!("Your account plays {account}'s profile now."),
+            Some(account) => format!("{account}'s profile is in the list: Use for my account plays it."),
+            None => "To play one of them, Use for my account.".into(),
+        };
+        Ok(format!("Done. {then} What was there before is kept in the launcher's folder, in {PROFILE_BACKUPS}."))
     }
 
     /// Opens the game's profiles folder.
