@@ -49,7 +49,7 @@ To play on another server (your group's own, or one on your LAN), see [Play](#pl
 
 ## Play
 
-You need **Ghost Recon: Future Soldier on PC** (Ubisoft Connect or Steam) on Windows 10 or 11.
+You need **Ghost Recon: Future Soldier on PC** (Ubisoft Connect or Steam) on Windows 10 or 11, or on Linux under Wine or Proton ([On Linux](#on-linux)).
 
 1. **Download** `crosscom-launcher.exe` from the [latest release](https://github.com/JDevWebb/cross-com-enhanced/releases). It's one file: keep it in a folder of your own, such as your Desktop or Documents (not Program Files), so it can update itself.
 2. **Run it.** It finds the game by itself (Ubisoft Connect and Steam installs, or a folder you choose), and the [community test network](#the-community-test-network) is already picked.
@@ -61,6 +61,17 @@ To play on another server instead (one your group runs, one on your own network,
 The setup shows only the first time. After that, everything it set is in **Settings**: the game's folder, the server, your identity, your connection, the game's options and your game profiles (**Settings › Saves** backs them up). **Settings › About › Run the setup again** goes through it once more, and changes nothing until its last step.
 
 The launcher installs Cross-Com's client into the game and keeps the game's own files; **Settings › Game › Restore the game's own files** puts them back. It's a native Windows program with nothing else to install: no WebView2 or other runtime. When a new release is out, the launcher offers it in a bar under its title; **Update** installs it, with the client to match, and restarts the launcher.
+
+### On Linux
+
+The game runs under Wine or Steam's Proton, and the launcher has a Linux build of its own: **`crosscom-launcher-linux-x86_64`**, in the same releases (not yet in 0.1.3). Download it into a folder of your own, make it runnable (`chmod +x crosscom-launcher-linux-x86_64`) and run it. It finds the game in Steam's libraries (native, Flatpak and Snap) and in Wine prefixes (`~/.wine`, Lutris's and Heroic's games, Bottles' bottles), or in a folder you choose.
+
+- **A Steam copy** starts through Steam (`steam -applaunch`), so it runs in the Proton you chose for it, with its own prefix.
+- **Any other copy** starts with `wine` in the prefix the game's folder is in (the folder above its `drive_c`). To use another Wine (Lutris's, a Proton build), set `CROSSCOM_WINE` to it.
+- The game loads Cross-Com's client from its folder, as on Windows. **Settings › Saves** finds the game's profiles in the prefix's Documents folder, and **Host** runs the server on port 8080 (Linux keeps ports below 1024 for root; the join code carries the port, and the router still forwards port 80 to it).
+- It needs a desktop's usual libraries: X11 or Wayland, `libxkbcommon-x11` and fontconfig. Folder pickers use zenity or kdialog when either is installed, else the desktop's portal. Your data is in `~/.local/share/Cross-Com`.
+
+More in the wiki: [Playing on Linux](https://github.com/JDevWebb/cross-com-enhanced/wiki/Playing-on-Linux).
 
 ### The DLC packs
 
@@ -260,7 +271,7 @@ Matches themselves are still hosted by the players, as they always were.
 | **The client** | [client/README.md](client/README.md): what the DLLs do, the overlay, `crosscom.toml` |
 | **The protocols** | [docs/protocol.md](docs/protocol.md): what the server answers, worked out from the game |
 | **Releases** | [docs/releasing.md](docs/releasing.md): checking a download (checksums, the release key's signature, build provenance, VirusTotal), how releases are built, signed and published, and CI |
-| **Building** | `scripts/build-launcher.sh` builds the client DLLs, the Windows server and the launcher (`launcher-slint/`, with both built in) into `dist/crosscom-launcher.exe` and `dist/crosscom-server.exe` (in Docker); `scripts/check.sh` runs the formatting, lints and tests; `scripts/launcher-shots.sh` redraws the launcher screenshots |
+| **Building** | `scripts/build-launcher.sh` builds the client DLLs, the Windows server and the launcher (`launcher-slint/`, with both built in) into `dist/crosscom-launcher.exe` and `dist/crosscom-server.exe` (in Docker), and `scripts/build-launcher-linux.sh` the Linux launcher, `dist/crosscom-launcher-linux-x86_64`; `scripts/check.sh` runs the formatting, lints and tests; `scripts/launcher-shots.sh` redraws the launcher screenshots |
 
 ## Standing on the shoulders of
 

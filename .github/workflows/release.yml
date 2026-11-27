@@ -123,6 +123,42 @@ jobs:
           name: linux
           path: dist/
 
+  linux-launcher:
+    name: Linux launcher
+    # The client DLLs it carries are the Windows build's (the game runs under Wine).
+    needs: [version, windows]
+    # An older glibc, so the launcher runs on Ubuntu 22.04, Debian 12 and newer.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes: the token stays out of .git/config.
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: windows
+      - name: Install the toolchain (rust-toolchain.toml) and the window's libraries
+        run: |
+          rustup toolchain install
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev
+      - name: Build
+        run: |
+          # The server (Host runs it), then the launcher with it and the client DLLs built in.
+          cargo build --locked --release -p crosscom-server
+          mkdir -p client-dlls server-bin dist
+          cp windows/ubiorbitapi_r2_loader.dll windows/uplay_r1_loader.dll client-dlls/
+          cp target/release/crosscom-server server-bin/
+          CROSSCOM_CLIENT_DIR="$PWD/client-dlls" CROSSCOM_SERVER_DIR="$PWD/server-bin" \
+            cargo build --locked --release --manifest-path launcher-slint/Cargo.toml --features embed-dlls,embed-server
+          cp launcher-slint/target/release/crosscom-launcher dist/crosscom-launcher-linux-x86_64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-launcher
+          path: dist/
+
   notices:
     name: Third-party notices
     needs: version
@@ -150,7 +186,7 @@ jobs:
 
   publish:
     name: Publish the release
-    needs: [version, windows, linux, notices]
+    needs: [version, windows, linux, linux-launcher, notices]
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     permissions:
@@ -174,13 +210,17 @@ jobs:
           path: artifacts/linux
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: linux-launcher
+          path: artifacts/linux-launcher
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: notices
           path: artifacts/notices
       - name: Collect and checksum
         run: |
           mkdir dist
           # THIRD-PARTY-NOTICES.txt with the programs, in SHA256SUMS, so it's signed with them.
-          cp artifacts/windows/* artifacts/linux/* artifacts/notices/* dist/
+          cp artifacts/windows/* artifacts/linux/* artifacts/linux-launcher/* artifacts/notices/* dist/
           chmod +x dist/*-linux-x86_64
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
       # Build provenance for every download: `gh attestation verify <file> --repo
@@ -200,7 +240,7 @@ jobs:
           if [ -z "$VT_API_KEY" ]; then echo "No VT_API_KEY secret; skipping the scan"; exit 1; fi
           # Into vt.md only when it finished: a half table would replace the plain links.
           scripts/virustotal.sh dist/crosscom-launcher.exe dist/uplay_r1_loader.dll dist/ubiorbitapi_r2_loader.dll \
-            dist/crosscom-server-linux-x86_64 dist/crosscom-server-windows-x86_64.exe > vt.tmp
+            dist/crosscom-launcher-linux-x86_64 dist/crosscom-server-linux-x86_64 dist/crosscom-server-windows-x86_64.exe > vt.tmp
           mv vt.tmp vt.md
           cat vt.md
       - name: Write the release notes
@@ -241,7 +281,7 @@ jobs:
             else
               echo "| File | Report |"
               echo "|---|---|"
-              for f in crosscom-launcher.exe uplay_r1_loader.dll ubiorbitapi_r2_loader.dll crosscom-server-linux-x86_64 crosscom-server-windows-x86_64.exe; do
+              for f in crosscom-launcher.exe uplay_r1_loader.dll ubiorbitapi_r2_loader.dll crosscom-launcher-linux-x86_64 crosscom-server-linux-x86_64 crosscom-server-windows-x86_64.exe; do
                 sha="$(sha256sum "dist/$f" | cut -d' ' -f1)"
                 echo "| \`$f\` | [VirusTotal](https://www.virustotal.com/gui/file/$sha) |"
               done

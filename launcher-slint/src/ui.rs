@@ -25,6 +25,7 @@ use crate::CodeRow;
 use crate::DlcRow;
 use crate::InfoView;
 use crate::NewsRow;
+use crate::Platform;
 use crate::ProfileRow;
 
 /// The fewest-players list in Settings starts at this many.
@@ -552,21 +553,42 @@ fn move_game(w: &AppWindow, l: &Arc<Launcher>) {
     });
 }
 
-/// Windows' folder picker, then the folder checked for the game; `done` with it (`Err` for one
+/// A folder the player chooses, titled `title`, or `None` when they cancel: Windows' folder
+/// picker; on Linux zenity's or kdialog's, whichever is there, else the desktop's own (its portal).
+fn choose_folder(title: &str) -> Option<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        let pickers: [(&str, Vec<String>); 2] = [
+            ("zenity", vec!["--file-selection".into(), "--directory".into(), format!("--title={title}")]),
+            ("kdialog", vec!["--getexistingdirectory".into(), home, "--title".into(), title.into()]),
+        ];
+        for (program, args) in pickers {
+            match std::process::Command::new(program).args(&args).output() {
+                Ok(out) => {
+                    let chosen = String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_owned();
+                    return (out.status.success() && !chosen.is_empty()).then(|| PathBuf::from(chosen));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {}
+            }
+        }
+    }
+    rfd::FileDialog::new().set_title(title).pick_folder()
+}
+
+/// A folder chosen (`choose_folder`), then checked for the game; `done` with it (`Err` for one
 /// without the game). Nothing when the player cancels.
 fn pick_game(w: &AppWindow, done: impl FnOnce(&AppWindow, Result<PathBuf, String>) + Send + 'static) {
-    #[cfg(windows)]
     background(
         w,
-        || rfd::FileDialog::new().set_title("The folder with \"Future Soldier DX11.exe\"").pick_folder(),
+        || choose_folder("The folder with \"Future Soldier DX11.exe\""),
         move |w, dir: Option<PathBuf>| {
             let Some(dir) = dir else { return };
             let checked = core::check_game(&dir).map(|()| dir);
             done(w, checked);
         },
     );
-    #[cfg(not(windows))]
-    done(w, Err("Choosing a folder needs Windows.".into()));
 }
 
 /// On Setup's last step, before the press that brings Windows' permission prompt (the firewall
@@ -796,25 +818,17 @@ fn saves_done(w: &AppWindow, l: &Arc<Launcher>, said: Result<String, String>) {
 
 /// Saves' Back up and Restore: a folder picked, then `act` with it off the window's thread.
 fn saves_with_folder(w: &AppWindow, l: &Arc<Launcher>, title: &'static str, act: fn(&Launcher, &std::path::Path) -> Result<String, String>) {
-    #[cfg(windows)]
-    {
-        let l = l.clone();
-        background(
-            w,
-            move || rfd::FileDialog::new().set_title(title).pick_folder(),
-            move |w, dir: Option<PathBuf>| {
-                let Some(dir) = dir else { return };
-                w.set_saves_busy(true);
-                let acting = l.clone();
-                background(w, move || act(&acting, &dir), move |w, said| saves_done(w, &l, said));
-            },
-        );
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (title, act);
-        saves_done(w, l, Err("Choosing a folder needs Windows.".into()));
-    }
+    let l = l.clone();
+    background(
+        w,
+        move || choose_folder(title),
+        move |w, dir: Option<PathBuf>| {
+            let Some(dir) = dir else { return };
+            w.set_saves_busy(true);
+            let acting = l.clone();
+            background(w, move || act(&acting, &dir), move |w, said| saves_done(w, &l, said));
+        },
+    );
 }
 fn show_logs(w: &AppWindow, l: &Launcher) {
     let status = l.logs_status();
@@ -1209,6 +1223,7 @@ fn wire(w: &AppWindow, l: &Arc<Launcher>) {
 
 pub fn run() -> Result<(), slint::PlatformError> {
     let w = AppWindow::new()?;
+    w.global::<Platform>().set_windows(cfg!(windows));
     w.set_release(s(core::RELEASE));
     w.set_community_host(s(server::COMMUNITY));
     w.set_community_name(s(server::COMMUNITY_NAME));

@@ -1,6 +1,11 @@
 // What the launcher hands the screens (ui.rs fills them in).
 
 // One DLC pack in the game's folder.
+// The platform the launcher runs on, for what it says (set at start from Rust).
+export global Platform {
+    in property <bool> windows: true;
+}
+
 export struct DlcRow {
     name: string,
     // "yes", "no" or "incomplete".

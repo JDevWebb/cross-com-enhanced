@@ -34,8 +34,11 @@ const RELEASE_KEY: &str = env!("CROSSCOM_RELEASE_KEY");
 pub const RELEASES_PAGE: &str = "https://github.com/JDevWebb/cross-com-enhanced/releases";
 /// What `SHA256SUMS.sig` signs, before the version.
 const PURPOSE: &str = "cross-com/release/v1";
-/// The launcher in a release.
+/// The launcher in a release, for this platform.
+#[cfg(windows)]
 pub const LAUNCHER_ASSET: &str = "crosscom-launcher.exe";
+#[cfg(not(windows))]
+pub const LAUNCHER_ASSET: &str = "crosscom-launcher-linux-x86_64";
 const SUMS_ASSET: &str = "SHA256SUMS";
 const SIG_ASSET: &str = "SHA256SUMS.sig";
 /// The largest download: the launcher, with the client in it.
@@ -320,6 +323,9 @@ fn download(latest: &Latest, name: &str, to: &Path) -> Result<[u8; 32], String> 
 fn install(data: &[u8], to: &Path) -> std::io::Result<()> {
     let tmp = with_suffix(to, ".download");
     std::fs::write(&tmp, data)?;
+    // A program, as the launcher it replaces is.
+    #[cfg(unix)]
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     std::fs::rename(&tmp, to)
 }
 

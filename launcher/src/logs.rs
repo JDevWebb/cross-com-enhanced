@@ -43,7 +43,25 @@ fn in_use(path: &Path) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Whether a process (the game, under Wine) has `path` open: its open files are in `/proc`.
+#[cfg(target_os = "linux")]
+fn in_use(path: &Path) -> bool {
+    let Ok(path) = std::fs::canonicalize(path) else { return false };
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|p| p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .any(|p| {
+            std::fs::read_dir(p.path().join("fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|to| to == path))
+        })
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn in_use(_path: &Path) -> bool {
     false
 }
@@ -60,6 +78,15 @@ pub fn wait_for_game(game_dir: &Path) -> bool {
     let log = game_dir.join(logging::FILE_NAME);
     // The second exe opens the log a moment after the first one exits.
     std::thread::sleep(SETTLE);
+    // Under Wine (Steam, for a Steam copy, starts it and returns at once) the game takes longer
+    // to open it: up to a minute and a half.
+    #[cfg(not(windows))]
+    {
+        let opening = std::time::Instant::now();
+        while !in_use(&log) && opening.elapsed() < std::time::Duration::from_secs(90) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
     let started = std::time::Instant::now();
     let mut waited = false;
     while in_use(&log) && started.elapsed() < AT_MOST {
@@ -135,6 +162,19 @@ pub fn said(outcome: &Outcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_held_open_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("crosscom.log");
+        std::fs::write(&log, "x").unwrap();
+        assert!(!in_use(&log));
+        let held = std::fs::File::open(&log).unwrap();
+        assert!(in_use(&log));
+        drop(held);
+        assert!(!in_use(&log));
+    }
 
     #[test]
     fn says_what_happened() {

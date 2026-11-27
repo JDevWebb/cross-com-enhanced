@@ -21,6 +21,8 @@ use std::time::SystemTime;
 
 /// Under the Documents folder.
 pub const DIR: &str = r"Ubisoft\Tom Clancy's Ghost Recon Future Soldier\profiles";
+/// [`DIR`]'s folders, one by one (for a Documents folder in a Wine prefix, seen from Linux).
+pub const DIR_PARTS: [&str; 3] = ["Ubisoft", "Tom Clancy's Ghost Recon Future Soldier", "profiles"];
 /// The longest name the game takes for a profile.
 pub const MAX_NAME: usize = 12;
 /// The file that makes a folder a profile.
@@ -35,7 +37,13 @@ const FLAG_AT: usize = 68;
 /// Documents folder).
 #[must_use]
 pub fn root() -> Option<PathBuf> {
-    documents().map(|d| d.join(DIR))
+    documents().map(|d| under(&d))
+}
+
+/// The profiles folder in the Documents folder `documents`.
+#[must_use]
+pub fn under(documents: &Path) -> PathBuf {
+    DIR_PARTS.iter().fold(documents.to_owned(), |p, part| p.join(part))
 }
 
 #[cfg(windows)]

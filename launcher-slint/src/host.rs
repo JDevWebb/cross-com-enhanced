@@ -32,7 +32,9 @@ const LEASE: u32 = 60 * 60;
 const RENEW: Duration = Duration::from_secs(20 * 60);
 const DESCRIPTION: &str = "Cross-Com server";
 /// Ports asked for on the router for the web side, in turn, when it won't give port 80 itself.
-const WEB_PORTS: [u16; 3] = [hosting::HTTP_PORT, 8080, 28_080];
+const WEB_PORTS: [u16; 3] = [WEB_PORT, 8080, 28_080];
+/// The port the game asks for: the one friends' games are sent to without a port in the code.
+const WEB_PORT: u16 = 80;
 /// The game's UDP ports, forwarded on their own numbers (the online config gives them).
 const UDP_PORTS: [(u16, &str); 2] = [(hosting::AUTH_PORT, "Sign-in (UDP 21030)"), (hosting::SECURE_PORT, "Game services (UDP 21031)")];
 /// How long the server has to answer before it's checked from outside.
@@ -164,22 +166,12 @@ impl Host {
         say("Putting the server in place…");
         let exe = hosting::install(&self.dir)?;
         let mut lines = Vec::new();
-        say("Letting it through Windows Firewall…");
-        lines.push(match firewall::ensure_server(&exe) {
-            firewall::Outcome::Present | firewall::Outcome::Added => line("Windows Firewall", "Server allowed", "good", "Windows lets players reach the server."),
-            firewall::Outcome::Declined => line(
-                "Windows Firewall",
-                "Not allowed",
-                "bad",
-                "Windows wasn't allowed to let the server in: players on other PCs can't reach it. Stop and start again to be asked again.",
-            ),
-            firewall::Outcome::Failed(why) => line(
-                "Windows Firewall",
-                "Couldn't change it",
-                "bad",
-                &format!("{why}. Players on other PCs may not reach the server."),
-            ),
-        });
+        // Linux has no firewall to ask: its desktops don't block incoming connections unless
+        // their user set that up.
+        if cfg!(windows) {
+            say("Letting it through Windows Firewall…");
+            lines.push(firewall_line(&exe));
+        }
         let locals = hosting::local_addresses();
         let lan = locals.iter().copied().find(|ip| !is_vpn(*ip));
 
@@ -357,7 +349,7 @@ fn forward_ports(lan: Option<Ipv4Addr>, forwards: &mut Vec<portmap::Mapping>) ->
         match portmap::map_with(Protocol::Tcp, hosting::HTTP_PORT, external, lan, LEASE, DESCRIPTION) {
             Ok(mapping) => {
                 let (address, port) = (*mapping.public.ip(), mapping.public.port());
-                let other = if port == hosting::HTTP_PORT {
+                let other = if port == WEB_PORT {
                     String::new()
                 } else {
                     format!(" Your router wouldn't give port 80 itself, so friends' games are sent to port {port} (the join code says it).")
@@ -489,6 +481,25 @@ fn outside_lines(o: Outside, v: &serde_json::Value) -> Vec<Line> {
 fn is_vpn(ip: Ipv4Addr) -> bool {
     let [a, b, ..] = ip.octets();
     a == 100 && (64..128).contains(&b)
+}
+
+/// Host's line for the server's Windows Firewall rules, asking for them first.
+fn firewall_line(exe: &std::path::Path) -> Line {
+    match firewall::ensure_server(exe) {
+        firewall::Outcome::Present | firewall::Outcome::Added => line("Windows Firewall", "Server allowed", "good", "Windows lets players reach the server."),
+        firewall::Outcome::Declined => line(
+            "Windows Firewall",
+            "Not allowed",
+            "bad",
+            "Windows wasn't allowed to let the server in: players on other PCs can't reach it. Stop and start again to be asked again.",
+        ),
+        firewall::Outcome::Failed(why) => line(
+            "Windows Firewall",
+            "Couldn't change it",
+            "bad",
+            &format!("{why}. Players on other PCs may not reach the server."),
+        ),
+    }
 }
 
 fn line(label: &str, value: &str, tone: &'static str, detail: &str) -> Line {

@@ -68,11 +68,12 @@ pub fn candidates() -> Vec<PathBuf> {
     found
 }
 
-/// Elsewhere there's nothing to look in.
+/// On Linux: Steam's libraries and the usual places in Wine prefixes, under the user's home
+/// ([`crate::wine::candidates`]).
 #[cfg(not(windows))]
 #[must_use]
 pub fn candidates() -> Vec<PathBuf> {
-    Vec::new()
+    std::env::var_os("HOME").map(|home| crate::wine::candidates(Path::new(&home))).unwrap_or_default()
 }
 
 /// The first of `candidates` that holds the game.

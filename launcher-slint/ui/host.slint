@@ -7,7 +7,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme, Type } from "theme.slint";
 import { Btn, Caps, Card, CardHead, Para, Spinner, Option } from "widgets.slint";
 import { StatusLine } from "play.slint";
-import { CheckRow, CodeRow } from "types.slint";
+import { CheckRow, CodeRow, Platform } from "types.slint";
 
 export component HostScreen inherits Rectangle {
     // "stopped", "starting", "running" or "failed".
@@ -121,7 +121,7 @@ export component HostScreen inherits Rectangle {
                             }
                         }
                     }
-                    if root.state == "stopped": Para {
+                    if root.state == "stopped" && Platform.windows: Para {
                         text: "Starting it lets it through Windows Firewall (Windows asks the first time).";
                     }
                 }

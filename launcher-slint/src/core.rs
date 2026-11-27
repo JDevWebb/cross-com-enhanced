@@ -77,8 +77,21 @@ pub struct Launcher {
     pub host: crate::host::Host,
 }
 
-/// The address the host's own game plays on its own server at: this machine's.
+/// Why `command` didn't start the game, in words.
+fn start_failed(command: &std::process::Command, e: &std::io::Error) -> String {
+    let program = command.get_program().to_string_lossy();
+    if cfg!(not(windows)) && e.kind() == std::io::ErrorKind::NotFound {
+        return format!("Couldn't start the game: there's no {program} here. Install Wine (or Steam, for a Steam copy), or set CROSSCOM_WINE to the wine to use.");
+    }
+    format!("Couldn't start the game ({program}): {e}")
+}
+
+/// The address the host's own game plays on its own server at: this machine's (on Linux with the
+/// server's web port, `hosting::HTTP_PORT`).
+#[cfg(windows)]
 pub const HOSTED_HERE: &str = "127.0.0.1";
+#[cfg(not(windows))]
+pub const HOSTED_HERE: &str = "127.0.0.1:8080";
 
 /// Cross-Com's client in the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,10 +218,18 @@ impl Launcher {
         }
     }
 
-    /// Where the launcher keeps its own settings: `%APPDATA%\Cross-Com\launcher.toml`.
+    /// Where the launcher keeps its own settings: `%APPDATA%\Cross-Com\launcher.toml`; on Linux
+    /// `~/.local/share/Cross-Com/launcher.toml` (or under `$XDG_DATA_HOME`).
     #[must_use]
     pub fn default_prefs_path() -> PathBuf {
+        #[cfg(windows)]
         let base = std::env::var_os("APPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from);
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .unwrap_or_else(|| PathBuf::from("."));
         base.join("Cross-Com").join("launcher.toml")
     }
 
@@ -477,10 +498,14 @@ impl Launcher {
                 updated = true;
             }
         }
-        let child = std::process::Command::new(&exe)
-            .current_dir(&dir)
-            .spawn()
-            .map_err(|e| format!("Couldn't start {}: {e}", exe.display()))?;
+        #[cfg(windows)]
+        let mut command = std::process::Command::new(&exe);
+        #[cfg(windows)]
+        command.current_dir(&dir);
+        // Under Wine: through Steam for a Steam copy, else with Wine in the game's prefix.
+        #[cfg(not(windows))]
+        let mut command = crosscom_launcher::wine::command(&dir, &exe);
+        let child = command.spawn().map_err(|e| start_failed(&command, &e))?;
         let said = if updated {
             "Cross-Com's client was brought up to date. The game is starting."
         } else {
@@ -540,7 +565,7 @@ impl Launcher {
     /// The game's profiles on this PC (`crosscom_client_common::profiles`), the most recently
     /// played first, with the one the game plays now marked.
     pub fn profiles(&self) -> Result<Vec<ProfileView>, String> {
-        let root = profiles::root().ok_or("The game's profiles are in your Documents folder, which this needs Windows to find.")?;
+        let root = self.profiles_root()?;
         let current = self.game_dir().map(|dir| settings::client(&dir).username).unwrap_or_default();
         Ok(profiles::list(&root)
             .into_iter()
@@ -554,10 +579,28 @@ impl Launcher {
             .collect())
     }
 
+    /// The game's profiles folder: in the Windows user's Documents; on Linux, in the Documents of
+    /// the Wine prefix the game runs in.
+    fn profiles_root(&self) -> Result<PathBuf, String> {
+        #[cfg(windows)]
+        {
+            profiles::root().ok_or_else(|| "Windows didn't say where your Documents folder is.".into())
+        }
+        #[cfg(not(windows))]
+        {
+            let dir = self.game_dir().ok_or("Set the game up first: its profiles are in its Wine prefix.")?;
+            let prefix = crosscom_launcher::wine::prefix_of(&dir)
+                .ok_or("The game's folder isn't in a Wine prefix (a folder with drive_c), so its profiles can't be found. Play it once first.")?;
+            let documents =
+                crosscom_launcher::wine::documents(&prefix).ok_or_else(|| format!("No Documents folder in the game's Wine prefix ({}). Play it once first.", prefix.display()))?;
+            Ok(profiles::under(&documents))
+        }
+    }
+
     /// Makes the profile played as `from` the one the game plays now, named after the account (the
     /// one it replaces kept in the launcher's folder). What to tell the player.
     pub fn use_profile(&self, from: &str) -> Result<String, String> {
-        let root = profiles::root().ok_or("This needs Windows.")?;
+        let root = self.profiles_root()?;
         let dir = self.game_dir().ok_or("Set the game up first.")?;
         let account = settings::client(&dir).username;
         if account.is_empty() {
@@ -572,7 +615,7 @@ impl Launcher {
     /// Copies the game's profiles and the client's saves into a new folder in `to`. What to tell
     /// the player.
     pub fn back_up_saves(&self, to: &Path) -> Result<String, String> {
-        let root = profiles::root().ok_or("This needs Windows.")?;
+        let root = self.profiles_root()?;
         let backup = profiles::unused(&to.join(format!("Cross-Com saves {}", profiles::stamp())));
         copy_saves(&root, &self.dir().join(SAVES), &backup)?;
         Ok(format!("Backed up to {}.", backup.display()))
@@ -583,7 +626,7 @@ impl Launcher {
     /// one profile's ([`profiles::what_is`]). The profiles and saves there now are kept in the
     /// launcher's folder first. What to tell the player.
     pub fn restore_saves(&self, from: &Path) -> Result<String, String> {
-        let root = profiles::root().ok_or("This needs Windows.")?;
+        let root = self.profiles_root()?;
         let what = profiles::what_is(from).ok_or(
             "That folder has no game profiles in it. Choose a \"Cross-Com saves …\" backup, a profiles folder, or one account's folder from it (one with folders that have profile.dat in them).",
         )?;
@@ -607,7 +650,7 @@ impl Launcher {
 
     /// Opens the game's profiles folder.
     pub fn open_profiles(&self) -> Result<(), String> {
-        let root = profiles::root().ok_or("This needs Windows.")?;
+        let root = self.profiles_root()?;
         std::fs::create_dir_all(&root).map_err(|e| format!("Couldn't make {}: {e}", root.display()))?;
         open_folder(&root)
     }
@@ -739,25 +782,28 @@ pub struct Check {
 
 /// Play's checklist for the game in `dir`: the firewall rules, the port forward, and how other
 /// players reached the last game (what the client wrote, see `crosscom_client_net::keep`).
-/// Asks Windows about the firewall rules: off the window's thread.
+/// Asks Windows about the firewall rules: off the window's thread. On Linux there's no firewall
+/// line: Linux desktops don't block a game's incoming UDP unless their user set it up.
 #[must_use]
 pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
-    let firewall = if !crosscom_launcher::firewall::game_allowed(dir) {
-        Check {
+    let firewall = if !cfg!(windows) {
+        None
+    } else if !crosscom_launcher::firewall::game_allowed(dir) {
+        Some(Check {
             label: "Firewall",
             value: "Rules missing".into(),
             tone: "warn",
             detail: "Windows may stop other players reaching your game. Allow adds the rules (Windows asks first).".into(),
             action: "Allow",
-        }
+        })
     } else {
-        Check {
+        Some(Check {
             label: "Firewall",
             value: "Game allowed".into(),
             tone: "good",
             detail: "Windows lets other players reach your game.".into(),
             action: "",
-        }
+        })
     };
     let forwarding = if port_forwarding {
         Check {
@@ -778,7 +824,7 @@ pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
     };
     let file = std::fs::read(dir.join(crosscom_client_net::keep::STATUS_FILE)).ok();
     let last = file.and_then(|f| serde_json::from_slice::<crosscom_client_net::keep::Connection>(&f).ok());
-    vec![firewall, forwarding, connection_check(last.as_ref(), now)]
+    firewall.into_iter().chain([forwarding, connection_check(last.as_ref(), now)]).collect()
 }
 
 /// The checklist's line for the last game's connection.

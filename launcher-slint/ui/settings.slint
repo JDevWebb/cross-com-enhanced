@@ -8,7 +8,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme, Type } from "theme.slint";
 import { Btn, Caps, Tag, Para, Field, LabelledField, Option, Choice, Tabs, Spinner, Switch, SettingRow, GroupLabel } from "widgets.slint";
 import { DlcList, DlcNotice } from "dlc.slint";
-import { InfoView, ProfileRow } from "types.slint";
+import { InfoView, ProfileRow, Platform } from "types.slint";
 import { AboutScreen } from "about.slint";
 
 // A section in the menu: its name, and what's in it under that.
@@ -449,7 +449,7 @@ export component SettingsScreen inherits Rectangle {
                 if root.section == "identity": VerticalLayout {
                     SettingRow {
                         title: "Your identity";
-                        sub: "It signs you in on every server, so there's no password. The launcher keeps it on this PC, encrypted for your Windows user.";
+                        sub: Platform.windows ? "It signs you in on every server, so there's no password. The launcher keeps it on this PC, encrypted for your Windows user." : "It signs you in on every server, so there's no password. The launcher keeps it on this PC, in a file only your user can read.";
                         if root.identity != "": Rectangle {
                             width: idt.preferred-width + 24px;
                             height: 36px;
@@ -622,7 +622,7 @@ export component SettingsScreen inherits Rectangle {
                 if root.section == "logs": VerticalLayout {
                     SettingRow {
                         title: "Send game logs after each game";
-                        sub: "Helps fix problems. Your Windows user name and the game's sign-in token are removed.";
+                        sub: "Helps fix problems. Your user name and the game's sign-in token are removed.";
                         Switch { label: "Send game logs after each game"; checked <=> root.send-logs; toggled => { root.options-changed(); } }
                     }
                     SettingRow {

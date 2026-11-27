@@ -1,7 +1,7 @@
 //! A Cross-Com server hosted from the launcher, for friends: the server built into the launcher
 //! (the `embed-server` feature), run while the launcher is open.
 //!
-//! It lives in the launcher's folder, in `Server` (`%APPDATA%\Cross-Com\Server`): the program,
+//! It lives in the launcher's folder, in `Server` (`%APPDATA%\Cross-Com\Server`, on Linux `~/.local/share/Cross-Com/Server`): the program,
 //! its settings (written afresh at each start), its database, its HTTPS certificate (made the
 //! first time and kept, so its join codes stay the same) and its log. It runs hidden, tied to the
 //! launcher (a Windows job that ends it when the launcher goes, however it goes).
@@ -28,15 +28,22 @@ use serde::Serialize;
 /// The server's folder, in the launcher's.
 pub const DIR: &str = "Server";
 /// The program's name there.
+#[cfg(windows)]
 pub const EXE: &str = "crosscom-server.exe";
+#[cfg(not(windows))]
+pub const EXE: &str = "crosscom-server";
 /// Its settings, database, certificate and log there.
 pub const CONFIG: &str = "crosscom-server.toml";
 pub const DATABASE: &str = "crosscom.db";
 pub const CERTIFICATE: &str = "https-certificate.der";
 pub const LOG: &str = "server.log";
 /// The ports it serves: the web side (TCP: the online config, and HTTPS, on one port), the game's
-/// sign-in and services (UDP).
+/// sign-in and services (UDP). On Linux the web side is on 8080: only root may serve below 1024
+/// there (the router still forwards port 80 to it, and join codes carry the port).
+#[cfg(windows)]
 pub const HTTP_PORT: u16 = 80;
+#[cfg(not(windows))]
+pub const HTTP_PORT: u16 = 8080;
 pub const AUTH_PORT: u16 = 21030;
 pub const SECURE_PORT: u16 = 21031;
 /// How long it may take to answer once started.
@@ -64,6 +71,11 @@ pub fn install(dir: &Path) -> Result<PathBuf, String> {
         Some(bytes) => {
             if std::fs::read(&exe).ok().as_deref() != Some(bytes) {
                 std::fs::write(&exe, bytes).map_err(|e| format!("Couldn't put the server in {}: {e}", exe.display()))?;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("Couldn't make {} a program: {e}", exe.display()))?;
             }
             Ok(exe)
         }
@@ -328,7 +340,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         let table: toml::Table = toml::from_str(&text).unwrap();
         assert_eq!(table["public_address"].as_str(), Some("203.0.113.7"));
-        assert_eq!(table["https_port"].as_integer(), Some(80), "HTTPS on the web port");
+        assert_eq!(table["https_port"].as_integer(), Some(i64::from(HTTP_PORT)), "HTTPS on the web port");
         assert_eq!(table["answer_as_reached"].as_bool(), Some(true));
         assert_eq!(table["signup"].as_bool(), Some(true));
         assert_eq!(table["database"].as_str().map(PathBuf::from), Some(dir.path().join(DATABASE)));
