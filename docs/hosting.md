@@ -393,7 +393,7 @@ same report.
 **Where they're kept.** In `logs_dir` (`logs` beside the database: `/srv/crosscom/logs` in the
 Docker volume), a folder a day: `<YYYY-MM-DD>/<report id>-<account>.log`, with a `.json` beside it
 holding what the client said (account, client and launcher versions, DX11 or DX9, Windows
-version, the run's file name, the exit code), the client's address and when it came. A report ID
+version, the run's file name, the game's exit code: the launcher knows it on Windows), the client's address and when it came. `logs list` shows a crash's code in hex with what it means (`0xC0000005 (crash: access violation)`). A report ID
 is the time it came (UTC) and six random hex digits: `20261115-123456-ab12cd`; the launcher shows
 the player the last one in its Settings, so they can tell you which is theirs. Logs older than
 `logs_keep_days` (30) are deleted as new ones come, and past `logs_max_mb` (2048) in all, the

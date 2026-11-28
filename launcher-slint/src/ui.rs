@@ -1176,11 +1176,12 @@ fn play(w: &AppWindow, l: &Arc<Launcher>) {
             let (mut child, said) = worker.play()?;
             // The game's own thread: it waits for the game, then sends its logs.
             std::thread::spawn(move || {
-                let mut exit = child.wait().ok().and_then(|status| status.code());
+                let first = child.wait().ok().and_then(|status| status.code());
                 // The game starts itself again and that first exe exits: wait for the game.
-                if after.game_dir().is_some_and(|dir| crosscom_launcher::logs::wait_for_game(&dir)) {
-                    exit = None;
-                }
+                let exit = match after.game_dir() {
+                    Some(dir) => crosscom_launcher::logs::wait_for_game(&dir, first),
+                    None => first,
+                };
                 let _ = weak.upgrade_in_event_loop(move |w| {
                     // "The game is starting." no longer holds once it has ended.
                     w.set_play_said(s(""));

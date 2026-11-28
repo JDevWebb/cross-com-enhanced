@@ -66,15 +66,30 @@ fn in_use(_path: &Path) -> bool {
     false
 }
 
-/// After the game the launcher started has exited, waits for the game itself to end: the exe
-/// the launcher starts starts the game again through `Future Soldier.exe` a moment later and
-/// exits, so the game is running for as long as something has `crosscom.log` open. Whether the
-/// game was still running (the exit code the launcher saw is then the first exe's, not the
-/// game's).
-pub fn wait_for_game(game_dir: &Path) -> bool {
+/// After the game the launcher started has exited (with `first`, its exit code), waits for the
+/// game itself to end: the exe the launcher starts starts the game again through
+/// `Future Soldier.exe` a moment later and exits, so the game is running for as long as it runs
+/// (on Windows) or something has `crosscom.log` open. The game's exit code, when it's known:
+/// `first` when the game didn't start again; on Windows the game's own (a crash's, say
+/// 0xC0000005); none under Wine, where the game isn't the launcher's to ask.
+pub fn wait_for_game(game_dir: &Path, first: Option<i32>) -> Option<i32> {
     const SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
     const EVERY: std::time::Duration = std::time::Duration::from_secs(3);
     const AT_MOST: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+    #[cfg(windows)]
+    {
+        // The game started again, by its exe's name: waited for, its exit code asked.
+        const APPEARS: std::time::Duration = std::time::Duration::from_secs(15);
+        let looking = std::time::Instant::now();
+        while looking.elapsed() < APPEARS {
+            if let Some(pid) = crate::progress::game_process() {
+                if let Some(ended) = exit_of(pid, AT_MOST) {
+                    return ended;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
     let log = game_dir.join(logging::FILE_NAME);
     // The second exe opens the log a moment after the first one exits.
     std::thread::sleep(SETTLE);
@@ -93,7 +108,36 @@ pub fn wait_for_game(game_dir: &Path) -> bool {
         waited = true;
         std::thread::sleep(EVERY);
     }
-    waited
+    if waited {
+        None
+    } else {
+        first
+    }
+}
+
+/// Waits (`at_most`) for process `pid` to end: `None` if it can't be watched, else its exit
+/// code (none if it didn't end in time or wouldn't say).
+#[cfg(windows)]
+fn exit_of(pid: u32, at_most: std::time::Duration) -> Option<Option<i32>> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+    use windows_sys::Win32::System::Threading::OpenProcess;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    let wait = u32::try_from(at_most.as_millis()).unwrap_or(u32::MAX - 1);
+    // SAFETY: a handle to the process, waited on, asked for its exit code and closed.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut code = 0u32;
+        let ended = WaitForSingleObject(process, wait) == WAIT_OBJECT_0 && GetExitCodeProcess(process, &raw mut code) != 0;
+        CloseHandle(process);
+        Some(ended.then(|| i32::from_ne_bytes(code.to_ne_bytes())))
+    }
 }
 
 /// Moves the last run's `crosscom.log` in `game_dir` aside (see `runs::rotate`) unless a game

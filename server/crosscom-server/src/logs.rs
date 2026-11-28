@@ -543,10 +543,30 @@ pub fn listing(reports: &[Report]) -> String {
             r.bytes,
             r.exe.as_deref().unwrap_or("-"),
             r.client.as_deref().unwrap_or("-"),
-            r.exit.map_or_else(|| "-".to_owned(), |e| e.to_string())
+            r.exit.map_or_else(|| "-".to_owned(), exit_text)
         ));
     }
     out
+}
+
+/// A game's exit code as people know it: a Windows crash's in hex (0xC0000005, with what it
+/// means when it's a common one), others as they are.
+fn exit_text(code: i64) -> String {
+    let Ok(crash) = u32::try_from(code).or_else(|_| i32::try_from(code).map(|c| c.cast_unsigned())) else {
+        return code.to_string();
+    };
+    if crash < 0xC000_0000 {
+        return code.to_string();
+    }
+    let what = match crash {
+        0xC000_0005 => " (crash: access violation)",
+        0xC000_001D => " (crash: illegal instruction)",
+        0xC000_00FD => " (crash: stack overflow)",
+        0xC000_0374 => " (crash: heap corruption)",
+        0xC000_0409 => " (crash: stack buffer overrun)",
+        _ => " (crash)",
+    };
+    format!("0x{crash:08X}{what}")
 }
 
 #[cfg(test)]
@@ -685,6 +705,10 @@ mod tests {
         let report = report.unwrap();
         assert_eq!(report.os.as_deref(), Some("Windows 11 Pro[31m"), "no control characters");
         assert_eq!(report.exit, Some(-1_073_741_819));
+        assert_eq!(exit_text(-1_073_741_819), "0xC0000005 (crash: access violation)");
+        assert_eq!(exit_text(0xC000_0409), "0xC0000409 (crash: stack buffer overrun)");
+        assert_eq!(exit_text(0), "0");
+        assert_eq!(exit_text(1), "1");
         let log = dir.path().join("2026-11-15").join(format!("{id}-etcKozak.log"));
         assert_eq!(fs::read(&log).unwrap(), b"the log\n", "no way out of its folder");
         assert!(log.with_extension("json").is_file());
