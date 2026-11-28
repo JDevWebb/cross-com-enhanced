@@ -87,20 +87,20 @@ fn save_fits(have: usize, more: u32) -> bool {
 }
 
 impl Login {
-    /// `packs`: the numbers of the DLC packs installed (`dlc::installed_numbers`), which go to
-    /// the server after the CD key as `;packs=` (the server checks no CD keys, and searches go by
-    /// them), or `None` to say nothing.
+    /// The CD key goes to the server with this client's release after it (`;client=0.1.4`: the
+    /// server refuses clients older than it lets in) and `packs`, the numbers of the DLC packs
+    /// installed (`dlc::installed_numbers`), as `;packs=` (searches go by them), or `None` to say
+    /// nothing. The server checks no CD keys.
     #[must_use]
     pub fn new(config: &Config, packs: Option<&str>) -> Self {
-        let mut cd_key = config.cd_key.clone();
-        if let Some(packs) = packs {
-            let with = format!("{cd_key};packs={packs}");
-            // Too long for the game's buffer: the CD key alone, and the server takes it the player
-            // has every pack, as before.
-            if with.len() <= MAX_DETAIL {
-                cd_key = with;
-            }
-        }
+        let release = format!(";client={}", env!("CROSSCOM_RELEASE"));
+        let packs = packs.map(|p| format!(";packs={p}")).unwrap_or_default();
+        // Too long for the game's buffer: the release alone (the server then takes it the player
+        // has every pack, as before), or the CD key alone.
+        let cd_key = [format!("{}{release}{packs}", config.cd_key), format!("{}{release}", config.cd_key)]
+            .into_iter()
+            .find(|with| with.len() <= MAX_DETAIL)
+            .unwrap_or_else(|| config.cd_key.clone());
         // The settings are checked for NULs (and their lengths) when they're read, so these can't
         // fail; the lengths are checked again here, as the game's buffers are what count.
         Self {
@@ -206,7 +206,7 @@ mod tests {
         };
         let login = Login::new(&config, None);
         assert_eq!(login.username.as_bytes_with_nul(), b"Kozak\0");
-        assert_eq!(login.cd_key.as_bytes_with_nul(), b"AAAA-BBBB\0");
+        assert_eq!(login.cd_key.as_bytes_with_nul(), format!("AAAA-BBBB;client={}\0", env!("CROSSCOM_RELEASE")).as_bytes());
         assert_eq!(String::from_utf16(&login.password[..login.password.len() - 1]).unwrap(), "p4ssword!");
         assert_eq!(login.password.last(), Some(&0));
     }
@@ -251,13 +251,21 @@ mod tests {
             cd_key: "AAAA-BBBB".into(),
             ..Config::default()
         };
-        assert_eq!(Login::new(&config, Some("13")).cd_key.as_bytes(), b"AAAA-BBBB;packs=13");
-        assert_eq!(Login::new(&config, Some("")).cd_key.as_bytes(), b"AAAA-BBBB;packs=");
+        let release = env!("CROSSCOM_RELEASE");
+        let key = |config: &Config, packs| Login::new(config, packs).cd_key.into_string().unwrap();
+        assert_eq!(key(&config, Some("13")), format!("AAAA-BBBB;client={release};packs=13"));
+        assert_eq!(key(&config, Some("")), format!("AAAA-BBBB;client={release};packs="));
+        assert_eq!(key(&config, None), format!("AAAA-BBBB;client={release}"));
         let long = Config {
-            cd_key: "K".repeat(70),
+            cd_key: "K".repeat(60),
             ..Config::default()
         };
-        assert_eq!(Login::new(&long, Some("123")).cd_key.as_bytes(), "K".repeat(70).as_bytes(), "never past the game's buffer");
+        assert_eq!(key(&long, Some("123")), format!("{};client={release}", "K".repeat(60)), "the release before the packs");
+        let longer = Config {
+            cd_key: "K".repeat(75),
+            ..Config::default()
+        };
+        assert_eq!(key(&longer, Some("123")), "K".repeat(75), "never past the game's buffer");
         assert!(
             Login::new(
                 &Config {

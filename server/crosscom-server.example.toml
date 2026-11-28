@@ -24,3 +24,7 @@ log_level = "info"
 # Their X-Forwarded-For names the client, and passwords through them are taken only over HTTPS.
 # For example ["172.31.80.10"] (docker/compose.https.yaml sets this).
 trusted_proxies = []
+
+# The oldest Cross-Com release whose launcher and game client may sign in (older ones are told to
+# update); "off" lets any in. Unset: this server's own release.
+# min_client_version = "0.1.4"

@@ -168,6 +168,35 @@ pub struct Info {
     pub version: String,
     pub players_online: u32,
     pub news: Vec<News>,
+    /// The oldest Cross-Com release the server lets in, if it has a limit (older servers don't
+    /// say).
+    #[serde(default)]
+    pub min_client: Option<String>,
+}
+
+impl Info {
+    /// Why this launcher (and the client it installs) can't play there, if the server needs a
+    /// newer release.
+    #[must_use]
+    pub fn needs_newer(&self) -> Option<String> {
+        needs_newer(self.min_client.as_deref()?, RELEASE)
+    }
+}
+
+/// Why `ours` can't play on a server needing `minimum`, if it can't.
+fn needs_newer(minimum: &str, ours: &str) -> Option<String> {
+    let parse = |v: &str| -> Option<[u32; 3]> {
+        let mut parts = v.trim().split('-').next()?.split('.').map(|p| p.parse().ok());
+        let v = [parts.next()??, parts.next()??, parts.next()??];
+        parts.next().is_none().then_some(v)
+    };
+    (parse(ours)? < parse(minimum)?).then(|| {
+        format!(
+            "This server needs Cross-Com {} or newer, and this launcher is {ours}. Update the launcher: it offers the update in the bar under its title, or download the latest release from {}.",
+            minimum.trim(),
+            crate::update::RELEASES_PAGE
+        )
+    })
 }
 
 /// A news item, as the game shows it.
@@ -319,13 +348,19 @@ fn login_body(host: &str, identity: &Identity, time: i64) -> serde_json::Value {
     })
 }
 
+/// This launcher's release, which it tells servers as it signs in and signs up: a server refuses
+/// launchers older than it lets in (its `min_client_version`), saying what to do.
+pub const RELEASE: &str = env!("CROSSCOM_RELEASE");
+/// The header it's told in.
+const RELEASE_HEADER: &str = "X-Crosscom-Launcher";
+
 /// Posts JSON to the server's API: over HTTPS, or plain HTTP to a server at a private address
 /// where nothing answers on the HTTPS port. The status and the answer's text.
 fn post_json(server: &str, path: &str, body: &str) -> Result<(u16, String), String> {
     let host = host(server);
     // A server hosted from a player's launcher: its own certificate, which `http` checks.
     if crosscom_client_common::http::is_pinned(&host) {
-        let headers = [("Content-Type", "application/json".to_owned())];
+        let headers = [("Content-Type", "application/json".to_owned()), (RELEASE_HEADER, RELEASE.to_owned())];
         let answer = crosscom_client_common::http::request(&host, "POST", path, &headers, body.as_bytes(), TIMEOUT).map_err(|e| e.0)?;
         return Ok((answer.status, String::from_utf8_lossy(&answer.body).into_owned()));
     }
@@ -347,7 +382,7 @@ fn post_json(server: &str, path: &str, body: &str) -> Result<(u16, String), Stri
 /// Posts JSON; the status and the answer's text. No `Origin`: the server refuses posts from web
 /// pages.
 fn post(url: &str, body: &str) -> Result<(u16, String), ureq::Error> {
-    let mut response = agent().post(url).header("Content-Type", "application/json").send(body)?;
+    let mut response = agent().post(url).header("Content-Type", "application/json").header(RELEASE_HEADER, RELEASE).send(body)?;
     let status = response.status().as_u16();
     Ok((status, response.body_mut().read_to_string().unwrap_or_default()))
 }
@@ -394,6 +429,16 @@ mod join_code_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_server_needing_a_newer_release_says_so() {
+        assert!(needs_newer("0.1.5", "0.1.4")
+            .unwrap()
+            .contains("needs Cross-Com 0.1.5 or newer, and this launcher is 0.1.4"));
+        assert_eq!(needs_newer("0.1.4", "0.1.4-dev"), None);
+        assert_eq!(needs_newer("0.1.3", "0.1.4"), None);
+        assert_eq!(needs_newer("rubbish", "0.1.4"), None, "nothing to go by");
+    }
+
     use super::*;
 
     #[test]

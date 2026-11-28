@@ -136,7 +136,7 @@ export component Dot inherits Rectangle {
     width: 7px;
     height: 7px;
     border-radius: 3.5px;
-    background: tone == "up" ? Theme.good : tone == "down" ? Theme.bad : Theme.muted;
+    background: tone == "up" ? Theme.good : tone == "down" || tone == "outdated" ? Theme.bad : Theme.muted;
     opacity: tone == "asking" && !Theme.reduced-motion ? 0.4 + 0.6 * Math.abs(Math.sin(animation-tick() / 1000ms * 180deg)) : 1;
 }
 

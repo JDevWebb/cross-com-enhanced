@@ -139,7 +139,8 @@ async fn sign_in(auth: SocketAddr, name: &str, password: &str) -> Result<(u32, S
             UbiAuthenticationLoginCustomData {
                 data: quazal::rmc::types::Data,
                 user_name: name.into(),
-                online_key: "AAAA-BBBB-CCCC-DDDD".into(),
+                // As the game's client says it: its release (servers refuse older ones).
+                online_key: concat!("AAAA-BBBB-CCCC-DDDD;client=", env!("CROSSCOM_RELEASE")).into(),
                 password: password.into(),
             }
             .to_bytes(),

@@ -361,7 +361,12 @@ fn load_news(w: &AppWindow, l: &Arc<Launcher>) {
         |w, answer| {
             w.set_news_loading(false);
             let (state, detail, news, note) = match answer {
-                Ok(Some(info)) => ("up", server_detail(Some(&info)), info.news.iter().map(news_row).collect(), "No news from the server."),
+                // Up, but needing a newer release than this launcher: it refuses its sign-ins and
+                // its game's, so that's what's said.
+                Ok(Some(info)) => match info.needs_newer() {
+                    Some(why) => ("outdated", why, info.news.iter().map(news_row).collect(), "No news from the server."),
+                    None => ("up", server_detail(Some(&info)), info.news.iter().map(news_row).collect(), "No news from the server."),
+                },
                 Ok(None) => ("up", server_detail(None), Vec::new(), "This server doesn't share its news with the launcher."),
                 Err(e) => ("down", e, Vec::new(), "The server didn't answer, so there's no news."),
             };
@@ -1519,6 +1524,7 @@ mod tests {
             version: "0.1.0".into(),
             players_online: 1,
             news: Vec::new(),
+            min_client: None,
         };
         assert_eq!(server_detail(Some(&info)), "1 player online · server 0.1.0");
         assert!(server_detail(None).contains("older server"));

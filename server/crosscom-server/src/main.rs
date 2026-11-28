@@ -19,6 +19,7 @@ mod announce;
 mod api;
 mod check_host;
 mod clans;
+mod clients;
 mod config;
 mod connections;
 mod dares;
@@ -402,6 +403,12 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     }
     if !config.trusted_proxies.is_empty() {
         info!(logger, "HTTP behind a proxy at {}", config.trusted_proxies.join(", "));
+    }
+    // Checked as the settings were read.
+    clients::set_minimum(config.min_client().unwrap_or_default());
+    match clients::minimum() {
+        Some(minimum) => info!(logger, "Launchers and game clients older than Cross-Com {minimum} are refused (min_client_version)"),
+        None => info!(logger, "Launchers and game clients of any version may sign in (min_client_version = \"off\")"),
     }
     if config.signup && config.signup_code.is_none() {
         info!(logger, "Sign-up is open to anyone who can reach this server (no signup_code)");

@@ -25,6 +25,9 @@ services:
       CROSSCOM_LOG_LEVEL: ${CROSSCOM_LOG_LEVEL:-info}
       # Players' logs, kept in the volume (logs/); false turns them off.
       CROSSCOM_ACCEPT_LOGS: ${CROSSCOM_ACCEPT_LOGS:-true}
+      # The oldest Cross-Com release whose launcher and game client may sign in ("off": any);
+      # empty: the server's own release (docs/hosting.md#older-clients).
+      CROSSCOM_MIN_CLIENT_VERSION: ${CROSSCOM_MIN_CLIENT_VERSION:-}
     ports:
       - "80:80/tcp"          # online config (the game always asks on port 80), launcher API, sign-up, players' logs
       - "21030:21030/udp"    # sign-in

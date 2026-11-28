@@ -174,7 +174,7 @@ export component PlayScreen inherits Rectangle {
                                 width: 10px;
                                 height: 10px;
                                 border-radius: 5px;
-                                background: root.server-state == "up" ? Theme.good : root.server-state == "down" ? Theme.bad : Theme.muted;
+                                background: root.server-state == "up" ? Theme.good : root.server-state == "down" || root.server-state == "outdated" ? Theme.bad : Theme.muted;
                                 border-width: 2px;
                                 border-color: Theme.surface;
                             }
@@ -262,7 +262,7 @@ export component PlayScreen inherits Rectangle {
                             }
                             Text {
                                 text: root.server-detail;
-                                color: root.server-state == "down" ? Theme.bad : Theme.muted;
+                                color: root.server-state == "down" || root.server-state == "outdated" ? Theme.bad : Theme.muted;
                                 font-size: 12.5px;
                                 overflow: elide;
                             }
@@ -375,8 +375,8 @@ export component PlayScreen inherits Rectangle {
                     alignment: start;
                     StatusLine {
                         label: "Server";
-                        value: root.server-state == "up" ? "Online" : root.server-state == "down" ? "Offline" : "Checking";
-                        tone: root.server-state == "up" ? "good" : root.server-state == "down" ? "bad" : "muted";
+                        value: root.server-state == "up" ? "Online" : root.server-state == "down" ? "Offline" : root.server-state == "outdated" ? "Needs a newer launcher" : "Checking";
+                        tone: root.server-state == "up" ? "good" : root.server-state == "down" || root.server-state == "outdated" ? "bad" : "muted";
                         detail: root.info.server + (root.info.community && root.community-status != "" ? " · " + root.community-status : "");
                     }
                     StatusLine {

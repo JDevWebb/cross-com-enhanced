@@ -3,8 +3,12 @@
 //! scripts/verify-release.sh (where `sign-release.sh --keygen` writes it), and where releases are
 //! listed. A test build can set both: CROSSCOM_RELEASE_KEY (the key, its SubjectPublicKeyInfo
 //! in base64) and CROSSCOM_UPDATE_FROM (an HTTPS address answering as GitHub's latest release).
+//! And the release number (CROSSCOM_RELEASE), which the launcher tells servers as it signs in.
+
+include!("../build/release.rs");
 
 fn main() {
+    release();
     println!("cargo:rerun-if-env-changed=CROSSCOM_RELEASE_KEY");
     println!("cargo:rerun-if-env-changed=CROSSCOM_UPDATE_FROM");
     let script = std::path::Path::new(&std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR")).join("../scripts/verify-release.sh");

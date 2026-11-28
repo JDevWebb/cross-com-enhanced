@@ -63,6 +63,7 @@ In `docker/.env` (or the environment):
 | `CROSSCOM_ACCEPT_LOGS` | `true` | `false` turns [players' logs](#players-logs) off |
 | `CROSSCOM_LOGS_MAX_MB` | `2048` | The most players' logs may take in all, in MiB; past it the oldest go |
 | `CROSSCOM_LOGS_KEEP_DAYS` | `30` | Days players' logs are kept |
+| `CROSSCOM_MIN_CLIENT_VERSION` | the server's release | The oldest Cross-Com release whose launcher and game client [may sign in](#older-clients), or `off` |
 
 Everything else can go in `crosscom-server.toml` in the volume (see below); the environment wins
 over the file.
@@ -188,6 +189,7 @@ log_level = "info"
 # logs_dir = "logs"
 # logs_max_mb = 2048
 # logs_keep_days = 30
+# min_client_version = "0.1.4"       # older launchers and clients refused (see below); "off" for any
 ```
 
 and run `target/release/crosscom-server --config crosscom-server.toml`. Port 80 needs root or, on
@@ -586,3 +588,22 @@ docker compose -f docker/compose.yaml up -d --build
 ```
 
 Accounts and statistics stay in the volume.
+
+### Older clients
+
+A server refuses launchers and game clients older than its own release (from 0.1.4: they say
+their release as they sign in, and one that says nothing is older), so everyone playing on it runs
+what it was made for. The player is told what to do:
+
+- **An older launcher** signing in or signing up gets `426 Upgrade Required` and "This server needs
+  Cross-Com 0.1.5 or newer, and this launcher is 0.1.4. Update the launcher…", which it shows. A
+  current launcher reads the server's minimum from `/api/info` (`min_client`), says so on its Play
+  page, and doesn't start a game the server would turn away.
+- **An older game client** (the game started without the launcher, from Steam or Ubisoft Connect,
+  with an old Cross-Com client in it) is refused as it signs in; the game only shows that it can't
+  connect, and the server's log says why. Play in an up-to-date launcher updates the client.
+
+Upgrading the server therefore means players update too: the launcher offers each release as it
+comes out. To let older ones in while they do, set `min_client_version` (`CROSSCOM_MIN_CLIENT_VERSION`)
+to the oldest release to let in, such as `0.1.4`, or `off` for any. Logs and router reports are
+taken from any client, old or new.

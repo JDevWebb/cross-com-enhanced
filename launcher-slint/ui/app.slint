@@ -446,6 +446,7 @@ export component AppWindow inherits Window {
                         : root.play-said != "" ? root.play-said
                         : root.setup-busy ? "Setting up…"
                         : root.logs-sending ? "Sending the game's logs…"
+                        : root.server-state == "outdated" ? root.server-detail
                         : root.server-state == "down" ? "The server didn't answer: " + root.server-detail
                         : root.server-state == "asking" ? "Asking " + root.info.server + "…"
                         : "Signed in to " + root.info.server + " as " + root.info.account;
@@ -453,7 +454,7 @@ export component AppWindow inherits Window {
                         : root.shown == "setup" || !root.info.ready ? "warn"
                         : root.starting || root.setup-busy || root.logs-sending || (root.play-said == "" && root.server-state == "asking") ? "busy"
                         : root.play-said != "" ? (root.play-failed ? "bad" : "good")
-                        : root.server-state == "down" ? "bad"
+                        : root.server-state == "down" || root.server-state == "outdated" ? "bad"
                         : "good";
                 }
             }

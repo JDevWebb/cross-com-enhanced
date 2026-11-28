@@ -487,12 +487,21 @@ impl Launcher {
         let exe = dir.join(if prefs.dx9 { game::EXE_DX9 } else { game::EXE_DX11 });
         // A game set up by an older launcher has no minimum: it gets the default before it starts.
         let config = settings::client(&dir);
+        let server = config.server.clone().filter(|s| !s.is_empty());
         if config.quick_match_min_players.is_none() && !config.username.is_empty() {
             let config = Config {
                 quick_match_min_players: Some(DEFAULT_MIN_PLAYERS),
                 ..config
             };
             settings::save_client(&dir, &config, &settings::overlay(&dir))?;
+        }
+        // A server that needs a newer release refuses the game as it signs in, which the game
+        // only shows as a failed connection: said here instead. (A server that doesn't answer
+        // now is left to the game.)
+        if let Some(host) = server {
+            if let Some(why) = server::info(&host).ok().flatten().and_then(|info| info.needs_newer()) {
+                return Err(why);
+            }
         }
         let mut updated = false;
         if let Some(files) = client::files() {

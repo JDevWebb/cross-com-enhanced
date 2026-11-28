@@ -75,6 +75,10 @@ struct Info {
     /// on the internet (`here`).
     #[serde(skip_serializing_if = "Option::is_none")]
     public_address: Option<String>,
+    /// The oldest Cross-Com release whose launcher and game client it lets in, if it has a limit
+    /// (`clients`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_client: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -158,6 +162,7 @@ impl Api {
             news: news::shown(&news::load(&self.news, logger), now),
             udp_ports: self.udp_ports.clone(),
             public_address: crate::here::public().map(|ip| ip.to_string()),
+            min_client: crate::clients::minimum(),
         };
         serde_json::to_string(&info).unwrap_or_default()
     }

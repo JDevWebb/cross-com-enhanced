@@ -57,6 +57,9 @@ pub struct Config {
     /// `public_address` is: for a server hosted from the launcher for its network and VPN. Off by
     /// default: a server in a container would give its container's own address.
     pub answer_as_reached: bool,
+    /// The oldest Cross-Com release whose launcher and game client may sign in (`0.1.4`), or
+    /// `off` for any; unset, this server's own release (see `clients.rs`).
+    pub min_client_version: Option<String>,
 }
 
 impl Default for Config {
@@ -79,6 +82,7 @@ impl Default for Config {
             logs_keep_days: 30,
             https_port: None,
             answer_as_reached: false,
+            min_client_version: None,
         }
     }
 }
@@ -97,7 +101,8 @@ impl Config {
     /// `CROSSCOM_PUBLIC_ADDRESS`, `CROSSCOM_LOG_LEVEL`, `CROSSCOM_SIGNUP` (`true` or `false`) and
     /// `CROSSCOM_SIGNUP_CODE` and `CROSSCOM_TRUSTED_PROXIES` (separated by commas or spaces),
     /// `CROSSCOM_ACCEPT_LOGS` (`true` or `false`), `CROSSCOM_LOGS_MAX_MB` and
-    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`. `var` looks one up.
+    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`. `var`
+    /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
         if let Some(address) = var("CROSSCOM_PUBLIC_ADDRESS") {
@@ -123,6 +128,9 @@ impl Config {
         }
         if let Some(port) = var("CROSSCOM_HTTPS_PORT") {
             self.https_port = Some(port.trim().parse().map_err(|_| format!("CROSSCOM_HTTPS_PORT is a port, not {port:?}"))?);
+        }
+        if let Some(version) = var("CROSSCOM_MIN_CLIENT_VERSION") {
+            self.min_client_version = Some(version.trim().into());
         }
         if let Some(proxies) = var("CROSSCOM_TRUSTED_PROXIES") {
             self.trusted_proxies = proxies.split([',', ' ']).filter(|p| !p.is_empty()).map(str::to_owned).collect();
@@ -160,6 +168,7 @@ impl Config {
     /// Refuses a sign-up code short enough to guess, and proxies that aren't addresses.
     fn check(&self) -> Result<(), String> {
         self.trusted_proxies()?;
+        self.min_client()?;
         if self.https_port.is_some() && !(self.listen_ip.is_unspecified() || self.listen_ip.is_loopback()) {
             return Err("https_port needs listen_ip to be all addresses (0.0.0.0) or this machine's: the server's HTTPS passes requests to its HTTP side on 127.0.0.1".into());
         }
@@ -173,6 +182,11 @@ impl Config {
             )),
             _ => Ok(()),
         }
+    }
+
+    /// The oldest client release let in (`min_client_version`), or none.
+    pub fn min_client(&self) -> Result<Option<[u32; 3]>, String> {
+        crate::clients::minimum_from(self.min_client_version.as_deref())
     }
 
     /// The public address as an IP address, looking the name up if it is one. Station URLs need an

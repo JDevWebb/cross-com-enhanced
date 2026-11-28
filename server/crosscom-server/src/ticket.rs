@@ -246,6 +246,11 @@ impl<CI> TicketGrantingProtocolServerTrait<CI> for TicketGranting {
             warn!(logger, "sign-in from {} refused: not a valid name", ci.address());
             return Err(Error::AccessDenied);
         }
+        // An outdated client is refused before its password is checked: one retrying costs nothing.
+        if let Err(why) = crate::clients::check(crate::clients::Kind::Game, crate::clients::from_online_key(&login.online_key)) {
+            warn!(logger, "sign-in as {:?} from {} refused: {why}", login.user_name, ci.address());
+            return Err(Error::AccessDenied);
+        }
         let Some(attempt) = self.failed.try_begin(from, &login.user_name, Instant::now()) else {
             warn!(logger, "sign-in as {:?} from {} refused: too many failed sign-ins", login.user_name, ci.address());
             return Err(Error::AccessDenied);
