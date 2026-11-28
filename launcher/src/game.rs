@@ -156,9 +156,28 @@ pub fn install(game: &Path, client: &[File]) -> Result<(), String> {
         if current.is_file() && !kept.exists() {
             std::fs::copy(&current, &kept).map_err(|e| format!("couldn't keep the game's {dll}: {e}"))?;
         }
-        std::fs::write(&current, bytes).map_err(|e| format!("couldn't install {dll}: {e} (is the game running?)"))?;
+        replace(&current, bytes).map_err(|e| format!("couldn't install {dll}: {e} (is the game running?)"))?;
     }
     Ok(())
+}
+
+/// Puts `bytes` at `path` as a new file (written beside it, then moved over it) rather than
+/// rewriting the file there: a game running under Wine has its DLLs mapped and dies when they're
+/// rewritten under it, while a new file leaves it its own. (On Windows the move is refused while
+/// the game has them open, as the write was.)
+fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut new = path.as_os_str().to_owned();
+    new.push(".new");
+    let new = PathBuf::from(new);
+    std::fs::write(&new, bytes)
+        .and_then(|()| match std::fs::metadata(path) {
+            Ok(was) => std::fs::set_permissions(&new, was.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&new, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })
 }
 
 /// Puts the game's own DLLs back.
@@ -166,8 +185,8 @@ pub fn restore(game: &Path) -> Result<(), String> {
     for dll in CLIENT_DLLS {
         let kept = original(game, dll);
         if kept.is_file() {
-            std::fs::copy(&kept, game.join(dll)).map_err(|e| format!("couldn't restore {dll}: {e} (is the game running?)"))?;
-            std::fs::remove_file(&kept).map_err(|e| format!("couldn't tidy up {}: {e}", kept.display()))?;
+            // Moved, not copied over: see [`replace`].
+            std::fs::rename(&kept, game.join(dll)).map_err(|e| format!("couldn't restore {dll}: {e} (is the game running?)"))?;
         }
     }
     Ok(())
@@ -226,6 +245,28 @@ mod tests {
         restore(game.path()).unwrap();
         assert_eq!(std::fs::read(game.path().join(CLIENT_DLLS[0])).unwrap(), b"ubisoft");
         assert_eq!(installed(game.path(), &newer), Installed::No);
+    }
+
+    /// A running game (under Wine) keeps the DLLs it has open: they're new files, not rewritten.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_game_keeps_the_dlls_it_has() {
+        use std::io::Read;
+        let game = game();
+        let dll = game.path().join(CLIENT_DLLS[0]);
+        let had = |mut open: std::fs::File| {
+            let mut had = Vec::new();
+            open.read_to_end(&mut had).unwrap();
+            had
+        };
+        let open = std::fs::File::open(&dll).unwrap();
+        install(game.path(), &client(b"cross-com 1")).unwrap();
+        assert_eq!(had(open), b"ubisoft");
+        let open = std::fs::File::open(&dll).unwrap();
+        restore(game.path()).unwrap();
+        assert_eq!(had(open), b"cross-com 1");
+        let names: Vec<_> = std::fs::read_dir(game.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert!(!names.iter().any(|n| n.to_string_lossy().ends_with(".new")), "{names:?}");
     }
 
     #[test]
