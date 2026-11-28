@@ -10,6 +10,7 @@ pub mod game;
 pub mod hosting;
 pub mod identity;
 pub mod logs;
+pub mod progress;
 pub mod server;
 pub mod settings;
 pub mod update;

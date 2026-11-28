@@ -28,13 +28,15 @@ ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 # brings anyway), and the signature's base64.
 ring = "0.17"
 base64 = "0.22"
+# Finding the statistics tables' name fast in the game's memory (`progress`).
+memchr = "2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"
 # Asking Windows' permission to add the game's firewall rules (`firewall`), where Windows' own
 # programs are (`windows_dirs`), and encrypting the player's identity for the Windows user
 # (`identity`).
-windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell", "Win32_System_JobObjects", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory"] }
 
 [dev-dependencies]
 tempfile = "3"

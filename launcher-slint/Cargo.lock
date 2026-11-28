@@ -991,6 +991,7 @@ dependencies = [
  "base64 0.22.1",
  "crosscom-client-common",
  "crosscom-identity",
+ "memchr",
  "ring",
  "serde",
  "serde_json",

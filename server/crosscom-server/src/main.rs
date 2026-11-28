@@ -11,6 +11,7 @@
 //! crosscom-server [--config crosscom-server.toml] add-account NAME [PASSWORD | -]
 //! crosscom-server [--config crosscom-server.toml] logs [list | show REPORT]
 //! crosscom-server [--config crosscom-server.toml] connections [DAYS]
+//! crosscom-server [--config crosscom-server.toml] imports [list | undo NAME]
 //! ```
 
 mod accounts;
@@ -25,6 +26,7 @@ mod fixed;
 mod friends;
 mod game_session;
 mod here;
+mod imports;
 mod invitations;
 mod leaderboard;
 mod logs;
@@ -85,9 +87,13 @@ enum Command {
     ShowLog(String),
     /// The connection records of the last so many days, summed up (`connections`).
     Connections(u64),
+    /// The progress players have brought over from other servers (`imports`).
+    ListImports,
+    /// Puts an account's statistics back as they were before its import (`imports undo NAME`).
+    UndoImport(String),
 }
 
-const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT] | connections [DAYS]]";
+const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT] | connections [DAYS] | imports [list | undo NAME]]";
 
 fn parse_args() -> Result<(PathBuf, Command), String> {
     parse(std::env::args().skip(1))
@@ -119,6 +125,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Command), S
         [cmd, sub, id] if cmd == "logs" && sub == "show" => Command::ShowLog(id.clone()),
         [cmd] if cmd == "connections" => Command::Connections(30),
         [cmd, days] if cmd == "connections" => Command::Connections(days.parse().map_err(|_| format!("{days} isn't a number of days"))?),
+        [cmd] if cmd == "imports" => Command::ListImports,
+        [cmd, sub] if cmd == "imports" && sub == "list" => Command::ListImports,
+        [cmd, sub, name] if cmd == "imports" && sub == "undo" => Command::UndoImport(name.clone()),
         _ => return Err(USAGE.into()),
     };
     Ok((config, command))
@@ -170,7 +179,7 @@ fn main() -> ExitCode {
                 }
             };
         }
-        Command::Serve | Command::AddAccount { .. } | Command::Connections(_) => {}
+        Command::Serve | Command::AddAccount { .. } | Command::Connections(_) | Command::ListImports | Command::UndoImport(_) => {}
     }
     let accounts = match Accounts::open(&config.database) {
         Ok(accounts) => Arc::new(accounts),
@@ -209,7 +218,58 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::ListImports | Command::UndoImport(_) => imports(&config, &accounts, &command),
         Command::ListLogs | Command::ShowLog(_) => ExitCode::SUCCESS,
+    }
+}
+
+/// `imports` and `imports undo NAME`.
+fn imports(config: &Config, accounts: &Accounts, command: &Command) -> ExitCode {
+    let stats = match stats::Store::open(&config.database) {
+        Ok(stats) => stats,
+        Err(e) => {
+            eprintln!("couldn't open {}: {e}", config.database.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let name = |pid: u32| accounts.name(pid).ok().flatten().unwrap_or_else(|| format!("{pid:#x}"));
+    match command {
+        Command::UndoImport(who) => {
+            let Ok(Some(pid)) = accounts.pid(who) else {
+                eprintln!("no account {who}");
+                return ExitCode::FAILURE;
+            };
+            match stats.undo_import(pid) {
+                Ok(true) => {
+                    println!("{}'s statistics are back as they were before their import; they may import again", name(pid));
+                    ExitCode::SUCCESS
+                }
+                Ok(false) => {
+                    eprintln!("{} hasn't brought progress over", name(pid));
+                    ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("couldn't undo it: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => match stats.imports() {
+            Ok(imports) => {
+                if imports.is_empty() {
+                    println!("No one has brought progress over.");
+                }
+                for i in imports {
+                    let played = if i.played { "played here since" } else { "not played here yet (off the leaderboard)" };
+                    println!("{}  {}  {} rows, {played}", i.time, name(i.pid), i.rows);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("couldn't read the imports: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 

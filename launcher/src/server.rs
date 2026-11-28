@@ -267,6 +267,34 @@ pub fn key_login(server: &str, identity: &Identity) -> Result<Option<Account>, S
     }
 }
 
+/// Brings `rows` (progress from another server, `progress`) into `identity`'s account on the
+/// server: how many it took, or why it didn't.
+pub fn import_progress(server: &str, identity: &Identity, rows: &[crosscom_identity::import::Row]) -> Result<u64, String> {
+    let body = import_body(&host(server), identity, rows, crosscom_identity::now());
+    let (status, text) = post_json(server, "/api/import-progress", &body.to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    match (status, json["rows"].as_u64(), json["error"].as_str()) {
+        (200, Some(taken), _) => Ok(taken),
+        (404, _, None) => Err(format!("{} doesn't take progress from other servers (it's older than this launcher)", host(server))),
+        (404, _, Some(_)) => Err(format!("this PC's identity has no account on {} yet: Setup makes one", host(server))),
+        (_, _, Some(error)) => Err(error.to_owned()),
+        _ => Err(format!("the server refused ({status})")),
+    }
+}
+
+/// What `POST /api/import-progress` is sent: the rows (in hex), and the identity's signature
+/// for them on `host` at `time`.
+fn import_body(host: &str, identity: &Identity, rows: &[crosscom_identity::import::Row], time: i64) -> serde_json::Value {
+    let hex: String = crosscom_identity::import::encode(rows).iter().map(|b| format!("{b:02x}")).collect();
+    json!({
+        "global_id": identity.global_id(),
+        "time": time,
+        "host": host,
+        "rows": hex,
+        "signature": identity.sign_import(host, time, rows),
+    })
+}
+
 /// What `POST /accounts` is sent: the name, and the identity's signature for it on `host` at
 /// `time`.
 fn signup_body(host: &str, identity: &Identity, name: &str, code: &str, time: i64) -> serde_json::Value {

@@ -310,6 +310,23 @@ fn answer(logger: &Logger, mut stream: TcpStream, http: &Http, conn: &Conn) -> s
         // A log is bigger than the buffer, and slower: read on its own terms.
         return answer_logs(logger, stream, http, peer.ip(), &head, &buf[end + 4..len]);
     }
+    if let (Some(end), Route::ImportProgress) = (head_end, &route) {
+        // An import is bigger than the buffer too: read whole, as far as it may be.
+        let wanted = end + 4 + content_length(&head).unwrap_or(0).min(crate::api::MAX_IMPORT_BODY + 1);
+        let mut request = buf[..len].to_vec();
+        request.resize(wanted.max(len), 0);
+        while len < wanted {
+            let n = read_by(&mut stream, &mut request[len..wanted], deadline, REQUEST_DEADLINE, "request")?;
+            if n == 0 {
+                break;
+            }
+            len += n;
+        }
+        let Some((status, body)) = respond(logger, http, peer, &request[..len]) else {
+            return Ok(());
+        };
+        return send(&mut stream, status, &body);
+    }
     // Then any body, as far as the buffer goes.
     if let Some(end) = head_end {
         let wanted = end + 4 + content_length(&head).unwrap_or(0).min(buf.len());
@@ -391,6 +408,7 @@ enum Route {
     SignUp,
     Info,
     KeyLogin,
+    ImportProgress,
     Leaderboard,
     Logs,
     Forward,
@@ -410,6 +428,7 @@ fn route(request_line: &str) -> Route {
         ("GET", crate::api::INFO_PATH) => Route::Info,
         ("GET", crate::leaderboard::PATH) => Route::Leaderboard,
         ("POST", crate::api::KEY_LOGIN_PATH) => Route::KeyLogin,
+        ("POST", crate::api::IMPORT_PATH) => Route::ImportProgress,
         ("POST", crate::logs::PATH) => Route::Logs,
         ("POST", crate::reach::FORWARD_PATH) => Route::Forward,
         ("POST", crate::reach::REACH_PATH) => Route::Reach,
@@ -437,7 +456,7 @@ fn respond(logger: &Logger, http: &Http, peer: SocketAddr, request: &[u8]) -> Op
     let connected_from = peer.ip().to_canonical();
     let peer = client.address;
     let route = route(line);
-    if matches!(route, Route::KeyLogin | Route::SignUp) && !client.may_send_passwords() {
+    if matches!(route, Route::KeyLogin | Route::SignUp | Route::ImportProgress) && !client.may_send_passwords() {
         warn!(logger, "{peer}: a sign-in or sign-up through the proxy without HTTPS, refused");
         return Some(crate::signup::error("403 Forbidden", "this server signs players in over HTTPS only"));
     }
@@ -537,6 +556,17 @@ fn respond(logger: &Logger, http: &Http, peer: SocketAddr, request: &[u8]) -> Op
                 (status, json)
             }
         },
+        Route::ImportProgress => match body(crate::api::MAX_IMPORT_BODY) {
+            None => too_big(),
+            Some(body) => {
+                let ((status, json), name) = http.api.import_progress(peer, header(&head, "host"), body);
+                match name {
+                    Some(name) => info!(logger, "{peer}: {name} brought their progress over from another server: {json}"),
+                    None => info!(logger, "{peer}: progress import refused, {status}: {json}"),
+                }
+                (status, json)
+            }
+        },
         Route::SignUp if http.signup.is_some() => match (body(crate::signup::MAX_BODY), http.signup.as_ref()) {
             (Some(body), Some(signup)) => {
                 let ((status, json), made) = signup.handle(peer, header(&head, "host"), body);
@@ -580,7 +610,7 @@ fn content_length(head: &str) -> Option<usize> {
 /// and one to the JSON routes that isn't `application/json` too (`415`). Logs are `text/plain`,
 /// but need `X-Crosscom-Account`, a header a page can't add without asking either.
 fn from_a_web_page(route: &Route, head: &str) -> Option<crate::signup::Answer> {
-    if !matches!(route, Route::KeyLogin | Route::SignUp | Route::Forward | Route::Reach | Route::Logs) {
+    if !matches!(route, Route::KeyLogin | Route::SignUp | Route::ImportProgress | Route::Forward | Route::Reach | Route::Logs) {
         return None;
     }
     let site = header(head, "sec-fetch-site").map(str::to_ascii_lowercase);

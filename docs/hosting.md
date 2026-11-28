@@ -341,6 +341,13 @@ answer" | "another server", "udp": [{"port": ..., "answers": true}]}`. Only the 
 address, only a public IPv4 one (`400` otherwise), up to 4 UDP ports, 3 checks a minute from an
 address (`429`).
 
+`POST /api/import-progress` with `{"global_id", "time", "host", "rows", "signature"}` brings a
+player's progress from another server into their account here (see
+[Progress from other servers](#progress-from-other-servers)): `rows` in hex, signed by their
+identity like a key sign-in. `200 {"rows": ...}` with how many were taken, `404` without an
+account here, `409` when the account has brought progress over before, `422` for numbers no game
+could have, `401` for a signature that doesn't match. Over HTTPS only, as sign-ins are.
+
 `GET /api/leaderboard?mode=conflict` ranks every player who has played that mode (`all`,
 `conflict`, `decoy`, `saboteur`, `siege`, `stockade` or `takeover`; `all` without one), from
 the numbers the game saves after each match: most wins first, then kills, then objectives, at
@@ -527,6 +534,35 @@ server about your router (your PC's address on your network, the port it forward
 how it handles ports), and the server records how each join into a match went, by account and
 without addresses, for 90 days. Turning off port forwarding in the launcher's Settings stops the
 router report."
+
+## Progress from other servers
+
+Players who played online somewhere else first can bring their progress with them, once: in the
+launcher, **Settings › Saves › Bring my progress over**. They start the game for the server they
+played on, wait in its main menu, and the launcher reads their statistics from the game's memory
+(the Career characters and loadouts, and the numbers the game keeps) and sends them here, signed
+by their identity.
+
+The launcher is open source, so anyone could send any numbers. The server takes an import on its
+own terms:
+
+- **Once per account.** A second import is refused.
+- **Only what a profile can hold:** no Career character above level 50, no negative leaderboard
+  number, nothing over the limits a game's own saving has. The challenges' numbers (about friends
+  on the other server) aren't taken.
+- **Off the leaderboard until played on.** An account that imported is left off the leaderboard
+  until it has played a ranked match here.
+- **Undone by you.** What the account had before is kept with the import.
+
+```sh
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml imports                # who brought progress over
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml imports undo Kozak     # back as it was before
+```
+
+Undoing an import puts the account's statistics back as they were before it (what they've played
+here since goes too), and lets them import again.
 
 ## Checking it works
 

@@ -769,6 +769,8 @@ fn open_settings(w: &AppWindow, l: &Arc<Launcher>, info: &core::Info) {
     show_logs(w, l);
     w.set_saves_said(s(""));
     show_saves(w, l);
+    let other = l.clone();
+    background(w, move || other.other_service(), |w, other| w.set_import_other(other));
 }
 
 /// Settings › Saves: the game's profiles, looked at off the window's thread.
@@ -830,6 +832,164 @@ fn saves_with_folder(w: &AppWindow, l: &Arc<Launcher>, title: &'static str, act:
         },
     );
 }
+/// Bringing progress over from another server (Settings › Saves): where it goes, the look
+/// going on (stopped by setting `cancel`), and what was found.
+struct Importing {
+    target: core::ImportTarget,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    rows: Vec<crosscom_launcher::progress::Row>,
+}
+
+static IMPORTING: std::sync::Mutex<Option<Importing>> = std::sync::Mutex::new(None);
+
+fn importing() -> std::sync::MutexGuard<'static, Option<Importing>> {
+    IMPORTING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// How often the game is looked at, how long for at most, and how many looks in a row must find
+/// the same before it's shown (the game reads its numbers in a few batches as its menus load).
+const IMPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+const IMPORT_FOR: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+const IMPORT_SAME: u32 = 3;
+
+/// The import's step as Saves shows it ("", "watching", "found", "sending"), and what it says.
+fn import_show(w: &AppWindow, step: &str, said: impl AsRef<str>, failed: bool) {
+    w.set_import_step(s(step));
+    w.set_import_said(s(said));
+    w.set_import_failed(failed);
+}
+
+/// Bring my progress over: gets the game ready for the other server, then looks at it now and
+/// then until it holds the player's progress.
+fn import_begin(w: &AppWindow, l: &Arc<Launcher>) {
+    let begun = l.clone();
+    w.set_import_step(s("sending"));
+    background(w, move || begun.import_begin(), {
+        let l = l.clone();
+        move |w, begun: Result<(core::ImportTarget, String), String>| match begun {
+            Err(e) => import_show(w, "", e, true),
+            Ok((target, said)) => {
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                *importing() = Some(Importing {
+                    target: target.clone(),
+                    cancel: cancel.clone(),
+                    rows: Vec::new(),
+                });
+                import_show(w, "watching", said, false);
+                import_watch(w, &l, target, cancel);
+            }
+        }
+    });
+}
+
+/// Looks at the game every few seconds (off the window's thread) until it holds the same
+/// progress a few looks running, it's cancelled, or it's been too long.
+fn import_watch(w: &AppWindow, l: &Arc<Launcher>, target: core::ImportTarget, cancel: Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::Ordering;
+
+    use crosscom_launcher::progress;
+    let weak = w.as_weak();
+    let l = l.clone();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let (mut last, mut same) = (0, 0);
+        let tell = |step: &'static str, said: String, failed: bool| {
+            let _ = weak.upgrade_in_event_loop(move |w| import_show(&w, step, said, failed));
+        };
+        while !cancel.load(Ordering::Relaxed) {
+            if started.elapsed() > IMPORT_FOR {
+                tell(
+                    "",
+                    "Stopped looking: the game didn't show your progress in 20 minutes. Try again once it's in its main menu.".into(),
+                    true,
+                );
+                break;
+            }
+            let found = progress::game_process().map(|pid| {
+                let mut collected = progress::Collected::default();
+                progress::look(pid).map(|tables| {
+                    collected.add(tables);
+                    collected
+                })
+            });
+            match found {
+                None => {
+                    same = 0;
+                }
+                Some(Err(e)) => {
+                    tell("", format!("Couldn't look at the game: {e}"), true);
+                    break;
+                }
+                Some(Ok(collected)) => {
+                    let rows = collected.rows();
+                    same = if !rows.is_empty() && rows.len() == last { same + 1 } else { 0 };
+                    last = rows.len();
+                    if same + 1 >= IMPORT_SAME && collected.player().is_some() {
+                        if let Some(refused) = l.import_refused(&target) {
+                            tell("", refused, true);
+                            break;
+                        }
+                        let said = import_summary(&collected, rows.len(), &target);
+                        if let Some(importing) = importing().as_mut() {
+                            importing.rows = rows;
+                        }
+                        tell("found", said, false);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(IMPORT_EVERY);
+        }
+    });
+}
+
+/// What was found, as Saves says it before it's sent.
+fn import_summary(collected: &crosscom_launcher::progress::Collected, rows: usize, target: &core::ImportTarget) -> String {
+    let mut levels: Vec<i32> = collected.characters().iter().map(|c| c.level).collect();
+    levels.sort_unstable_by(|a, b| b.cmp(a));
+    let career = match levels.as_slice() {
+        [] => "no Career characters".to_owned(),
+        [one] => format!("a Career character at level {one}"),
+        more => {
+            let (last, rest) = more.split_last().unwrap_or((&0, &[]));
+            let rest: Vec<String> = rest.iter().map(i32::to_string).collect();
+            format!("{} Career characters, at levels {} and {last}", more.len(), rest.join(", "))
+        }
+    };
+    format!(
+        "Found your progress in the game: {career}, {rows} numbers in all. Bring it into {}'s account on {}? It's done once, and replaces those same numbers there.",
+        target.account, target.server
+    )
+}
+
+/// Bring it over: sends what was found.
+fn import_send(w: &AppWindow, l: &Arc<Launcher>) {
+    let Some((target, rows)) = importing().as_ref().map(|i| (i.target.clone(), i.rows.clone())) else {
+        return;
+    };
+    w.set_import_step(s("sending"));
+    let l = l.clone();
+    background(
+        w,
+        move || l.import_send(&target, &rows),
+        |w, sent| {
+            *importing() = None;
+            match sent {
+                Ok(said) => import_show(w, "", said, false),
+                Err(e) => import_show(w, "", format!("Not brought over: {e}"), true),
+            }
+        },
+    );
+}
+
+/// Cancel: stops looking, and forgets what was found.
+fn import_cancel(w: &AppWindow) {
+    if let Some(importing) = importing().take() {
+        importing.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    import_show(w, "", "", false);
+}
+
 fn show_logs(w: &AppWindow, l: &Launcher) {
     let status = l.logs_status();
     w.set_logs_last(s(logs_last(&status)));
@@ -1085,6 +1245,15 @@ fn wire(w: &AppWindow, l: &Arc<Launcher>) {
     w.on_saves_backup(on(|w, l| saves_with_folder(w, l, "Where to put the backup", Launcher::back_up_saves)));
     w.on_saves_restore(on(|w, l| {
         saves_with_folder(w, l, "A backup, a profiles folder, or one account's folder to bring in", Launcher::restore_saves)
+    }));
+    w.on_import_begin(on(import_begin));
+    w.on_import_send(on(import_send));
+    w.on_import_cancel(on(|w, _| import_cancel(w)));
+    w.on_import_start_game(on(|w, l| {
+        if let Err(e) = l.import_start_game() {
+            w.set_import_said(s(e));
+            w.set_import_failed(true);
+        }
     }));
     w.on_saves_open(on(|w, l| {
         if let Err(e) = l.open_profiles() {

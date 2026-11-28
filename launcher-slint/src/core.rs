@@ -648,6 +648,86 @@ impl Launcher {
         Ok(format!("Done. {then} What was there before is kept in the launcher's folder, in {PROFILE_BACKUPS}."))
     }
 
+    /// Whether the game was set up for another online service before Cross-Com (its DLLs kept):
+    /// Settings › Saves then offers to bring the player's progress from there.
+    pub fn other_service(&self) -> bool {
+        let files = client::files().map(|f| f.to_vec()).unwrap_or_default();
+        self.game_dir().is_some_and(|dir| game::other_service(&dir, &files))
+    }
+
+    /// Begins bringing progress over from another server: where it goes (the account on the
+    /// server set up) and what to tell the player; the other online service's DLLs are put back
+    /// in place of Cross-Com's for now, when the game had them.
+    pub fn import_begin(&self) -> Result<(ImportTarget, String), String> {
+        let dir = self.game_dir().ok_or("Set the game up first.")?;
+        let config = settings::client(&dir);
+        let server = config
+            .server
+            .clone()
+            .filter(|s| !s.is_empty())
+            .ok_or("Set up first: your progress goes into your account on the server you play on.")?;
+        if config.username.is_empty() {
+            return Err(format!("Set up first: your progress goes into your account on {server}, and there isn't one yet."));
+        }
+        let files = client::files().map(|f| f.to_vec()).unwrap_or_default();
+        // Already running: it's looked at as it is (its files can't be changed under it).
+        let said = if crosscom_launcher::progress::game_process().is_some() {
+            "The game is running: have it in its main menu, signed in to the other server."
+        } else if game::use_other_service(&dir, &files)? {
+            "The game is set to play on the other online service for now (Play puts Cross-Com's client back). Start it the way you did there, sign in if it asks, and wait in its main menu."
+        } else {
+            "Start the game the way you play on the other server, sign in if it asks, and wait in its main menu."
+        };
+        let target = ImportTarget {
+            server,
+            account: config.username,
+            certificate: config.server_certificate.as_deref().and_then(crosscom_client_common::http::parse_fingerprint),
+        };
+        Ok((target, said.into()))
+    }
+
+    /// Why what the game holds can't be brought into `target`, if it can't: the game played on
+    /// that same server (Cross-Com's client in, set up for it).
+    pub fn import_refused(&self, target: &ImportTarget) -> Option<String> {
+        let dir = self.game_dir()?;
+        let files = client::files().map(|f| f.to_vec()).unwrap_or_default();
+        let ours = client::files().is_some() && game::installed(&dir, &files) != Installed::No;
+        let same = settings::client(&dir).server.is_some_and(|s| server::host(&s) == server::host(&target.server));
+        (ours && same).then(|| {
+            format!(
+                "The game is playing on {} itself, so there's nothing to bring over. Close it, and start it the way you played on the other server.",
+                target.server
+            )
+        })
+    }
+
+    /// Starts the game as it is now, for the other server: nothing changed first.
+    pub fn import_start_game(&self) -> Result<std::process::Child, String> {
+        let prefs = self.prefs();
+        let dir = prefs.game_dir.clone().filter(|d| game::is_game_dir(d)).ok_or("Set the game up first.")?;
+        let exe = dir.join(if prefs.dx9 { game::EXE_DX9 } else { game::EXE_DX11 });
+        #[cfg(windows)]
+        let mut command = std::process::Command::new(&exe);
+        #[cfg(windows)]
+        command.current_dir(&dir);
+        #[cfg(not(windows))]
+        let mut command = crosscom_launcher::wine::command(&dir, &exe);
+        command.spawn().map_err(|e| start_failed(&command, &e))
+    }
+
+    /// Brings `rows` (found in the game) into `target`. What to tell the player.
+    pub fn import_send(&self, target: &ImportTarget, rows: &[crosscom_launcher::progress::Row]) -> Result<String, String> {
+        let identity = self.identity()?;
+        // The server's own certificate, as it was when the import began: the game's settings may
+        // have been read since, set for another server.
+        crosscom_client_common::http::pin(&target.server, target.certificate);
+        let taken = server::import_progress(&target.server, &identity, rows)?;
+        Ok(format!(
+            "Done: your progress is in {}'s account on {} ({taken} numbers). Close the game, then Play.",
+            target.account, target.server
+        ))
+    }
+
     /// Opens the game's profiles folder.
     pub fn open_profiles(&self) -> Result<(), String> {
         let root = self.profiles_root()?;
@@ -687,6 +767,16 @@ pub const PROFILE_BACKUPS: &str = "Profile backups";
 /// A backup's folders: the game's profiles, and the client's saves.
 const BACKUP_PROFILES: &str = "profiles";
 const BACKUP_SAVES: &str = "Cross-Com saves";
+
+/// Where progress brought over from another server goes: the server set up as the import
+/// began, and the account there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportTarget {
+    pub server: String,
+    pub account: String,
+    /// The server's own HTTPS certificate, for one with no other (a join code's).
+    pub certificate: Option<crosscom_client_common::http::Fingerprint>,
+}
 
 /// A game profile, as Settings › Saves lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]

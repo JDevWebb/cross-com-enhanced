@@ -107,6 +107,41 @@ pub fn installed(game: &Path, client: &[File]) -> Installed {
     }
 }
 
+/// The game's own DLLs, as its release ships them: their SHA-256.
+const GAMES_OWN: [(&str, &str); 2] = [
+    ("ubiorbitapi_r2_loader.dll", "bb6ca200ffb7c895746505c5aadbb374e4340b81f7d21be11f4df2bd94cddb15"),
+    ("uplay_r1_loader.dll", "75c37f0fdc4870bbe7ee1f594baebd7c61331f0854b9bea3bf035ccad54799d8"),
+];
+
+fn sha256(bytes: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether the game was set up for another online service before Cross-Com: the DLLs it had
+/// before Cross-Com's (kept as `.orig`), or has now when Cross-Com's aren't in, are neither the
+/// game's own nor Cross-Com's (`client`, or any version's: they say so).
+#[must_use]
+pub fn other_service(game: &Path, client: &[File]) -> bool {
+    CLIENT_DLLS.iter().any(|dll| {
+        let kept = original(game, dll);
+        let Ok(bytes) = std::fs::read(if kept.is_file() { kept } else { game.join(dll) }) else {
+            return false;
+        };
+        let own = GAMES_OWN.iter().any(|(name, hash)| name == dll && *hash == sha256(&bytes));
+        let ours = client.iter().any(|(_, b)| *b == bytes.as_slice()) || memchr::memmem::find(&bytes, b"Cross-Com").is_some();
+        !own && !ours
+    })
+}
+
+/// Puts the other online service's DLLs (see [`other_service`]) back in place of Cross-Com's, so
+/// the game plays there for now; Play puts Cross-Com's back (keeping these again). Whether it did.
+pub fn use_other_service(game: &Path, client: &[File]) -> Result<bool, String> {
+    if !other_service(game, client) || !CLIENT_DLLS.iter().all(|d| original(game, d).is_file()) {
+        return Ok(false);
+    }
+    restore(game).map(|()| true)
+}
+
 fn original(game: &Path, dll: &str) -> PathBuf {
     game.join(format!("{dll}{ORIGINAL_SUFFIX}"))
 }
@@ -153,6 +188,24 @@ mod tests {
 
     fn client(contents: &'static [u8]) -> [File; 2] {
         [(CLIENT_DLLS[0], contents), (CLIENT_DLLS[1], contents)]
+    }
+
+    #[test]
+    fn knows_another_services_dlls_from_the_games_own_and_ours() {
+        let game = game();
+        let ours: Vec<File> = vec![(CLIENT_DLLS[0], b"ours"), (CLIENT_DLLS[1], b"ours")];
+        assert!(other_service(game.path(), &ours), "unknown DLLs");
+        assert_eq!(use_other_service(game.path(), &ours), Ok(false), "nothing kept to put back");
+        install(game.path(), &ours).unwrap();
+        assert!(other_service(game.path(), &ours), "kept as the originals");
+        assert_eq!(use_other_service(game.path(), &ours), Ok(true));
+        assert_eq!(std::fs::read(game.path().join(CLIENT_DLLS[0])).unwrap(), b"ubisoft");
+        assert_eq!(installed(game.path(), &ours), Installed::No, "Play installs Cross-Com's again");
+
+        // An older Cross-Com client, by its name in it.
+        std::fs::write(game.path().join(CLIENT_DLLS[0]), b"..Cross-Com..").unwrap();
+        std::fs::write(game.path().join(CLIENT_DLLS[1]), b"..Cross-Com..").unwrap();
+        assert!(!other_service(game.path(), &ours));
     }
 
     #[test]

@@ -265,7 +265,7 @@ impl Store {
     }
 
     #[cfg(test)]
-    fn in_memory() -> rusqlite::Result<Self> {
+    pub(crate) fn in_memory() -> rusqlite::Result<Self> {
         Self::with(Connection::open_in_memory()?)
     }
 
@@ -282,13 +282,14 @@ impl Store {
                 PRIMARY KEY (pid, type, board, keys, col)
             ) WITHOUT ROWID;",
         )?;
+        Self::create_imports(&db)?;
         Ok(Self {
             db: Mutex::new(db),
             growth: crate::leaderboard::Growth::default(),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -297,6 +298,7 @@ impl Store {
     fn write(&self, pid: u32, value_type: u32, rows: &[Row]) -> Result<(), WriteError> {
         let mut db = self.lock();
         let tx = db.transaction().map_err(db_error)?;
+        let mut a_match = false;
         {
             let mut set = tx
                 .prepare_cached("INSERT OR REPLACE INTO player_stats (pid, type, board, keys, col, value) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")
@@ -316,6 +318,7 @@ impl Store {
                     } else {
                         None
                     };
+                    a_match |= *op == OP_ADD;
                     let value = if *op == OP_ADD {
                         add_value(value_type, stored.as_deref(), value)
                     } else {
@@ -330,17 +333,35 @@ impl Store {
                 }
             }
         }
-        let (stored, bytes): (i64, i64) = tx
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(length(keys) + length(value)), 0) FROM player_stats WHERE pid = ?1",
-                [pid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .map_err(db_error)?;
-        if stored > MAX_STORED || bytes > MAX_STORED_BYTES {
+        if !Self::within_limits(&tx, pid).map_err(db_error)? {
             return Err(WriteError::TooMuch);
         }
+        // What a match earned: a player who brought progress over has played here now.
+        if a_match {
+            Self::played(&tx, pid).map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)
+    }
+
+    /// Whether `pid` keeps no more than `MAX_STORED` values and `MAX_STORED_BYTES`.
+    pub(crate) fn within_limits(tx: &rusqlite::Transaction, pid: u32) -> rusqlite::Result<bool> {
+        let (stored, bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(keys) + length(value)), 0) FROM player_stats WHERE pid = ?1",
+            [pid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(stored <= MAX_STORED && bytes <= MAX_STORED_BYTES)
+    }
+
+    /// For tests: `pid` plays a ranked match (the game writes what it earned, op 0).
+    #[cfg(test)]
+    pub(crate) fn played_a_match(&self, pid: u32) {
+        let row = Row {
+            board: 15,
+            keys: vec![0],
+            values: vec![(14, 1000_i32.to_le_bytes().to_vec(), OP_ADD)],
+        };
+        self.write(pid, SEND_INT32, &[row]).unwrap();
     }
 
     /// A player's stored rows of a board: (keys, column, value). Refused past `MAX_REPLY` bytes,

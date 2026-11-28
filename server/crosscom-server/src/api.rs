@@ -11,6 +11,12 @@
 //!   identity has no account here, else `401 {"error": ...}`. Failures count against the same limits as the game's
 //!   own sign-in (`rate_limit.rs`), so the two together give no more guesses than either:
 //!   `429` once over them.
+//! - `POST /api/import-progress` with `{"global_id", "time", "host", "rows", "signature"}`: the
+//!   player's progress from another server, `rows` as `crosscom_identity::import::encode` has
+//!   them (in hex), signed by their identity (see `import_progress` and `imports.rs`):
+//!   `200 {"rows": ...}`, the number taken; `404` without an account here, `409` when the
+//!   account has brought its progress over before, `422 {"error": ...}` for numbers no game
+//!   could have, else `401`.
 //! - `GET /api/leaderboard?mode=...`: every player ranked (see `leaderboard.rs`).
 //! - `POST /api/forward` and `POST /api/reach`: clients' reports of their routers, and their
 //!   connection tests (see `reach.rs`).
@@ -40,6 +46,9 @@ pub const INFO_PATH: &str = "/api/info";
 pub const GAME: &str = "ghost-recon-future-soldier";
 pub const NAME: &str = "Cross-Com Enhanced";
 pub const KEY_LOGIN_PATH: &str = "/api/key-login";
+pub const IMPORT_PATH: &str = "/api/import-progress";
+/// The biggest import taken: a whole profile is about 1,100 rows, some 16 KB, twice that in hex.
+pub const MAX_IMPORT_BODY: usize = 256 * 1024;
 /// The biggest request body taken: an identity, a time and a signature fit many times over.
 pub const MAX_BODY: usize = 1024;
 
@@ -66,6 +75,16 @@ struct Info {
     /// on the internet (`here`).
     #[serde(skip_serializing_if = "Option::is_none")]
     public_address: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportProgress {
+    global_id: String,
+    time: i64,
+    host: String,
+    rows: String,
+    signature: String,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +134,10 @@ impl Api {
             return ("200 OK", leaderboard::answer(mode, Vec::new()));
         };
         let made = self.leaderboards.get(mode, || {
-            let stored = stats.leaderboard_numbers().ok()?;
+            let mut stored = stats.leaderboard_numbers().ok()?;
+            // Progress brought over ranks once it's been played on here (see `imports`).
+            let unranked = stats.unranked().ok()?;
+            stored.retain(|(pid, ..)| !unranked.contains(pid));
             let rows = leaderboard::table(&stored, leaderboard::MODES[mode].1, |pid| self.accounts.name(pid).ok().flatten());
             Some(leaderboard::answer(mode, rows))
         });
@@ -192,6 +214,63 @@ impl Api {
             Err(_) => (error("500 Internal Server Error", "couldn't make a game token"), None),
         }
     }
+
+    /// Answers an import of progress from another server, from `address`, made to the server as
+    /// `reached`: how many rows were taken, or why none were. The account's name is returned for
+    /// the log when it was.
+    ///
+    /// As a key sign-in, the signature must be the identity's, over
+    /// `crosscom_identity::import::message` for this server's name and the rows, at a time within
+    /// a few minutes of now; a bad one counts against the sign-in limits.
+    pub fn import_progress(&self, address: IpAddr, reached: Option<&str>, body: &[u8]) -> (Answer, Option<String>) {
+        let refused = || (error("401 Unauthorized", "this identity's signature didn't check out"), None);
+        let Ok(import) = serde_json::from_slice::<ImportProgress>(body) else {
+            return (error("400 Bad Request", "expected {\"global_id\", \"time\", \"host\", \"rows\", \"signature\"}"), None);
+        };
+        let Some(rows) = hex(&import.rows).and_then(|b| crosscom_identity::import::decode(&b)) else {
+            return (error("400 Bad Request", "the rows aren't readable"), None);
+        };
+        if !crosscom_identity::is_global_id(&import.global_id) {
+            return refused();
+        }
+        let Some(attempt) = self.failed.try_begin(address, &import.global_id, Instant::now()) else {
+            return (error("429 Too Many Requests", "too many failed sign-ins; try again later"), None);
+        };
+        if !crosscom_identity::fresh(import.time, crosscom_identity::now()) {
+            return (error("400 Bad Request", "the signature's time is off: check this PC's clock"), None);
+        }
+        if reached.is_none_or(|host| crosscom_identity::host_key(host) != crosscom_identity::host_key(&import.host)) {
+            return refused();
+        }
+        let message = crosscom_identity::import::message(&import.host, import.time, &rows);
+        if !crosscom_identity::verify(&import.global_id, &message, &import.signature) {
+            return refused();
+        }
+        self.failed.succeeded(attempt);
+        let (pid, name) = match self.accounts.by_identity(&import.global_id) {
+            Ok(Some(account)) => account,
+            Ok(None) => return (error("404 Not Found", "this identity has no account here"), None),
+            Err(_) => return (error("500 Internal Server Error", "couldn't check the account"), None),
+        };
+        let Some(stats) = &self.stats else {
+            return (error("503 Service Unavailable", "this server keeps no statistics"), None);
+        };
+        match stats.import(pid, import.time, rows) {
+            Ok(taken) => (("200 OK", json!({ "rows": taken }).to_string()), Some(name)),
+            Err(crate::imports::Refused::Already) => (error("409 Conflict", "this account has brought its progress over before"), None),
+            Err(crate::imports::Refused::Unlikely(why)) => (error("422 Unprocessable Content", &format!("not taken: {why}")), None),
+            Err(crate::imports::Refused::TooMuch) => (error("422 Unprocessable Content", "not taken: more than an account may keep"), None),
+            Err(crate::imports::Refused::Database) => (error("500 Internal Server Error", "couldn't keep it"), None),
+        }
+    }
+}
+
+/// The bytes `text` is the hex of.
+fn hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
 #[cfg(test)]
@@ -279,6 +358,45 @@ pub(crate) mod tests {
         forged["global_id"] = id.global_id().into();
         assert_eq!(api.key_login(here, Some(host), forged.to_string().as_bytes()).0 .0, "401 Unauthorized");
         assert_eq!(api.key_login(here, Some(host), b"{oops").0 .0, "400 Bad Request");
+    }
+
+    fn import_body(id: &crosscom_identity::Identity, host: &str, rows: &[crosscom_identity::import::Row]) -> Vec<u8> {
+        let time = crosscom_identity::now();
+        let hex: String = crosscom_identity::import::encode(rows).iter().map(|b| format!("{b:02x}")).collect();
+        json!({ "global_id": id.global_id(), "time": time, "host": host, "rows": hex, "signature": id.sign_import(host, time, rows) })
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn an_identity_brings_its_progress_over_once() {
+        let (api, _) = api();
+        let api = api.with_stats(Arc::new(crate::stats::Store::in_memory().unwrap()));
+        let ip: IpAddr = "198.51.100.7".parse().unwrap();
+        let host = Some("play.example.org");
+        let rows = vec![crosscom_identity::import::Row {
+            kind: 1,
+            board: 2,
+            keys: vec![0],
+            column: 1,
+            value: 412_337_i32.to_le_bytes().to_vec(),
+        }];
+        let status = |body: &[u8], reached| api.import_progress(ip, reached, body).0 .0;
+        assert_eq!(
+            status(&import_body(&ghost(), "play.example.org", &rows), Some("other.example.org")),
+            "401 Unauthorized",
+            "made for another server"
+        );
+        let mut tampered = import_body(&ghost(), "play.example.org", &rows);
+        let at = tampered.windows(8).position(|w| w == b"b14a0600").unwrap();
+        tampered[at..at + 8].copy_from_slice(b"ffffff7f");
+        assert_eq!(status(&tampered, host), "401 Unauthorized", "numbers changed after signing");
+        let stranger = crosscom_identity::Identity::from_secret(&[9; 32]);
+        assert_eq!(status(&import_body(&stranger, "play.example.org", &rows), host), "404 Not Found");
+        let ((code, json), name) = api.import_progress(ip, host, &import_body(&ghost(), "play.example.org", &rows));
+        assert_eq!((code, json.as_str(), name.as_deref()), ("200 OK", r#"{"rows":1}"#, Some("Ghost")));
+        assert_eq!(status(&import_body(&ghost(), "play.example.org", &rows), host), "409 Conflict");
+        assert_eq!(status(b"{}", host), "400 Bad Request");
     }
 
     #[test]

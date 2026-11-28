@@ -148,6 +148,10 @@ export component AppWindow inherits Window {
     in property <string> saves-said;
     in property <bool> saves-failed;
     in property <bool> saves-busy;
+    in property <string> import-step;
+    in property <string> import-said;
+    in property <bool> import-failed;
+    in property <bool> import-other;
 
     // Host.
     in property <string> host-state: "stopped";
@@ -210,6 +214,10 @@ export component AppWindow inherits Window {
     callback saves-restore();
     callback saves-open();
     callback saves-use(string);
+    callback import-begin();
+    callback import-start-game();
+    callback import-send();
+    callback import-cancel();
 
     VerticalLayout {
         TitleBar {
@@ -364,6 +372,14 @@ export component AppWindow inherits Window {
                         saves-said: root.saves-said;
                         saves-failed: root.saves-failed;
                         saves-busy: root.saves-busy;
+                        import-step: root.import-step;
+                        import-said: root.import-said;
+                        import-failed: root.import-failed;
+                        import-other: root.import-other;
+                        import-begin => { root.import-begin(); }
+                        import-start-game => { root.import-start-game(); }
+                        import-send => { root.import-send(); }
+                        import-cancel => { root.import-cancel(); }
                         playing: root.playing;
                         saves-backup => { root.saves-backup(); }
                         saves-restore => { root.saves-restore(); }

@@ -5,13 +5,16 @@
 //!
 //! * making an account on a server ([`signup_message`]): the account belongs to the identity;
 //! * signing in to it ([`login_message`]): the server answers a game token, which the game signs
-//!   in with (see the server's `accounts`).
+//!   in with (see the server's `accounts`);
+//! * bringing progress from another server into it ([`import::message`]).
 //!
 //! Each message names the server by the host the player reached it as (as they set it up, never
 //! what a server says about itself) and a time, so a signature is good for one server, once, for
 //! a few minutes: a server pretending to be another can't use what players sign for it anywhere
 //! else. Ported from 5th Echelon Enhanced's identity, with messages of Cross-Com's own, so a
 //! signature for one project's server is never taken by the other's.
+
+pub mod import;
 
 use ring::signature::Ed25519KeyPair;
 use ring::signature::KeyPair as _;
