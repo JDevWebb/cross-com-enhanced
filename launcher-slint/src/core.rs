@@ -116,6 +116,8 @@ pub struct Info {
     /// Whether this launcher carries the client (a release build does).
     pub carries_client: bool,
     pub server: Option<String>,
+    /// The server's own HTTPS certificate, when it was set up with a join code.
+    pub server_certificate: Option<String>,
     pub account: Option<String>,
     pub skip_intro: bool,
     pub dx9: bool,
@@ -330,6 +332,7 @@ impl Launcher {
             game_dir: dir,
             carries_client: client::files().is_some(),
             server: config.server.clone().filter(|s| !s.is_empty()),
+            server_certificate: config.server_certificate.clone(),
             account: Some(config.username.clone()).filter(|n| !n.is_empty()),
             skip_intro: config.skip_intro_videos,
             dx9: prefs.dx9,
@@ -1029,6 +1032,7 @@ mod tests {
             client: ClientState::Yes,
             carries_client: true,
             server: Some(server::COMMUNITY.into()),
+            server_certificate: None,
             account: Some("Kozak".into()),
             skip_intro: true,
             dx9: false,

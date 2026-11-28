@@ -383,11 +383,15 @@ fn setup_host(w: &AppWindow) -> String {
 }
 
 /// Setup's fields, filled in from what's set up now: the server set up (the community test
-/// network when there's none, or it's that), nothing checked yet. Settings' Server section
+/// network when there's none, or it's that; as its join code when it has its own certificate, so
+/// checking it again still takes that one), nothing checked yet. Settings' Server section
 /// switches server with them too.
 fn prepare_setup(w: &AppWindow, info: &core::Info) {
     let first = !info.ready();
-    let set_up = info.server.as_deref().filter(|h| !server::is_community(h));
+    let set_up = info.server.as_deref().filter(|h| !server::is_community(h)).map(|host| match &info.server_certificate {
+        Some(fingerprint) => format!("{host}#{fingerprint}"),
+        None => host.to_owned(),
+    });
     w.set_setup_game_dir(s(info.game_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default()));
     w.set_setup_game_error(s(""));
     w.set_setup_community(set_up.is_none());

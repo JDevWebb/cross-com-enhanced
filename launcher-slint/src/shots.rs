@@ -63,6 +63,7 @@ fn ready() -> core::Info {
         client: ClientState::Yes,
         carries_client: true,
         server: Some(server::COMMUNITY.into()),
+        server_certificate: None,
         account: Some(NAME.into()),
         skip_intro: true,
         dx9: false,
