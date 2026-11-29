@@ -238,6 +238,7 @@ fn host(w: &AppWindow) {
         ),
         line("Sign-in (UDP 21030)", "Forwarded", "good", "Your router forwards 203.0.113.24:21030 to this PC (UPnP)."),
         line("Game services (UDP 21031)", "Forwarded", "good", "Your router forwards 203.0.113.24:21031 to this PC (UPnP)."),
+        line("Relay (UDP 21032-21035)", "Forwarded", "good", "Friends whose games can't reach each other play through your server."),
         line("From outside", "Reachable", "good", "The community server reached your server at 203.0.113.24: friends on the internet can join."),
     ];
     w.set_host_lines(ModelRc::new(VecModel::from(lines)));
