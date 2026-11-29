@@ -72,6 +72,33 @@ fn own_stations(registered: &[StationURL], observed: &StationURL) -> Vec<Station
     stations
 }
 
+/// The caller's peer-to-peer station, for its relay URL's scheme and parameters: one it registered,
+/// else one made from its connection (`PID`, `RVCID`), for a joiner whose game hasn't registered
+/// any yet.
+fn peer_template(registered: &[StationURL], pid: u32, connection: Option<u32>, seen: IpAddr) -> Option<StationURL> {
+    if let Some(url) = registered.iter().find(|u| u.scheme == "udp") {
+        return Some(url.clone());
+    }
+    format!("udp:/address={seen};port=2346;PID={pid};RVCID={}", connection?).parse().ok()
+}
+
+/// The stations of a caller whose game named none (it couldn't learn its own address): those it
+/// registered at the address the server sees it at; with no peer-to-peer one among them, its
+/// game's socket on its own network as its client reported it (for a player at the same public
+/// address, whose router may not loop back), then the address the server sees.
+fn stations_unnamed(registered: &[StationURL], observed: &StationURL, local: Option<std::net::SocketAddrV4>, template: Option<&StationURL>) -> Vec<StationURL> {
+    let mut stations = own_stations(registered, observed);
+    if !stations.iter().any(|s| s.scheme == "udp") {
+        if let (Some(local), Some(template)) = (local, template) {
+            let mut lan = template.clone();
+            lan.address = local.ip().to_string();
+            lan.port = local.port();
+            stations.insert(0, lan);
+        }
+    }
+    stations
+}
+
 /// Whether a target seen at `target` may be asked to probe `station` for a caller seen at
 /// `caller`: the caller's public address, or a private one when both are behind it.
 fn may_probe(station: &StationURL, caller: IpAddr, target: IpAddr) -> bool {
@@ -99,6 +126,7 @@ impl NatTraversal {
         stations: &[StationURL],
         client_registry: &ClientRegistry<CI>,
         socket: &std::net::UdpSocket,
+        template: Option<&StationURL>,
     ) -> Result<(), Error> {
         if targets.len() > MAX_TARGETS {
             return Err(Error::AccessDenied);
@@ -145,9 +173,8 @@ impl NatTraversal {
             // And the caller's relay URL, so the target's packets open the way there too: the
             // caller's game is given the target's (`game_session`), and each lets the other in.
             let relayed = crate::relay::get().and_then(|relay| {
-                let template = self.sessions.registered(caller).into_iter().find(|u| u.scheme == "udp")?;
                 relay.introduce(other, caller, seen);
-                relay.url(caller, other, target_seen, address.ip(), &template)
+                relay.url(caller, other, target_seen, address.ip(), template?)
             });
             for station in stations.iter().filter(|s| may_probe(s, seen, target_seen)).chain(relayed.iter()) {
                 let parameters = InitiateProbeRequest {
@@ -181,8 +208,10 @@ impl<CI> NatTraversalProtocolServerTrait<CI> for NatTraversal {
         crate::connections::probed(pid);
         let at = crate::here::seen(*ci.address());
         let observed: StationURL = format!("prudp:/address={};port={}", at.ip(), at.port()).parse().map_err(|_| Error::InternalError)?;
-        let stations = own_stations(&self.sessions.registered(pid), &observed);
-        self.probe(logger, ctx, pid, at.ip(), &request.url_target_list.0, &stations, client_registry, socket)?;
+        let registered = self.sessions.registered(pid);
+        let stations = own_stations(&registered, &observed);
+        let template = peer_template(&registered, pid, ci.connection_id.map(u32::from), at.ip());
+        self.probe(logger, ctx, pid, at.ip(), &request.url_target_list.0, &stations, client_registry, socket, template.as_ref())?;
         Ok(RequestProbeInitiationResponse)
     }
 
@@ -202,9 +231,12 @@ impl<CI> NatTraversalProtocolServerTrait<CI> for NatTraversal {
         let station = request.url_station_to_probe;
         // A game that couldn't learn its own public address (behind a symmetric NAT, such as
         // Cloudflare's WARP) asks with an empty one: its stations as a plain request has them.
+        let registered = self.sessions.registered(pid);
+        let template = peer_template(&registered, pid, ci.connection_id.map(u32::from), seen);
         let stations = if station.address.is_empty() {
             let observed: StationURL = format!("prudp:/address={};port={}", at.ip(), at.port()).parse().map_err(|_| Error::InternalError)?;
-            own_stations(&self.sessions.registered(pid), &observed)
+            let local = self.sessions.reachability(pid).filter(|r| r.seen == seen).map(|r| r.local);
+            stations_unnamed(&registered, &observed, local, template.as_ref())
         } else if crate::relay::owns(pid, &station) {
             // Its relay URL, which the relay's own station (below) covers.
             Vec::new()
@@ -214,7 +246,7 @@ impl<CI> NatTraversalProtocolServerTrait<CI> for NatTraversal {
             warn!(logger, "{pid:#x} asked for probes to {station}, not an address of its own; refused");
             return Err(Error::AccessDenied);
         };
-        self.probe(logger, ctx, pid, seen, &request.url_target_list.0, &stations, client_registry, socket)?;
+        self.probe(logger, ctx, pid, seen, &request.url_target_list.0, &stations, client_registry, socket, template.as_ref())?;
         Ok(RequestProbeInitiationExtResponse)
     }
 }
@@ -246,6 +278,28 @@ mod tests {
         let none = own_stations(&[], &observed);
         assert_eq!(none.iter().map(ToString::to_string).collect::<Vec<_>>(), vec![observed.to_string()]);
     }
+    /// A joiner that named no station and registered none yet: its game's socket on its network,
+    /// as its client reported it, first (for a host behind the same public address), never the
+    /// port of its connection to the server as if it were the game's.
+    #[test]
+    fn a_caller_naming_no_station_is_probed_on_its_network_first() {
+        let observed = url("prudp:/address=203.0.113.7;port=56747");
+        let template = peer_template(&[], 0x10_0001, Some(984_263_340), "203.0.113.7".parse().unwrap()).unwrap();
+        assert_eq!((template.scheme.as_str(), template.params.get("PID").map(String::as_str)), ("udp", Some("1048577")));
+        let stations = stations_unnamed(&[], &observed, Some("192.168.4.145:2346".parse().unwrap()), Some(&template));
+        assert_eq!(
+            (stations[0].scheme.as_str(), stations[0].address.as_str(), stations[0].port),
+            ("udp", "192.168.4.145", 2346)
+        );
+        assert_eq!(stations[0].params.get("RVCID").map(String::as_str), Some("984263340"));
+        assert!(may_probe(&stations[0], "203.0.113.7".parse().unwrap(), "203.0.113.7".parse().unwrap()), "a housemate");
+        assert!(!may_probe(&stations[0], "203.0.113.7".parse().unwrap(), "198.51.100.9".parse().unwrap()), "nobody else");
+        // With a peer-to-peer station registered, those as before.
+        let registered = vec![url("udp:/address=203.0.113.7;port=32816;PID=1048577;RVCID=1")];
+        let stations = stations_unnamed(&registered, &observed, Some("192.168.4.145:2346".parse().unwrap()), Some(&template));
+        assert_eq!(stations.iter().map(|s| s.port).collect::<Vec<_>>(), vec![32816]);
+    }
+
     #[test]
     fn probes_go_only_to_the_callers_public_address_or_its_shared_network() {
         let caller: IpAddr = "203.0.113.7".parse().unwrap();
