@@ -143,12 +143,18 @@ Matches are hosted by the players, so other players' games connect to yours. The
 
 - **Open:** other players can reach your game directly. Nothing to do.
 - **Moderate:** you can play with most players. Two players whose routers are both strict may not reach each other.
-- **Strict:** your router gives each connection a different port, so many players won't be able to reach you. Turn on **UPnP** in your router's settings (often under *Advanced* or *NAT*), then test again.
+- **Strict:** your router gives each connection a different port, so many players won't be able to reach you directly. Turn on **UPnP** in your router's settings (often under *Advanced* or *NAT*), then test again. Until then the server [relays](#the-relay) your matches where it can.
 - **Blocked:** the game's traffic didn't reach the server: a firewall or the network you're on may block it.
 
 While you play, the overlay's **Server** tab shows the same for the game itself (**Your connection**): whether the server could reach your game from outside, the forward your router made, and what to do if others can't reach you. A note pops up when that changes. The launcher's **Play** screen keeps what the last game found, next to whether Windows Firewall lets the game in and whether port forwarding is on.
 
 If the test says another router or your internet provider is in front of yours (a *carrier-grade NAT*, common on mobile and some fibre and satellite connections), port forwarding can't help; your provider may give you a public address if you ask. The test's details say what it found; include them when you [report a problem](#reporting-a-problem) joining or hosting.
+
+#### The relay
+
+Some connections can't be reached directly at all: Cloudflare's WARP, many mobile networks and some providers give every destination a port of their own, and two players on them can't join each other ("Failed to join friend. Unable to establish connection to host"). For them the server **relays** the match: their games send to the server, and it passes their traffic on. There's nothing to set up.
+
+The server picks the players who need it: those whose connection the client reports as strict, and two players whose join just failed. It applies from your next lobby, so **if a join fails, go back to the main menu, open Multiplayer again and try once more**. A relayed match goes by way of the server, so it can lag more than a direct one between players near each other. A server's host can also put everyone's matches through the relay ([Hosting](docs/hosting.md#the-relay)).
 
 ### Antivirus warnings
 
@@ -191,7 +197,7 @@ Tested end to end on real copies of the game, on Windows 11 and under Wine on Li
 <tr><td><b>News</b></td><td>The server's own news in the main menu's Ghost Feed and on Community Messages.</td></tr>
 <tr><td><b>Leaderboards</b></td><td>The game's own Leaderboards screen can't be opened on PC, so the overlay has its own: every player on the server, by mode.</td></tr>
 <tr><td><b>Your own server</b></td><td>One click in the launcher's <b>Host</b> screen runs a server on your PC for friends on your network, a VPN or the internet, with a join code to send them. Or run the server on its own, on Windows or Linux. See <a href="#host-a-server">Host a server</a>.</td></tr>
-<tr><td><b>Hosting matches</b></td><td>Players host their matches as they always did; the server introduces them, through home routers too, and the client asks your router to forward the game's port when it can. If the host leaves, the match moves to another player. <a href="#your-connection">Settings › Network</a> tests how reachable you are.</td></tr>
+<tr><td><b>Hosting matches</b></td><td>Players host their matches as they always did; the server introduces them, through home routers too, and the client asks your router to forward the game's port when it can. Players whose games can't reach each other (WARP, many mobile networks) play through the server's <a href="#the-relay">relay</a>. If the host leaves, the match moves to another player. <a href="#your-connection">Settings › Network</a> tests how reachable you are.</td></tr>
 </table>
 
 <table>
@@ -238,7 +244,7 @@ Your group can have a server of its own: its own accounts, stats, leaderboards a
 **From the launcher, in one click.** The **Host** screen runs the server built into the launcher on your PC, while the launcher is open:
 
 1. Choose **who can join**: *My network and VPN* (nothing opened on your router), or *Anyone on the internet with a join code*.
-2. Press **Start server**. The launcher lets it through Windows Firewall (Windows asks once), and for the internet asks your router to forward its ports (UPnP, PCP or NAT-PMP), then has the community test network check it can be reached from outside.
+2. Press **Start server**. The launcher lets it through Windows Firewall (Windows asks once), and for the internet asks your router to forward its ports (UPnP, PCP or NAT-PMP), including UDP 21032 to 21035 for [the relay](#the-relay), then has the community test network check it can be reached from outside.
 3. **Copy** a join code and send it to your friends: one for the internet, one for your network, one for your VPN (Tailscale). They paste it in their launcher's server box.
 4. **Play on my server** sets your own game up to play there too.
 
@@ -256,18 +262,18 @@ A join code is the server's address, its port, and its own HTTPS certificate's f
 
 Future Soldier's PC version talks to Ubisoft's Quazal-based online services, the same family *Splinter Cell: Blacklist* uses. Cross-Com Enhanced answers in their place:
 
-- **The server** speaks the game's online protocols: sign-in, profiles and stats, matchmaking and sessions, friends, squads, challenges, news and NAT traversal. Its HTTP side gives the game its online config, and the launcher and overlay their API.
+- **The server** speaks the game's online protocols: sign-in, profiles and stats, matchmaking and sessions, friends, squads, challenges, news and NAT traversal, and relays matches between players who can't reach each other. Its HTTP side gives the game its online config, and the launcher and overlay their API.
 - **The client DLLs** replace the game's two Ubisoft libraries, so the game signs in to a Cross-Com server, and carry the in-game overlay.
 - **The launcher** finds the game, installs the client, signs you in and starts the game, and can host a server for your friends.
 
-Matches themselves are still hosted by the players, as they always were.
+Matches themselves are still hosted by the players, as they always were; only relayed ones go by way of the server.
 
 ## Documentation
 
 | For | Where |
 |---|---|
 | **Help and guides** | [The wiki](https://github.com/JDevWebb/cross-com-enhanced/wiki): getting started, every launcher screen and setting, your connection, hosting a server, troubleshooting and error messages |
-| **Hosting a server** | [The wiki's hosting pages](https://github.com/JDevWebb/cross-com-enhanced/wiki/Hosting-a-Server), and [docs/hosting.md](docs/hosting.md): Docker or not, Windows, settings, accounts, news, HTTPS with Caddy or of its own (join codes), sharing a machine, the API, players' logs |
+| **Hosting a server** | [The wiki's hosting pages](https://github.com/JDevWebb/cross-com-enhanced/wiki/Hosting-a-Server), and [docs/hosting.md](docs/hosting.md): Docker or not, Windows, settings, accounts, news, HTTPS with Caddy or of its own (join codes), sharing a machine, the relay, the API, players' logs |
 | **The client** | [client/README.md](client/README.md): what the DLLs do, the overlay, `crosscom.toml` |
 | **The protocols** | [docs/protocol.md](docs/protocol.md): what the server answers, worked out from the game |
 | **Releases** | [docs/releasing.md](docs/releasing.md): checking a download (checksums, the release key's signature, build provenance, VirusTotal), how releases are built, signed and published, and CI |
