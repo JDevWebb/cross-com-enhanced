@@ -145,11 +145,12 @@ export component SettingsScreen inherits Rectangle {
     in property <bool> saves-failed;
     in property <bool> saves-busy;
     // Bringing progress over from another server: the step ("", "watching", "found",
-    // "sending"), what it says, and whether the game was set up for another online service.
+    // "sending"), what it says, and what to say when the game was set up for another online
+    // service ("" when it wasn't).
     in property <string> import-step;
     in property <string> import-said;
     in property <bool> import-failed;
-    in property <bool> import-other;
+    in property <string> import-other;
     // The game is running: profiles aren't changed under it.
     in property <bool> playing;
     // About's Check for updates: looking, and what it found.
@@ -624,7 +625,7 @@ export component SettingsScreen inherits Rectangle {
                     if root.saves-said != "": VerticalLayout { padding-top: 10px; Said { text: root.saves-said; failed: root.saves-failed; } }
                     SettingRow {
                         title: "Progress from another server";
-                        sub: (root.import-other ? "This game was set up for another online service before Cross-Com. " : "") + "Played online on another server? Bring your Career characters and numbers into your account here, once: start the game for that server, wait in its main menu, and the launcher reads them from the game.";
+                        sub: root.import-other + "Played online on another server? Bring your Career characters and numbers into your account here, once: start the game for that server, wait in its main menu, and the launcher reads them from the game.";
                         if root.import-step == "": Btn {
                             text: "Bring my progress over…";
                             enabled: !root.saves-busy && root.info.account != "";

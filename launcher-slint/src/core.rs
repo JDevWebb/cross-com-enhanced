@@ -660,11 +660,18 @@ impl Launcher {
         Ok(format!("Done. {then} What was there before is kept in the launcher's folder, in {PROFILE_BACKUPS}."))
     }
 
-    /// Whether the game was set up for another online service before Cross-Com (its DLLs kept):
-    /// Settings › Saves then offers to bring the player's progress from there.
-    pub fn other_service(&self) -> bool {
+    /// What Settings › Saves says when the game was set up for another online service before
+    /// Cross-Com (its DLLs kept), naming the domain they go to when they name one; empty when it
+    /// wasn't.
+    pub fn other_service(&self) -> String {
         let files = client::files().map(|f| f.to_vec()).unwrap_or_default();
-        self.game_dir().is_some_and(|dir| game::other_service(&dir, &files))
+        match self.game_dir().and_then(|dir| game::other_service(&dir, &files)) {
+            None => String::new(),
+            Some(game::OtherService { domain: Some(domain) }) => {
+                format!("This game was set up for another online service ({domain}) before Cross-Com. ")
+            }
+            Some(_) => "This game was set up for another online service before Cross-Com. ".into(),
+        }
     }
 
     /// Begins bringing progress over from another server: where it goes (the account on the

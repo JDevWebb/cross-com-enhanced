@@ -779,7 +779,7 @@ fn open_settings(w: &AppWindow, l: &Arc<Launcher>, info: &core::Info) {
     w.set_saves_said(s(""));
     show_saves(w, l);
     let other = l.clone();
-    background(w, move || other.other_service(), |w, other| w.set_import_other(other));
+    background(w, move || other.other_service(), |w, other| w.set_import_other(s(other)));
 }
 
 /// Settings › Saves: the game's profiles, looked at off the window's thread.

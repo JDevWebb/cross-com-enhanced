@@ -4,6 +4,15 @@
 //! session, no events and no Uplay friends. The game runs without them; its friends come from the
 //! Cross-Com server instead. All are `cdecl`.
 
+/// What this DLL is, as text in it: the launcher tells Cross-Com's DLLs from the game's own and
+/// other services' by it (the game never calls this; exported, so the text is always kept).
+static WHOSE: &[u8] = b"Cross-Com Enhanced client\0";
+
+#[unsafe(no_mangle)]
+pub extern "C" fn CrossCom_Whose() -> *const u8 {
+    WHOSE.as_ptr()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn UPLAY_Init() -> u32 {
     0
