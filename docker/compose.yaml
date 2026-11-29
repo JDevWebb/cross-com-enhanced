@@ -28,10 +28,15 @@ services:
       # The oldest Cross-Com release whose launcher and game client may sign in ("off": any);
       # empty: the server's own release (docs/hosting.md#older-clients).
       CROSSCOM_MIN_CLIENT_VERSION: ${CROSSCOM_MIN_CLIENT_VERSION:-}
+      # The relay's ports (docs/hosting.md#the-relay), "off" for none; empty: 21032-21047, as
+      # published below. true puts every player's matches through it.
+      CROSSCOM_RELAY_PORTS: ${CROSSCOM_RELAY_PORTS:-}
+      CROSSCOM_RELAY_ALL: ${CROSSCOM_RELAY_ALL:-false}
     ports:
       - "80:80/tcp"          # online config (the game always asks on port 80), launcher API, sign-up, players' logs
       - "21030:21030/udp"    # sign-in
       - "21031:21031/udp"    # game services
+      - "21032-21047:21032-21047/udp"    # the relay
     # The server's own user may bind port 80; nothing else is needed.
     sysctls:
       net.ipv4.ip_unprivileged_port_start: 80

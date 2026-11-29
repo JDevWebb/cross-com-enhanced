@@ -16,10 +16,12 @@ step by step. This page is for running the server on its own.
 | 443 | TCP | [HTTPS with Caddy](#https-with-caddy) for a server by domain: the launcher's and the client's API calls (sign-in, sign-up, logs, router reports, the overlay's reads) |
 | 21030 | UDP | Sign-in |
 | 21031 | UDP | Everything else: profiles, matchmaking, friends |
+| 21032-21047 | UDP | [The relay](#the-relay): matches between players whose games can't reach each other |
 
 Matches themselves are hosted by a player's game, peer to peer; the server only introduces the
 players, and has their games punch through their routers. The client asks each player's router
 to forward the game's port too, when it can (see [Connection records](#connection-records)).
+Players whose games can't reach each other play through [the relay](#the-relay) instead.
 
 Players must reach the server at its own address, not through a NAT that changes where their
 packets seem to come from: the server tells players each other's addresses as it sees them.
@@ -64,6 +66,8 @@ In `docker/.env` (or the environment):
 | `CROSSCOM_LOGS_MAX_MB` | `2048` | The most players' logs may take in all, in MiB; past it the oldest go |
 | `CROSSCOM_LOGS_KEEP_DAYS` | `30` | Days players' logs are kept |
 | `CROSSCOM_MIN_CLIENT_VERSION` | the server's release | The oldest Cross-Com release whose launcher and game client [may sign in](#older-clients), or `off` |
+| `CROSSCOM_RELAY_PORTS` | the 16 after the secure port | UDP ports [the relay](#the-relay) uses (`21032-21047`), one per player it carries at once, or `off` |
+| `CROSSCOM_RELAY_ALL` | `false` | `true` puts every player's matches through [the relay](#the-relay) |
 
 Everything else can go in `crosscom-server.toml` in the volume (see below); the environment wins
 over the file.
@@ -85,7 +89,8 @@ launcher by its IP address.
 
 - a domain (or a subdomain; a free dynamic DNS name works) with a DNS `A` record pointing at the
   machine's public IP;
-- TCP ports 80 and 443 open or forwarded to the machine, as well as UDP 21030 and 21031;
+- TCP ports 80 and 443 open or forwarded to the machine, as well as UDP 21030 to 21047 (the
+  last 16 are [the relay's](#the-relay));
 - Docker Compose 2.24.4 or later.
 
 Add the domain to `docker/.env` and start both files together:
@@ -190,6 +195,8 @@ log_level = "info"
 # logs_max_mb = 2048
 # logs_keep_days = 30
 # min_client_version = "0.1.4"       # older launchers and clients refused (see below); "off" for any
+# relay_ports = "21032-21047"        # the relay (see below); "off" for none
+# relay_all = false                  # every player's matches through the relay
 ```
 
 and run `target/release/crosscom-server --config crosscom-server.toml`. Port 80 needs root or, on
@@ -423,6 +430,33 @@ this server so we can fix problems. It says what the client did (signing in, err
 account name, your Windows version and your IP address; your Windows user name and your sign-in
 token are taken out first. Logs are kept for 30 days and only the server's hosts read them. Turn it off
 in the launcher's Settings."
+
+## The relay
+
+Matches are peer to peer: the server introduces the players and has their games punch through
+their routers. That fails between some routers: those that give each destination a port of its
+own (a symmetric NAT: Cloudflare's WARP, many mobile carriers and some ISPs), and two players who
+both have one can't reach each other at all. For them the server relays the match: each such
+player gets a UDP port of the server's (`relay_ports`, by default the 16 after the secure port:
+21032 to 21047), their games are told to reach each other there, and the server passes their
+packets on. No setting is needed on the players' side; it works with any client.
+
+- **Who goes through it:** a player whose client reports a symmetric NAT and no port forward; and
+  two players whose join failed within seconds, or whose games already reached each other through
+  the relay, for the next two hours (from their next lobby: the game learns where it's reached as
+  it opens Multiplayer). The relay's address is also offered to every player as a last resort,
+  after their own. `relay_all = true` (`CROSSCOM_RELAY_ALL`) puts everyone through it, for
+  players whose direct connections mostly fail.
+- **What it costs:** the server carries those players' match traffic, a few KiB a second each
+  (bursts as a match loads), and each takes a port while it plays; with every port taken, the
+  quietest player's goes to the next. Matches through it go by way of the server, so they're
+  slower than direct ones between players near each other and far from it.
+- **Who it reaches:** a port takes packets only from the players its player was introduced to
+  (in a session together, a lobby they chose, an invitation), at the addresses the server sees
+  them at, and only so much a second. It reaches no one a direct connection couldn't.
+- **Its ports** must be open, or forwarded to the server, like the others. `relay_ports = "off"`
+  turns it off; with fewer ports, fewer players are relayed at once. The log says when it starts
+  carrying two players (`Relaying ...`) and when it decides a pair needs it.
 
 ## Connection records
 

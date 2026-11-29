@@ -396,6 +396,35 @@ fn forward_ports(lan: Option<Ipv4Addr>, forwards: &mut Vec<portmap::Mapping>) ->
             Err(e) => lines.push(line(label, "Not forwarded", "bad", &short(&e))),
         }
     }
+    // The relay's ports: only friends whose games can't reach each other need them.
+    let label = format!("Relay (UDP {}-{})", hosting::RELAY_PORTS.start(), hosting::RELAY_PORTS.end());
+    let mut relayed = Vec::new();
+    let mut refused = String::new();
+    for port in hosting::RELAY_PORTS {
+        match portmap::map_with(Protocol::Udp, port, port, lan, LEASE, DESCRIPTION) {
+            Ok(mapping) => {
+                if mapping.public.port() == port {
+                    relayed.push(port);
+                }
+                forwards.push(mapping);
+            }
+            Err(e) => refused = e,
+        }
+    }
+    let all = hosting::RELAY_PORTS.count();
+    if relayed.len() == all {
+        lines.push(line(&label, "Forwarded", "good", "Friends whose games can't reach each other play through your server."));
+    } else {
+        let why = if refused.is_empty() { String::new() } else { format!(" ({})", short(&refused)) };
+        lines.push(line(
+            &label,
+            if relayed.is_empty() { "Not forwarded" } else { "Some forwarded" },
+            "warn",
+            &format!(
+                "Friends whose games can't reach each other (some mobile networks, Cloudflare WARP) play through these ports of your server; forward them to this PC to let them{why}. Everyone else plays without them."
+            ),
+        ));
+    }
     (web, lines)
 }
 

@@ -17,6 +17,7 @@ services:
     ports: !override
       - "21030:21030/udp"    # sign-in
       - "21031:21031/udp"    # game services
+      - "21032-21047:21032-21047/udp"    # the relay
     networks:
       - https
 

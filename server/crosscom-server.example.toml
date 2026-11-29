@@ -28,3 +28,9 @@ trusted_proxies = []
 # The oldest Cross-Com release whose launcher and game client may sign in (older ones are told to
 # update); "off" lets any in. Unset: this server's own release.
 # min_client_version = "0.1.4"
+
+# UDP ports the relay uses for players whose games can't reach each other, one per player it
+# carries at once (docs/hosting.md#the-relay); "off" for none. Unset: the 16 after secure_port.
+# relay_ports = "21032-21047"
+# Every player's matches through the relay, not only those who need it.
+# relay_all = false

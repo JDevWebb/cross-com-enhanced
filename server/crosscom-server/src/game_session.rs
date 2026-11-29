@@ -15,6 +15,7 @@ use quazal::prudp::ClientRegistry;
 use quazal::rmc::types::DateTime;
 use quazal::rmc::types::Property;
 use quazal::rmc::types::QList;
+use quazal::rmc::types::StationURL;
 use quazal::rmc::Error;
 use quazal::rmc::Protocol;
 use quazal::ClientInfo;
@@ -58,6 +59,26 @@ fn heard_lately(pid: u32) -> bool {
 /// Results a search returns at most, and players one invitation may go to.
 const MAX_RESULTS: usize = 100;
 const MAX_RECIPIENTS: usize = 16;
+
+/// The player a session's URLs are given to.
+#[derive(Clone, Copy)]
+struct Viewer {
+    pid: Option<u32>,
+    /// Where the server sees its game (`here::seen`).
+    seen: IpAddr,
+    /// The address its game reaches the server from.
+    client: IpAddr,
+}
+
+impl Viewer {
+    fn of<CI>(ci: &ClientInfo<CI>) -> Self {
+        Self {
+            pid: ci.user_id,
+            seen: crate::here::seen(*ci.address()).ip(),
+            client: ci.address().ip(),
+        }
+    }
+}
 
 struct GameSessions {
     sessions: Arc<Sessions>,
@@ -119,19 +140,36 @@ fn error(e: sessions::Error) -> Error {
 }
 
 impl GameSessions {
-    /// A session as `viewer` (the address the server sees the asking player at) is given it.
-    fn result(&self, viewer: IpAddr, (k, session): (sessions::Key, sessions::Session)) -> GameSessionSearchResult {
+    /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
+    /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay
+    /// carries has it first: its game announces it.)
+    fn urls_for(&self, pid: u32, viewer: Viewer) -> Vec<StationURL> {
+        let mut urls = self.sessions.urls_seen_from(pid, viewer.seen);
+        if let (Some(relay), Some(asking)) = (crate::relay::get(), viewer.pid) {
+            let template = urls.iter().find(|u| u.scheme == "udp").or(urls.first()).cloned();
+            if let Some(url) = template.and_then(|t| relay.url(pid, asking, viewer.seen, viewer.client, &t)) {
+                // Not twice, for a game that announces it itself.
+                if !urls.iter().any(|u| u.port == url.port && crate::relay::owns(pid, u)) {
+                    urls.push(url);
+                }
+            }
+        }
+        urls
+    }
+
+    /// A session as `viewer` is given it.
+    fn result(&self, viewer: Viewer, (k, session): (sessions::Key, sessions::Session)) -> GameSessionSearchResult {
         GameSessionSearchResult {
             session_key: GameSessionKey { type_id: k.0, session_id: k.1 },
             host_pid: session.host,
-            host_urls: QList(self.sessions.urls_seen_from(session.host, viewer)),
+            host_urls: QList(self.urls_for(session.host, viewer)),
             attributes: QList(session.properties().into_iter().map(|(id, value)| Property { id, value }).collect()),
         }
     }
 
     /// A participant as other members see them: name and addresses only for those who joined
     /// themselves.
-    fn participant(&self, viewer: IpAddr, session: &sessions::Session, pid: u32) -> GameSessionParticipant {
+    fn participant(&self, viewer: Viewer, session: &sessions::Session, pid: u32) -> GameSessionParticipant {
         let joined = session.joined(pid);
         GameSessionParticipant {
             pid,
@@ -140,7 +178,7 @@ impl GameSessions {
             } else {
                 String::new()
             },
-            station_urls: QList(if joined { self.sessions.urls_seen_from(pid, viewer) } else { vec![] }),
+            station_urls: QList(if joined { self.urls_for(pid, viewer) } else { vec![] }),
         }
     }
 
@@ -268,7 +306,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         let k = key(&request.game_session_key);
         let session = self.sessions.get(k).ok_or(Error::AccessDenied)?;
         Ok(GetSessionResponse {
-            search_result: self.result(crate::here::seen(*ci.address()).ip(), (k, session)),
+            search_result: self.result(Viewer::of(ci), (k, session)),
         })
     }
 
@@ -288,7 +326,8 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         // A player who can't punch through (a symmetric NAT, no forward) only to hosts that can
         // be reached from anywhere: a lobby whose host can't be would end in a failed join, and
         // with none found the game hosts its own (see `announce`).
-        let strict = self.sessions.punches_poorly(pid);
+        // With the relay, every lobby is: it carries what the players' games can't.
+        let strict = self.sessions.punches_poorly(pid) && crate::relay::get().is_none();
         let (found, held) = offered(&self.sessions, query.type_id, &properties(&query.parameters), strict, playable, crate::announce::open);
         if held > 0 {
             info!(
@@ -303,7 +342,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             self.sessions.offer(*k, pid);
         }
         Ok(SearchSessionsResponse {
-            search_results: QList(found.into_iter().map(|r| self.result(crate::here::seen(*ci.address()).ip(), r)).collect()),
+            search_results: QList(found.into_iter().map(|r| self.result(Viewer::of(ci), r)).collect()),
         })
     }
 
@@ -585,7 +624,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             .iter()
             .skip(range.offset as usize)
             .take(range.size as usize)
-            .map(|&p| self.participant(crate::here::seen(*ci.address()).ip(), &session, p))
+            .map(|&p| self.participant(Viewer::of(ci), &session, p))
             .collect();
         Ok(GetParticipantsResponse {
             participants: QList(participants),
@@ -667,7 +706,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
                     .take(MAX_RESULTS)
                     .map(|(k, s)| GameSessionSearchWithParticipantsResult {
                         participant_ids: QList(s.participants.clone()),
-                        game_session_search_result: self.result(crate::here::seen(*ci.address()).ip(), (k, s)),
+                        game_session_search_result: self.result(Viewer::of(ci), (k, s)),
                     })
                     .collect(),
             ),
@@ -689,7 +728,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             .0
             .iter()
             .take(MAX_RESULTS)
-            .filter_map(|k| self.sessions.get(key(k)).map(|s| self.result(crate::here::seen(*ci.address()).ip(), (key(k), s))))
+            .filter_map(|k| self.sessions.get(key(k)).map(|s| self.result(Viewer::of(ci), (key(k), s))))
             .collect();
         Ok(GetSessionsResponse { search_results: QList(found) })
     }
@@ -711,7 +750,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             .iter()
             .filter(|p| session.participants.contains(p))
             .take(MAX_RESULTS)
-            .map(|&p| self.participant(crate::here::seen(*ci.address()).ip(), &session, p))
+            .map(|&p| self.participant(Viewer::of(ci), &session, p))
             .collect();
         Ok(GetParticipantsUrLsResponse {
             participants: QList(participants),

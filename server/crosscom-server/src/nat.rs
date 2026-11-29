@@ -142,7 +142,14 @@ impl NatTraversal {
             }
             let address = *target.address();
             let target_seen = crate::here::seen(address).ip();
-            for station in stations.iter().filter(|s| may_probe(s, seen, target_seen)) {
+            // And the caller's relay URL, so the target's packets open the way there too: the
+            // caller's game is given the target's (`game_session`), and each lets the other in.
+            let relayed = crate::relay::get().and_then(|relay| {
+                let template = self.sessions.registered(caller).into_iter().find(|u| u.scheme == "udp")?;
+                relay.introduce(other, caller, seen);
+                relay.url(caller, other, target_seen, address.ip(), &template)
+            });
+            for station in stations.iter().filter(|s| may_probe(s, seen, target_seen)).chain(relayed.iter()) {
                 let parameters = InitiateProbeRequest {
                     url_station_to_probe: station.clone(),
                 }
@@ -190,13 +197,24 @@ impl<CI> NatTraversalProtocolServerTrait<CI> for NatTraversal {
     ) -> Result<RequestProbeInitiationExtResponse, Error> {
         let pid = player(ci)?;
         crate::connections::probed(pid);
-        let seen: IpAddr = crate::here::seen(*ci.address()).ip();
+        let at = crate::here::seen(*ci.address());
+        let seen: IpAddr = at.ip();
         let station = request.url_station_to_probe;
-        if !may_probe(&station, seen, seen) {
+        // A game that couldn't learn its own public address (behind a symmetric NAT, such as
+        // Cloudflare's WARP) asks with an empty one: its stations as a plain request has them.
+        let stations = if station.address.is_empty() {
+            let observed: StationURL = format!("prudp:/address={};port={}", at.ip(), at.port()).parse().map_err(|_| Error::InternalError)?;
+            own_stations(&self.sessions.registered(pid), &observed)
+        } else if crate::relay::owns(pid, &station) {
+            // Its relay URL, which the relay's own station (below) covers.
+            Vec::new()
+        } else if may_probe(&station, seen, seen) {
+            vec![station]
+        } else {
             warn!(logger, "{pid:#x} asked for probes to {station}, not an address of its own; refused");
             return Err(Error::AccessDenied);
-        }
-        self.probe(logger, ctx, pid, seen, &request.url_target_list.0, &[station], client_registry, socket)?;
+        };
+        self.probe(logger, ctx, pid, seen, &request.url_target_list.0, &stations, client_registry, socket)?;
         Ok(RequestProbeInitiationExtResponse)
     }
 }

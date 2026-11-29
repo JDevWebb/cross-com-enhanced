@@ -46,6 +46,9 @@ pub const HTTP_PORT: u16 = 80;
 pub const HTTP_PORT: u16 = 8080;
 pub const AUTH_PORT: u16 = 21030;
 pub const SECURE_PORT: u16 = 21031;
+/// The relay's ports, for friends whose games can't reach each other (the server's `relay_ports`):
+/// one each for as many players at once.
+pub const RELAY_PORTS: std::ops::RangeInclusive<u16> = 21032..=21035;
 /// How long it may take to answer once started.
 const START_WAIT: Duration = Duration::from_secs(15);
 
@@ -95,6 +98,7 @@ struct Settings {
     answer_as_reached: bool,
     auth_port: u16,
     secure_port: u16,
+    relay_ports: String,
     database: PathBuf,
     logs_dir: PathBuf,
     news: PathBuf,
@@ -115,6 +119,7 @@ pub fn write_settings(dir: &Path, public: IpAddr, as_reached: bool) -> Result<Pa
         answer_as_reached: as_reached,
         auth_port: AUTH_PORT,
         secure_port: SECURE_PORT,
+        relay_ports: format!("{}-{}", RELAY_PORTS.start(), RELAY_PORTS.end()),
         database: dir.join(DATABASE),
         logs_dir: dir.join("logs"),
         news: dir.join("news.toml"),

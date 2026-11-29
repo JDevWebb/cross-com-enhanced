@@ -270,7 +270,12 @@ impl Sessions {
     pub fn set_urls(&self, pid: u32, observed: StationURL, claimed: Vec<StationURL>) {
         let seen: Option<IpAddr> = observed.address.parse().ok();
         let first = claimed.first().cloned();
-        let mut kept: Vec<StationURL> = claimed.into_iter().filter(|u| seen.is_some_and(|ip| claimable(u, ip))).take(MAX_URLS).collect();
+        // Its relay URL too, which its game learned from the address echo (see `relay`).
+        let mut kept: Vec<StationURL> = claimed
+            .into_iter()
+            .filter(|u| seen.is_some_and(|ip| claimable(u, ip)) || crate::relay::owns(pid, u))
+            .take(MAX_URLS)
+            .collect();
         // None that may be passed on (a player behind a NAT whose public address the game
         // didn't register): its first URL at the address the server sees, so it keeps the
         // game's scheme, peer-to-peer port and parameters.
@@ -326,7 +331,8 @@ impl Sessions {
             let address = seen.to_string();
             let forward = self.forward_of(pid);
             let public = urls.iter().find(|u| u.address == address).or(urls.first()).cloned();
-            if let Some(mut first) = public {
+            // A game that announces its relay URL (see `relay`) is reached there.
+            if let Some(mut first) = public.filter(|u| !crate::relay::owns(pid, u)) {
                 let port = forward.unwrap_or(first.port);
                 if first.address != address || first.port != port {
                     first.address = address;
@@ -352,6 +358,12 @@ impl Sessions {
             let public = kept.iter().find(|u| u.address == seen_text).map(|u| u.port);
             Some((*pid, public))
         })
+    }
+
+    /// The players whose games the server sees at `ip`.
+    pub fn players_seen_at(&self, ip: IpAddr) -> Vec<u32> {
+        let text = ip.to_string();
+        self.lock().urls.iter().filter(|(_, (observed, _))| observed.address == text).map(|(pid, _)| *pid).collect()
     }
 
     /// The address the server sees `pid`'s game at, once it registered its URLs.

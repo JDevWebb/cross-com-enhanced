@@ -60,6 +60,14 @@ pub struct Config {
     /// The oldest Cross-Com release whose launcher and game client may sign in (`0.1.4`), or
     /// `off` for any; unset, this server's own release (see `clients.rs`).
     pub min_client_version: Option<String>,
+    /// UDP ports the relay forwards match traffic on, for players whose games can't reach each
+    /// other (`"21032-21047"`), or `off`; unset, the 16 ports after `secure_port` (see `relay.rs`).
+    /// Each player relayed at once takes one.
+    pub relay_ports: Option<String>,
+    /// Relays every player's matches, not only those of players whose routers need it: for
+    /// players whose direct connections mostly fail. Off by default. Each player in Multiplayer
+    /// then takes a relay port, and the server carries all their match traffic.
+    pub relay_all: bool,
 }
 
 impl Default for Config {
@@ -83,6 +91,8 @@ impl Default for Config {
             https_port: None,
             answer_as_reached: false,
             min_client_version: None,
+            relay_ports: None,
+            relay_all: false,
         }
     }
 }
@@ -101,7 +111,7 @@ impl Config {
     /// `CROSSCOM_PUBLIC_ADDRESS`, `CROSSCOM_LOG_LEVEL`, `CROSSCOM_SIGNUP` (`true` or `false`) and
     /// `CROSSCOM_SIGNUP_CODE` and `CROSSCOM_TRUSTED_PROXIES` (separated by commas or spaces),
     /// `CROSSCOM_ACCEPT_LOGS` (`true` or `false`), `CROSSCOM_LOGS_MAX_MB` and
-    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`. `var`
+    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`. `var`
     /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
@@ -131,6 +141,12 @@ impl Config {
         }
         if let Some(version) = var("CROSSCOM_MIN_CLIENT_VERSION") {
             self.min_client_version = Some(version.trim().into());
+        }
+        if let Some(ports) = var("CROSSCOM_RELAY_PORTS") {
+            self.relay_ports = Some(ports.trim().into());
+        }
+        if let Some(all) = var("CROSSCOM_RELAY_ALL") {
+            self.relay_all = flag("CROSSCOM_RELAY_ALL", &all)?;
         }
         if let Some(proxies) = var("CROSSCOM_TRUSTED_PROXIES") {
             self.trusted_proxies = proxies.split([',', ' ']).filter(|p| !p.is_empty()).map(str::to_owned).collect();
@@ -169,6 +185,10 @@ impl Config {
     fn check(&self) -> Result<(), String> {
         self.trusted_proxies()?;
         self.min_client()?;
+        let relay = self.relay_ports()?;
+        if [self.auth_port, self.secure_port].iter().any(|p| relay.contains(p)) {
+            return Err("relay_ports can't include auth_port or secure_port".into());
+        }
         if self.https_port.is_some() && !(self.listen_ip.is_unspecified() || self.listen_ip.is_loopback()) {
             return Err("https_port needs listen_ip to be all addresses (0.0.0.0) or this machine's: the server's HTTPS passes requests to its HTTP side on 127.0.0.1".into());
         }
@@ -187,6 +207,11 @@ impl Config {
     /// The oldest client release let in (`min_client_version`), or none.
     pub fn min_client(&self) -> Result<Option<[u32; 3]>, String> {
         crate::clients::minimum_from(self.min_client_version.as_deref())
+    }
+
+    /// The relay's ports (`relay_ports`), none when it's off.
+    pub fn relay_ports(&self) -> Result<Vec<u16>, String> {
+        crate::relay::ports_from(self.relay_ports.as_deref(), self.secure_port)
     }
 
     /// The public address as an IP address, looking the name up if it is one. Station URLs need an

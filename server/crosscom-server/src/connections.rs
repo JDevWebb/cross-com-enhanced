@@ -37,6 +37,8 @@ use crate::sessions::Sessions;
 
 /// A join that ends sooner than this is counted as ending early.
 pub const SHORT: Duration = Duration::from_secs(90);
+/// A join that ends this soon failed: the players' games never really reached each other.
+const FAILED_WITHIN: Duration = Duration::from_secs(20);
 /// A player who chose a lobby and hasn't been added to it this long after never got in.
 pub const UNREACHED_AFTER: Duration = Duration::from_secs(60);
 /// How long records are kept.
@@ -293,6 +295,10 @@ impl Connections {
                 "forwarded" => record.forwarded, "host_forwarded" => record.host_forwarded,
                 "nat" => &record.nat, "host_nat" => &record.host_nat
             );
+        }
+        // A join that failed at once, between two networks: their games can't reach each other.
+        if record.early() && !record.same_network && (record.seconds < FAILED_WITHIN.as_secs() || outcome == "unreached") {
+            crate::relay::failed_join(logger, pid, o.host);
         }
         if let Err(e) = self.store(&record) {
             slog::warn!(logger, "couldn't keep a connection record: {e}");

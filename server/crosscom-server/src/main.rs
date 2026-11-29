@@ -43,6 +43,7 @@ mod privileges;
 mod proxy;
 mod rate_limit;
 mod reach;
+mod relay;
 mod secure;
 mod sessions;
 mod signup;
@@ -355,6 +356,15 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     };
     // The game sessions (secure server); the auth server takes out a restarted host's lobbies.
     let sessions = Arc::new(sessions::Sessions::default());
+    // Checked as the settings were read.
+    relay::start(
+        &logger,
+        config.listen_ip,
+        &config.relay_ports().unwrap_or_default(),
+        public_ip,
+        Arc::clone(&sessions),
+        config.relay_all,
+    );
     if let Err(e) = announce::start(&logger, Arc::clone(&sessions)) {
         error!(logger, "couldn't start checking players' announced addresses: {e}");
     }
@@ -527,6 +537,7 @@ fn run_server(logger: &Logger, ctx: &Context, online: Option<Arc<online::Online>
             if let (Some(online), Some(pid)) = (&online, ci.user_id) {
                 online.gone(pid);
                 connections::gone(&logger, pid);
+                relay::gone(pid);
             }
         }
     };
@@ -560,8 +571,9 @@ fn address_echo(logger: &Logger, packet: QPacket, client: SocketAddr, socket: &s
         return;
     }
     let mut reply = packet.payload;
-    // Where players elsewhere see it (on the server's own network: at its public address).
-    let seen = here::seen(client);
+    // Where players elsewhere see it (on the server's own network: at its public address), or
+    // its relay URL's address when the relay carries its games (see `relay`).
+    let seen = relay::echo(client).unwrap_or_else(|| here::seen(client));
     reply.extend_from_slice(format!("udp:/address={};port={}\0", seen.ip(), seen.port()).as_bytes());
     if let Err(e) = socket.send_to(&reply, client) {
         slog::warn!(logger, "address echo to {client} failed: {e}");
