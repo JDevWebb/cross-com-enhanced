@@ -195,12 +195,25 @@ fn secs(d: Duration) -> String {
     }
 }
 
+/// Whether `peer` is an address on a home or carrier network (private, shared or link-local),
+/// which a player elsewhere can't reach: a game is given the other player's such address too.
+fn on_a_network(peer: SocketAddrV4) -> bool {
+    let ip = peer.ip();
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+}
+
 /// An event as a log line; `who` names the address (a player, or one through the relay).
 pub(crate) fn line(event: &Event, who: impl Fn(SocketAddrV4) -> String) -> String {
     match *event {
         Event::Trying { peer, heard_first: false } => format!("Peer {}: sending to it", who(peer)),
         Event::Trying { peer, heard_first: true } => format!("Peer {}: it sent first", who(peer)),
         Event::Answered { peer, after } => format!("Peer {}: answered after {}", who(peer), secs(after)),
+        Event::NoAnswer { peer, sent, after } if on_a_network(peer) => format!(
+            "Peer {}: no answer after {} ({sent} packets sent) at its address on its own network, which only players on that network reach",
+            who(peer),
+            secs(after)
+        ),
         Event::NoAnswer { peer, sent, after } => format!(
             "Peer {}: no answer after {} ({sent} packets sent): the routers between don't let its packets through",
             who(peer),
@@ -488,6 +501,9 @@ mod hooks {
             next_try: Instant::now(),
         };
         let mut stage = crate::lobby::Stage::Menus;
+        // A stage is logged once it has held for a second look: the game writes a lobby's sizes
+        // in steps (the client then sets its minimum), which would log each step.
+        let mut seen = stage;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             server.refresh();
@@ -496,7 +512,9 @@ mod hooks {
                 t.get_or_insert_with(Tracker::default).set_server(server.ip);
             }
             let now = crate::lobby::stage();
-            if now != stage {
+            let held = now == seen;
+            seen = now;
+            if held && now != stage {
                 info!("{}", now.describe());
                 stage = now;
             }
@@ -658,6 +676,17 @@ mod tests {
     fn lines_say_what_happened() {
         let peer = at("203.0.113.7:2346");
         let who = |p: SocketAddrV4| p.to_string();
+        assert_eq!(
+            line(
+                &Event::NoAnswer {
+                    peer: at("192.168.2.154:2346"),
+                    sent: 10,
+                    after: Duration::from_secs(10)
+                },
+                who
+            ),
+            "Peer 192.168.2.154:2346: no answer after 10.0 s (10 packets sent) at its address on its own network, which only players on that network reach"
+        );
         assert_eq!(
             line(
                 &Event::NoAnswer {
