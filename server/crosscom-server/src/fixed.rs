@@ -25,6 +25,14 @@ pub struct Method {
     pub answer: fn(&[u8]) -> Vec<u8>,
 }
 
+/// Methods known and refused on purpose: (protocol, method, name). The game handles the refusal;
+/// see each one's note in [`protocols`].
+const DECLINED: &[(u16, u32, &str)] = &[(120, 8, "SetActionCompleted")];
+
+fn declined(protocol: u16, method: u32) -> Option<&'static str> {
+    DECLINED.iter().find(|&&(p, m, _)| p == protocol && m == method).map(|&(_, _, name)| name)
+}
+
 pub struct FixedProtocol {
     pub id: u16,
     pub name: &'static str,
@@ -54,6 +62,15 @@ impl<CI> Protocol<CI> for FixedProtocol {
         _socket: &std::net::UdpSocket,
     ) -> Result<Vec<u8>, Error> {
         crate::ticket::player(ci)?;
+        if let Some(name) = declined(self.id, request.method_id) {
+            debug!(
+                logger,
+                "{}.{name}: refused on purpose; parameters {}",
+                self.name,
+                hex(&request.parameters[..request.parameters.len().min(64)])
+            );
+            return Err(Error::Declined);
+        }
         let Some(method) = self.methods.iter().find(|m| m.id == request.method_id) else {
             // These protocols carry game data (statistics, maps, clans), never credentials.
             let shown = &request.parameters[..request.parameters.len().min(512)];
@@ -79,7 +96,12 @@ impl<CI> Protocol<CI> for FixedProtocol {
     }
 
     fn method_name(&self, method_id: u32) -> Option<String> {
-        self.methods.iter().find(|m| m.id == method_id).map(|m| m.name.into())
+        self.methods
+            .iter()
+            .find(|m| m.id == method_id)
+            .map(|m| m.name)
+            .or_else(|| declined(self.id, method_id))
+            .map(Into::into)
     }
 }
 
@@ -204,7 +226,7 @@ pub fn protocols<CI: 'static>() -> Vec<Box<dyn Protocol<CI>>> {
                     name: "UplayWelcome",
                     answer: |_| EMPTY_LIST.to_vec(),
                 },
-                // 8, SetActionCompleted, is left unanswered on purpose: the game reports one
+                // 8, SetActionCompleted, is refused on purpose (`DECLINED`): the game reports one
                 // action it earned after a match (its code, "3", then "en-US" and "PC") and is
                 // answered with that action's details, but there are none here. Refused, the game
                 // carries on (seen after every match of a two-day internet pass).
@@ -243,8 +265,25 @@ pub fn protocols<CI: 'static>() -> Vec<Box<dyn Protocol<CI>>> {
 
 #[cfg(test)]
 mod tests {
+    use super::declined;
     use super::packed_date_time;
     use super::per_player;
+    use super::protocols;
+
+    #[test]
+    fn set_action_completed_is_declined_and_still_named() {
+        assert_eq!(declined(120, 8), Some("SetActionCompleted"));
+        assert_eq!(declined(120, 7), None, "UplayWelcome is answered");
+        let uplay = protocols::<()>().into_iter().find(|p| p.id() == 120).unwrap();
+        assert_eq!(uplay.method_name(8).as_deref(), Some("SetActionCompleted"));
+        assert_eq!(uplay.method_name(7).as_deref(), Some("UplayWelcome"));
+    }
+
+    #[test]
+    fn a_declined_call_gets_the_unknown_methods_code() {
+        // What the game was answered before, and handles.
+        assert_eq!(quazal::rmc::Error::Declined.to_error_code(), quazal::rmc::Error::UnknownMethod.to_error_code());
+    }
 
     #[test]
     fn per_player_answers_one_entry_per_pid_asked() {

@@ -38,6 +38,9 @@ pub enum Error {
     UnknownMethod,
     /// The requested method is not implemented.
     UnimplementedMethod,
+    /// The method is known and refused on purpose: the game is answered as for an unknown one
+    /// (which it handles), but nothing is logged as missing or failed.
+    Declined,
     /// The packet type is invalid.
     InvalidPacketType,
     /// An internal error occurred.
@@ -57,7 +60,7 @@ impl Error {
     pub fn to_error_code(&self) -> u32 {
         // https://github.com/kinnay/NintendoClients/blob/13a5bdc3723bcc6cd5d0c8bb106250efbce7c165/nintendo/nex/errors.py
         let code = match self {
-            Error::UnknownProtocol | Error::UnknownMethod => 0x0001_0001,
+            Error::UnknownProtocol | Error::UnknownMethod | Error::Declined => 0x0001_0001,
             Error::UnimplementedMethod => 0x0001_0002,
             Error::AccessDenied => 0x0001_0006,
             Error::MissingData(_, _) => 0x0001_0009,
@@ -572,8 +575,11 @@ impl<T> StreamHandler<T> for RVSecHandler<T> {
 
         let result = match maybe_protocol {
             Err(e) => {
-                // Signed in by now (a sign-in call), or a refused call from a stranger.
-                if ci.user_id.is_some() {
+                // Signed in by now (a sign-in call), or a refused call from a stranger. A call
+                // declined on purpose is no failure.
+                if matches!(e, Error::Declined) {
+                    debug!(logger, "declined on purpose");
+                } else if ci.user_id.is_some() {
                     error!(logger, "handling request failed"; "error" => %e);
                 } else {
                     debug!(logger, "handling request failed"; "error" => %e);

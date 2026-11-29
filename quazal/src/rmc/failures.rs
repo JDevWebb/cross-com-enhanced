@@ -37,6 +37,6 @@ pub(crate) fn report(failure: Failure) {
 pub(crate) fn is_failure(e: &super::Error) -> bool {
     !matches!(
         e,
-        super::Error::AccessDenied | super::Error::UnknownMethod | super::Error::UnimplementedMethod | super::Error::UnknownProtocol
+        super::Error::AccessDenied | super::Error::Declined | super::Error::UnknownMethod | super::Error::UnimplementedMethod | super::Error::UnknownProtocol
     )
 }
