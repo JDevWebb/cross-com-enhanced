@@ -27,6 +27,8 @@ mod net;
 mod orbit;
 #[cfg(windows)]
 mod overlay;
+#[cfg(any(test, windows))]
+mod peers;
 #[cfg(windows)]
 mod quick_match;
 #[cfg(all(windows, target_arch = "x86"))]
@@ -130,11 +132,13 @@ fn start() {
     // starts itself again a moment after it's started). Only this library writes the log
     // (uplay_r1_loader.dll doesn't), so nothing else has it open.
     let rotated = runs::rotate_at_start(&dir);
+    let again = matches!(rotated, Ok(runs::Start::Again));
     let loaded = Config::load(&dir);
-    // The log starts with the server and account this run plays with: it's only sent there.
+    // The log starts with the server and account this run plays with: it's only sent there. The
+    // game starting itself again carries on in the log, which says so already.
     let begun = match loaded.as_ref().ok().and_then(|c| c.server.as_deref().map(|s| (s, c.username.as_str()))) {
-        Some((server, account)) => runs::begin(&dir, server, account),
-        None => Ok(()),
+        Some((server, account)) if !again => runs::begin(&dir, server, account),
+        _ => Ok(()),
     };
     let level = loaded.as_ref().ok().and_then(|c| c.log_level.clone());
     logging::init(&dir, "orbit", level.as_deref());
@@ -142,13 +146,18 @@ fn start() {
         .ok()
         .and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    log::info!("Cross-Com {} loaded in {exe} from {}", env!("CROSSCOM_RELEASE"), dir.display());
-    if let Some(os) = crosscom_client_common::system::os_version() {
-        log::info!("{os}");
+    if again {
+        // The first process loaded this library a moment ago and wrote the run's start.
+        log::info!("The game started itself again (process {}): Cross-Com loaded in {exe} once more", std::process::id());
+    } else {
+        log::info!("Cross-Com {} loaded in {exe} from {}", env!("CROSSCOM_RELEASE"), dir.display());
+        if let Some(os) = crosscom_client_common::system::os_version() {
+            log::info!("{os}");
+        }
     }
     match rotated {
-        Ok(Some(last)) => log::info!("The last run's log is {}", last.display()),
-        Ok(None) => {}
+        Ok(runs::Start::New(Some(last))) => log::info!("The last run's log is {}", last.display()),
+        Ok(_) => {}
         Err(e) => log::warn!("Couldn't move the last run's log aside: {e}"),
     }
     if let Err(e) = begun {
@@ -181,6 +190,7 @@ fn start() {
         squad_minimum::install(players);
         quick_match::install(players);
     }
+    peers::install(CONFIG.get().and_then(|c| c.server.clone()).filter(|s| !s.trim().is_empty()));
     logs::start(dir, config());
     overlay::start(config());
     // The router's forward for the game's peer-to-peer port, on a thread of its own.

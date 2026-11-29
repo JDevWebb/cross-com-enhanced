@@ -153,18 +153,27 @@ pub fn rotate(game_dir: &Path) -> io::Result<Option<PathBuf>> {
 /// second process's log carries on the first's.
 pub const SAME_LAUNCH_SECS: u64 = 30;
 
+/// What became of the last run's log as the game loaded this library.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// A new run: the last one's log moved here, if there was one.
+    New(Option<PathBuf>),
+    /// The same launch, the game starting itself again: its log carries on.
+    Again,
+}
+
 /// As the game loads this library: [`rotate`], unless `crosscom.log` began less than
 /// [`SAME_LAUNCH_SECS`] ago (the same launch, starting itself again), which carries on in it.
-pub fn rotate_at_start(game_dir: &Path) -> io::Result<Option<PathBuf>> {
+pub fn rotate_at_start(game_dir: &Path) -> io::Result<Start> {
     rotate_at_start_at(game_dir, now())
 }
 
-fn rotate_at_start_at(game_dir: &Path, now: u64) -> io::Result<Option<PathBuf>> {
+fn rotate_at_start_at(game_dir: &Path, now: u64) -> io::Result<Start> {
     let log = game_dir.join(logging::FILE_NAME);
     if first_line_time(&log).is_some_and(|began| now.saturating_sub(began) < SAME_LAUNCH_SECS) {
-        return Ok(None);
+        return Ok(Start::Again);
     }
-    rotate(game_dir)
+    rotate(game_dir).map(Start::New)
 }
 
 /// A run's log in the runs folder.
@@ -748,9 +757,13 @@ mod tests {
         let game = tempdir();
         let log = game.join(logging::FILE_NAME);
         fs::write(&log, "1794708347.010 INFO  orbit Cross-Com loaded\n").unwrap();
-        assert_eq!(rotate_at_start_at(&game, 1_794_708_347).unwrap(), None, "this launch's");
+        assert_eq!(rotate_at_start_at(&game, 1_794_708_347).unwrap(), Start::Again, "this launch's");
         assert!(log.exists());
-        assert!(rotate_at_start_at(&game, 1_794_708_347 + SAME_LAUNCH_SECS).unwrap().is_some(), "an earlier run's");
+        assert!(
+            matches!(rotate_at_start_at(&game, 1_794_708_347 + SAME_LAUNCH_SECS).unwrap(), Start::New(Some(_))),
+            "an earlier run's"
+        );
+        assert_eq!(rotate_at_start_at(&game, 1_794_708_347).unwrap(), Start::New(None), "nothing to move");
     }
 
     #[test]

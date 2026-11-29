@@ -1,0 +1,685 @@
+//! What the game's peer-to-peer socket does, in the log: which players it tries to reach, whether
+//! they answer, and when one goes quiet. A join that fails shows here as a player who never
+//! answered (the routers didn't let the packets through), or one who answered and went quiet
+//! (the match lost them), next to the lobby and match the game was in.
+//!
+//! ws2_32's `sendto`, `recvfrom`, `WSASendTo` and `WSARecvFrom` are hooked (the game uses both
+//! kinds), and only traffic on the game's peer-to-peer socket (bound to
+//! `crosscom_client_net::keep::GAME_PEER_PORT`) is counted. Packets to the server's own UDP
+//! ports (sign-in and the address echo) aren't players; other ports at the server's address are
+//! the relay, carrying a player's packets. A receive that completes later (overlapped) is
+//! counted when the game asks for its result, or when it starts the next receive with the same
+//! `OVERLAPPED`, which it does only once the last one completed.
+//!
+//! The hooks only count; a thread of its own writes the log, once a second at most.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::collections::HashMap;
+use std::net::SocketAddrV4;
+use std::time::Duration;
+use std::time::Instant;
+
+/// Sending with no answer for this long: the player can't be reached.
+const NO_ANSWER: Duration = Duration::from_secs(10);
+/// Heard from, then nothing for this long: gone quiet.
+const QUIET: Duration = Duration::from_secs(8);
+/// Nothing either way for this long: done with, and summed up.
+const FORGET: Duration = Duration::from_secs(60);
+/// The most players tracked at once (anyone can send to the game's socket).
+const MAX_PEERS: usize = 64;
+
+#[derive(Debug, Clone)]
+struct Peer {
+    first: Instant,
+    sent: u64,
+    heard: u64,
+    last_sent: Option<Instant>,
+    first_heard: Option<Instant>,
+    last_heard: Option<Instant>,
+    said_no_answer: bool,
+    said_quiet: bool,
+}
+
+impl Peer {
+    fn new(now: Instant) -> Self {
+        Self {
+            first: now,
+            sent: 0,
+            heard: 0,
+            last_sent: None,
+            first_heard: None,
+            last_heard: None,
+            said_no_answer: false,
+            said_quiet: false,
+        }
+    }
+
+    fn last(&self) -> Instant {
+        self.last_sent.max(self.last_heard).unwrap_or(self.first)
+    }
+}
+
+/// Something worth a line in the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Event {
+    /// The game started sending to a player (a probe, a join), or heard from one first.
+    Trying { peer: SocketAddrV4, heard_first: bool },
+    /// The player answered, this long after the game first sent to them.
+    Answered { peer: SocketAddrV4, after: Duration },
+    /// Sent to for this long, so many packets, and never heard from.
+    NoAnswer { peer: SocketAddrV4, sent: u64, after: Duration },
+    /// Heard from for this long, then nothing for `quiet`.
+    Quiet { peer: SocketAddrV4, after: Duration, quiet: Duration },
+    /// Heard from again after going quiet for this long.
+    Back { peer: SocketAddrV4, gap: Duration },
+    /// Nothing either way for a while: what there was.
+    Done { peer: SocketAddrV4, sent: u64, heard: u64, lasted: Duration },
+}
+
+/// The players the game's socket talks to.
+#[derive(Debug, Default)]
+pub(crate) struct Tracker {
+    peers: HashMap<SocketAddrV4, Peer>,
+    events: Vec<Event>,
+    /// The server's address: a port there is a player (through the relay) when the game sent
+    /// there first (the relay passes nothing on before both players have). One that sent first
+    /// is the server checking the game can be reached from outside (which the game answers):
+    /// those are in `checks`, and left out.
+    server: Option<std::net::Ipv4Addr>,
+    checks: std::collections::HashSet<SocketAddrV4>,
+}
+
+impl Tracker {
+    fn peer(&mut self, peer: SocketAddrV4, now: Instant, heard: bool) -> Option<&mut Peer> {
+        if !self.peers.contains_key(&peer) {
+            if self.peers.len() >= MAX_PEERS {
+                return None;
+            }
+            self.peers.insert(peer, Peer::new(now));
+            self.events.push(Event::Trying { peer, heard_first: heard });
+        }
+        self.peers.get_mut(&peer)
+    }
+
+    /// The game sent a packet to `peer`.
+    pub(crate) fn sent(&mut self, peer: SocketAddrV4, now: Instant) {
+        if self.checks.contains(&peer) {
+            return;
+        }
+        if let Some(p) = self.peer(peer, now, false) {
+            p.sent += 1;
+            p.last_sent = Some(now);
+        }
+    }
+
+    /// Where the server is (see [`Tracker::server`]).
+    pub(crate) fn set_server(&mut self, ip: Option<std::net::Ipv4Addr>) {
+        self.server = ip;
+    }
+
+    /// The game received a packet from `peer`.
+    pub(crate) fn heard(&mut self, peer: SocketAddrV4, now: Instant) {
+        if Some(*peer.ip()) == self.server && !self.peers.contains_key(&peer) {
+            if self.checks.len() < MAX_PEERS {
+                self.checks.insert(peer);
+            }
+            return;
+        }
+        let Some(p) = self.peer(peer, now, true) else {
+            return;
+        };
+        p.heard += 1;
+        let event = match p.last_heard {
+            None => p.last_sent.map(|_| Event::Answered { peer, after: now - p.first }),
+            Some(last) if p.said_quiet => Some(Event::Back { peer, gap: now - last }),
+            Some(_) => None,
+        };
+        p.first_heard.get_or_insert(now);
+        p.last_heard = Some(now);
+        p.said_quiet = false;
+        if p.sent > 0 {
+            p.said_no_answer = false;
+        }
+        self.events.extend(event);
+    }
+
+    /// What happened since the last call, as of `now`: the events, and players done with.
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Event> {
+        let mut events = std::mem::take(&mut self.events);
+        let mut done = Vec::new();
+        for (&peer, p) in &mut self.peers {
+            if now.duration_since(p.last()) >= FORGET {
+                done.push(peer);
+                continue;
+            }
+            match (p.first_heard, p.last_heard) {
+                (None, _) if !p.said_no_answer && p.sent > 0 && now.duration_since(p.first) >= NO_ANSWER => {
+                    p.said_no_answer = true;
+                    events.push(Event::NoAnswer {
+                        peer,
+                        sent: p.sent,
+                        after: now - p.first,
+                    });
+                }
+                (Some(first), Some(last)) if !p.said_quiet && now.duration_since(last) >= QUIET => {
+                    p.said_quiet = true;
+                    events.push(Event::Quiet {
+                        peer,
+                        after: last - first,
+                        quiet: now - last,
+                    });
+                }
+                _ => {}
+            }
+        }
+        for peer in done {
+            if let Some(p) = self.peers.remove(&peer) {
+                events.push(Event::Done {
+                    peer,
+                    sent: p.sent,
+                    heard: p.heard,
+                    lasted: p.last() - p.first,
+                });
+            }
+        }
+        events
+    }
+}
+
+/// `d` for people, to a tenth of a second under a minute.
+fn secs(d: Duration) -> String {
+    if d < Duration::from_secs(60) {
+        format!("{:.1} s", d.as_secs_f32())
+    } else {
+        format!("{} min {} s", d.as_secs() / 60, d.as_secs() % 60)
+    }
+}
+
+/// An event as a log line; `who` names the address (a player, or one through the relay).
+pub(crate) fn line(event: &Event, who: impl Fn(SocketAddrV4) -> String) -> String {
+    match *event {
+        Event::Trying { peer, heard_first: false } => format!("Peer {}: sending to it", who(peer)),
+        Event::Trying { peer, heard_first: true } => format!("Peer {}: it sent first", who(peer)),
+        Event::Answered { peer, after } => format!("Peer {}: answered after {}", who(peer), secs(after)),
+        Event::NoAnswer { peer, sent, after } => format!(
+            "Peer {}: no answer after {} ({sent} packets sent): the routers between don't let its packets through",
+            who(peer),
+            secs(after)
+        ),
+        Event::Quiet { peer, after, quiet } => format!("Peer {}: went quiet after {} connected (nothing for {})", who(peer), secs(after), secs(quiet)),
+        Event::Back { peer, gap } => format!("Peer {}: heard from again after {} quiet", who(peer), secs(gap)),
+        Event::Done { peer, sent, heard, lasted } => {
+            format!("Peer {}: done ({sent} packets sent, {heard} received, over {})", who(peer), secs(lasted))
+        }
+    }
+}
+
+#[cfg(windows)]
+mod hooks {
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::net::Ipv4Addr;
+    use std::net::SocketAddr;
+    use std::net::SocketAddrV4;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use log::error;
+    use log::info;
+    use retour::static_detour;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Foundation::SetLastError;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    use super::Tracker;
+
+    type Socket = usize;
+    const AF_INET: u16 = 2;
+    const SOCKET_ERROR: i32 = -1;
+    /// `sizeof(SOCKADDR_IN)`.
+    const SOCKADDR_IN: usize = 16;
+
+    static_detour! {
+        static SendTo: unsafe extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32;
+        static RecvFrom: unsafe extern "system" fn(Socket, *mut u8, i32, i32, *mut u8, *mut i32) -> i32;
+        static WsaSendTo: unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32;
+        static WsaRecvFrom: unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut u32, *mut u8, *mut i32, *mut c_void, *const c_void) -> i32;
+        static WsaGetOverlappedResult: unsafe extern "system" fn(Socket, *const c_void, *mut u32, i32, *mut u32) -> i32;
+    }
+
+    type GetSockNameFn = unsafe extern "system" fn(Socket, *mut u8, *mut i32) -> i32;
+    type Proc = unsafe extern "system" fn() -> isize;
+    type SendToFn = unsafe extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32;
+    type RecvFromFn = unsafe extern "system" fn(Socket, *mut u8, i32, i32, *mut u8, *mut i32) -> i32;
+    type WsaSendToFn = unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, u32, *const u8, i32, *mut c_void, *const c_void) -> i32;
+    type WsaRecvFromFn = unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut u32, *mut u8, *mut i32, *mut c_void, *const c_void) -> i32;
+    type GetOverlappedResultFn = unsafe extern "system" fn(Socket, *const c_void, *mut u32, i32, *mut u32) -> i32;
+
+    static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
+    /// Receives under way: the `OVERLAPPED`'s address, and where the sender's address will be.
+    static PENDING: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+    static GETSOCKNAME: std::sync::OnceLock<GetSockNameFn> = std::sync::OnceLock::new();
+
+    fn with(f: impl FnOnce(&mut Tracker)) {
+        let mut t = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(t.get_or_insert_with(Tracker::default));
+    }
+
+    /// An IPv4 address in a `SOCKADDR` the game passed (read only once its length says it's one).
+    fn address(at: *const u8, len: usize) -> Option<SocketAddrV4> {
+        if at.is_null() || len < SOCKADDR_IN {
+            return None;
+        }
+        let bytes = crate::memory::read(at as usize, SOCKADDR_IN)?;
+        if u16::from_le_bytes([bytes[0], bytes[1]]) != AF_INET {
+            return None;
+        }
+        let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+        Some(SocketAddrV4::new(Ipv4Addr::new(bytes[4], bytes[5], bytes[6], bytes[7]), port))
+    }
+
+    /// Whether `s` is the game's peer-to-peer socket.
+    fn is_peer_socket(s: Socket) -> bool {
+        let Some(getsockname) = GETSOCKNAME.get() else {
+            return false;
+        };
+        let mut name = [0u8; SOCKADDR_IN];
+        let mut len = SOCKADDR_IN as i32;
+        // SAFETY: a buffer of `len` bytes for the socket's address.
+        if unsafe { getsockname(s, name.as_mut_ptr(), &raw mut len) } != 0 {
+            return false;
+        }
+        u16::from_le_bytes([name[0], name[1]]) == AF_INET && u16::from_be_bytes([name[2], name[3]]) == crosscom_client_net::keep::GAME_PEER_PORT
+    }
+
+    /// Runs `f` (this module's counting) leaving the thread's last error as it was. The game reads
+    /// `WSAGetLastError` right after a call (a receive under way says `WSA_IO_PENDING`, a socket
+    /// with nothing to read `WSAEWOULDBLOCK`), and `getsockname` or a memory read in between
+    /// would change it: a pending receive taken for a failed one breaks the game's connections.
+    fn quietly(f: impl FnOnce()) {
+        // SAFETY: plain calls on this thread's last error.
+        let error = unsafe { GetLastError() };
+        f();
+        unsafe { SetLastError(error) };
+    }
+
+    fn sent(s: Socket, to: *const u8, len: i32) {
+        if let Some(peer) = address(to, usize::try_from(len).unwrap_or(0)).filter(|_| is_peer_socket(s)) {
+            with(|t| t.sent(peer, Instant::now()));
+        }
+    }
+
+    fn heard(s: Socket, from: *const u8) {
+        if let Some(peer) = address(from, SOCKADDR_IN).filter(|_| is_peer_socket(s)) {
+            with(|t| t.heard(peer, Instant::now()));
+        }
+    }
+
+    fn send_to(s: Socket, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
+        quietly(|| sent(s, to, tolen));
+        unsafe { SendTo.call(s, buf, len, flags, to, tolen) }
+    }
+
+    fn recv_from(s: Socket, buf: *mut u8, len: i32, flags: i32, from: *mut u8, fromlen: *mut i32) -> i32 {
+        let n = unsafe { RecvFrom.call(s, buf, len, flags, from, fromlen) };
+        if n != SOCKET_ERROR {
+            quietly(|| heard(s, from));
+        }
+        n
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wsa_send_to(s: Socket, bufs: *const c_void, count: u32, sent_bytes: *mut u32, flags: u32, to: *const u8, tolen: i32, ov: *mut c_void, done: *const c_void) -> i32 {
+        quietly(|| sent(s, to, tolen));
+        unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, to, tolen, ov, done) }
+    }
+
+    /// The receive started with `ov` completed: its sender, if it was the peer socket's.
+    fn completed(s: Socket, ov: usize) {
+        let from = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().and_then(|p| p.remove(&ov));
+        if let Some(from) = from {
+            heard(s, from as *const u8);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wsa_recv_from(s: Socket, bufs: *const c_void, count: u32, got: *mut u32, flags: *mut u32, from: *mut u8, fromlen: *mut i32, ov: *mut c_void, done: *const c_void) -> i32 {
+        // The last receive with this OVERLAPPED is over (the game only starts another after).
+        if !ov.is_null() {
+            quietly(|| completed(s, ov as usize));
+        }
+        let result = unsafe { WsaRecvFrom.call(s, bufs, count, got, flags, from, fromlen, ov, done) };
+        quietly(|| {
+            if result == 0 {
+                heard(s, from);
+            } else if !ov.is_null() && !from.is_null() && is_peer_socket(s) {
+                // Under way (or failed, then never completed: replaced by the next one).
+                let mut pending = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pending = pending.get_or_insert_with(HashMap::new);
+                if pending.len() < 64 || pending.contains_key(&(ov as usize)) {
+                    pending.insert(ov as usize, from as usize);
+                }
+            }
+        });
+        result
+    }
+
+    fn wsa_get_overlapped_result(s: Socket, ov: *const c_void, got: *mut u32, wait: i32, flags: *mut u32) -> i32 {
+        let ok = unsafe { WsaGetOverlappedResult.call(s, ov, got, wait, flags) };
+        if ok != 0 && !ov.is_null() {
+            quietly(|| completed(s, ov as usize));
+        }
+        ok
+    }
+
+    fn proc(module: windows_sys::Win32::Foundation::HMODULE, name: &std::ffi::CStr) -> Option<Proc> {
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+    }
+
+    /// Hooks ws2_32's sends and receives, and starts the thread that writes what they saw.
+    pub(crate) fn install(server: Option<String>) {
+        let module = unsafe { GetModuleHandleA(c"ws2_32.dll".as_ptr().cast()) };
+        if module.is_null() {
+            error!("ws2_32.dll isn't loaded; the game's traffic with other players isn't logged");
+            return;
+        }
+        let found = (
+            proc(module, c"getsockname"),
+            proc(module, c"sendto"),
+            proc(module, c"recvfrom"),
+            proc(module, c"WSASendTo"),
+            proc(module, c"WSARecvFrom"),
+            proc(module, c"WSAGetOverlappedResult"),
+        );
+        let (Some(gsn), Some(st), Some(rf), Some(wst), Some(wrf), Some(gor)) = found else {
+            error!("ws2_32.dll lacks a send or receive call; the game's traffic with other players isn't logged");
+            return;
+        };
+        // SAFETY: each is the ws2_32 function of that name, whose signature is the one given.
+        let result = unsafe {
+            let _ = GETSOCKNAME.set(std::mem::transmute::<Proc, GetSockNameFn>(gsn));
+            SendTo
+                .initialize(std::mem::transmute::<Proc, SendToFn>(st), send_to)
+                .and_then(|h| h.enable())
+                .and_then(|()| RecvFrom.initialize(std::mem::transmute::<Proc, RecvFromFn>(rf), recv_from)?.enable())
+                .and_then(|()| WsaSendTo.initialize(std::mem::transmute::<Proc, WsaSendToFn>(wst), wsa_send_to)?.enable())
+                .and_then(|()| WsaRecvFrom.initialize(std::mem::transmute::<Proc, WsaRecvFromFn>(wrf), wsa_recv_from)?.enable())
+                .and_then(|()| {
+                    WsaGetOverlappedResult
+                        .initialize(std::mem::transmute::<Proc, GetOverlappedResultFn>(gor), wsa_get_overlapped_result)?
+                        .enable()
+                })
+        };
+        if let Err(e) = result {
+            error!("Couldn't hook the game's sends and receives; its traffic with other players isn't logged: {e}");
+            return;
+        }
+        std::thread::spawn(move || watch(server));
+    }
+
+    /// The server's own UDP addresses (not players), and its IP (other ports there are the
+    /// relay), found again until known.
+    struct Server {
+        name: Option<String>,
+        own: Vec<SocketAddrV4>,
+        ip: Option<Ipv4Addr>,
+        next_try: Instant,
+    }
+
+    impl Server {
+        /// Looks the server's address up (quickly, by name) and then its own ports (from its
+        /// info, which may take a while or fail: tried again a minute later).
+        fn refresh(&mut self) {
+            let Some(name) = self.name.clone() else {
+                return;
+            };
+            if self.ip.is_none() {
+                use std::net::ToSocketAddrs;
+                let host = crosscom_client_common::http::address(&name).0;
+                self.ip = (host.as_str(), 0).to_socket_addrs().ok().and_then(|mut a| {
+                    a.find_map(|a| match a {
+                        SocketAddr::V4(a) => Some(*a.ip()),
+                        SocketAddr::V6(_) => None,
+                    })
+                });
+            }
+            if !self.own.is_empty() || Instant::now() < self.next_try {
+                return;
+            }
+            match crosscom_client_net::check::server_udp(&name) {
+                Ok(addresses) => {
+                    self.own = addresses
+                        .into_iter()
+                        .filter_map(|a| match a {
+                            SocketAddr::V4(a) => Some(a),
+                            SocketAddr::V6(_) => None,
+                        })
+                        .collect();
+                    self.ip = self.own.first().map(|a| *a.ip()).or(self.ip);
+                }
+                Err(_) => self.next_try = Instant::now() + Duration::from_secs(60),
+            }
+        }
+
+        /// Whether `peer` is the server itself (its sign-in ports, where the game's address
+        /// echo goes), not a player. Until its ports are known, anything at its address is
+        /// taken for it: the relay only carries players once they're in a lobby.
+        fn is_server(&self, peer: SocketAddrV4) -> bool {
+            self.own.contains(&peer) || (self.own.is_empty() && Some(*peer.ip()) == self.ip)
+        }
+
+        fn who(&self, peer: SocketAddrV4) -> String {
+            if Some(*peer.ip()) == self.ip {
+                format!("{peer} (a player, through the server's relay)")
+            } else {
+                peer.to_string()
+            }
+        }
+    }
+
+    /// Writes what the game's socket did, and the lobby and match it was in, as they change.
+    fn watch(server: Option<String>) {
+        let mut server = Server {
+            name: server,
+            own: Vec::new(),
+            ip: None,
+            next_try: Instant::now(),
+        };
+        let mut stage = crate::lobby::Stage::Menus;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            server.refresh();
+            {
+                let mut t = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                t.get_or_insert_with(Tracker::default).set_server(server.ip);
+            }
+            let now = crate::lobby::stage();
+            if now != stage {
+                info!("{}", now.describe());
+                stage = now;
+            }
+            let events = {
+                let mut t = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(t) = t.as_mut() else { continue };
+                t.tick(Instant::now())
+            };
+            for event in events.iter().filter(|e| !server.is_server(peer_of(e))) {
+                info!("{}", super::line(event, |p| server.who(p)));
+            }
+        }
+    }
+
+    fn peer_of(event: &super::Event) -> SocketAddrV4 {
+        use super::Event;
+        match *event {
+            Event::Trying { peer, .. }
+            | Event::Answered { peer, .. }
+            | Event::NoAnswer { peer, .. }
+            | Event::Quiet { peer, .. }
+            | Event::Back { peer, .. }
+            | Event::Done { peer, .. } => peer,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use hooks::install;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(s: &str) -> SocketAddrV4 {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_player_who_answers_then_goes_quiet() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("203.0.113.7:2346");
+        t.sent(peer, start);
+        assert_eq!(t.tick(start), vec![Event::Trying { peer, heard_first: false }]);
+        t.sent(peer, start + Duration::from_millis(500));
+        t.heard(peer, start + Duration::from_secs(1));
+        assert_eq!(
+            t.tick(start + Duration::from_secs(1)),
+            vec![Event::Answered {
+                peer,
+                after: Duration::from_secs(1)
+            }]
+        );
+        for i in 2..30 {
+            t.heard(peer, start + Duration::from_secs(i));
+        }
+        assert_eq!(t.tick(start + Duration::from_secs(30)), vec![]);
+        let quiet_at = start + Duration::from_secs(29) + QUIET;
+        assert_eq!(
+            t.tick(quiet_at),
+            vec![Event::Quiet {
+                peer,
+                after: Duration::from_secs(28),
+                quiet: QUIET
+            }]
+        );
+        assert_eq!(t.tick(quiet_at + Duration::from_secs(1)), vec![], "said once");
+        t.heard(peer, quiet_at + Duration::from_secs(2));
+        assert_eq!(
+            t.tick(quiet_at + Duration::from_secs(2)),
+            vec![Event::Back {
+                peer,
+                gap: QUIET + Duration::from_secs(2)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_player_who_never_answers() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("198.51.100.4:41000");
+        for i in 0..20 {
+            t.sent(peer, start + Duration::from_millis(500 * i));
+        }
+        t.tick(start);
+        assert_eq!(t.tick(start + Duration::from_secs(9)), vec![]);
+        assert_eq!(t.tick(start + NO_ANSWER), vec![Event::NoAnswer { peer, sent: 20, after: NO_ANSWER }]);
+        assert_eq!(t.tick(start + NO_ANSWER + Duration::from_secs(1)), vec![], "said once");
+        let last = start + Duration::from_millis(500 * 19);
+        assert_eq!(
+            t.tick(last + FORGET),
+            vec![Event::Done {
+                peer,
+                sent: 20,
+                heard: 0,
+                lasted: Duration::from_millis(500 * 19)
+            }]
+        );
+        assert!(t.peers.is_empty());
+    }
+
+    #[test]
+    fn a_player_who_sends_first_and_is_answered() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("192.0.2.9:2346");
+        t.heard(peer, start);
+        t.sent(peer, start + Duration::from_millis(100));
+        t.heard(peer, start + Duration::from_millis(200));
+        assert_eq!(
+            t.tick(start + Duration::from_secs(1)),
+            vec![Event::Trying { peer, heard_first: true }],
+            "no answer to report: it sent first"
+        );
+    }
+
+    #[test]
+    fn the_servers_reachability_check_is_no_player() {
+        let mut t = Tracker::default();
+        t.set_server(Some("144.202.110.74".parse().unwrap()));
+        let now = Instant::now();
+        let check = at("144.202.110.74:52024");
+        t.heard(check, now);
+        t.sent(check, now + Duration::from_millis(50));
+        t.heard(check, now + Duration::from_millis(90));
+        assert_eq!(t.tick(now + NO_ANSWER), vec![], "the server's check, answered by the game");
+        // A player through the relay: the game sends to its relay URL first.
+        let relayed = at("144.202.110.74:21300");
+        t.sent(relayed, now);
+        t.heard(relayed, now + Duration::from_millis(80));
+        assert_eq!(
+            t.tick(now + Duration::from_secs(1)),
+            vec![
+                Event::Trying {
+                    peer: relayed,
+                    heard_first: false
+                },
+                Event::Answered {
+                    peer: relayed,
+                    after: Duration::from_millis(80)
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn strangers_are_bounded() {
+        let mut t = Tracker::default();
+        let now = Instant::now();
+        for i in 0..200u16 {
+            t.heard(SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 1000 + i), now);
+        }
+        assert_eq!(t.peers.len(), MAX_PEERS);
+    }
+
+    #[test]
+    fn lines_say_what_happened() {
+        let peer = at("203.0.113.7:2346");
+        let who = |p: SocketAddrV4| p.to_string();
+        assert_eq!(
+            line(
+                &Event::NoAnswer {
+                    peer,
+                    sent: 12,
+                    after: Duration::from_secs(10)
+                },
+                who
+            ),
+            "Peer 203.0.113.7:2346: no answer after 10.0 s (12 packets sent): the routers between don't let its packets through"
+        );
+        assert_eq!(
+            line(
+                &Event::Done {
+                    peer,
+                    sent: 5,
+                    heard: 3,
+                    lasted: Duration::from_secs(125)
+                },
+                who
+            ),
+            "Peer 203.0.113.7:2346: done (5 packets sent, 3 received, over 2 min 5 s)"
+        );
+    }
+}

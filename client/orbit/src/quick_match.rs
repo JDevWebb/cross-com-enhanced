@@ -1,7 +1,8 @@
 //! Applies `quick_match_min_players` (see `crosscom_client_common::quick_match`) once the game
 //! has loaded its AI library, which it does by itself early in its start-up.
 //!
-//! The game may unload the library and load it again (it does during its start), so the library
+//! The game may unload the library and load it again (it does during its start, and for each menu
+//! and level after), so the library
 //! is watched: when it's gone the minimums wait for it, and a library loaded again is patched
 //! again. Its memory is only read and written through `ReadProcessMemory` / `WriteProcessMemory`,
 //! which fail (rather than crash the game) if the library goes away between a check and a write.
@@ -11,6 +12,7 @@ use std::time::Instant;
 
 use crosscom_client_common::quick_match;
 use crosscom_client_common::quick_match::Patch;
+use log::debug;
 use log::info;
 use log::warn;
 
@@ -83,6 +85,7 @@ pub(crate) fn install(players: u8) {
     std::thread::spawn(move || {
         let started = Instant::now();
         let mut first = true;
+        let mut reloads: u32 = 0;
         loop {
             let Some(base) = module() else {
                 if first && started.elapsed() > WAIT {
@@ -109,10 +112,13 @@ pub(crate) fn install(players: u8) {
                 warn!("Couldn't change the Quick Match minimum's code");
                 return;
             }
+            // The game loads the library again for each menu and level it opens, dozens of times
+            // a session: only the first is worth a line at the usual level.
             if first {
                 info!("Quick Match lobbies start with {players} players or more");
             } else {
-                info!("{} loaded again; Quick Match minimum set again", quick_match::MODULE);
+                reloads += 1;
+                debug!("{} loaded again ({reloads} so far); Quick Match minimum set again", quick_match::MODULE);
             }
             first = false;
             let value = u32::from(players).to_le_bytes();

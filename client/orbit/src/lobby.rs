@@ -78,6 +78,32 @@ pub(crate) struct Lobby {
     pub(crate) max: u8,
 }
 
+/// Where the game is, for the log: in its menus, waiting in a lobby, or playing a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stage {
+    Menus,
+    Lobby(Lobby),
+    Match { host: bool },
+}
+
+impl Stage {
+    pub(crate) fn describe(self) -> String {
+        let role = |host: bool| if host { "hosting" } else { "joined" };
+        match self {
+            Self::Menus => "Out of lobbies and matches".into(),
+            Self::Lobby(l) => {
+                let kind = match l.kind {
+                    Kind::QuickMatch => "Quick Match",
+                    Kind::Custom => "custom match",
+                    Kind::SquadRoom => "squad room",
+                };
+                format!("In a {kind} lobby, {} (starts at {} of {} players)", role(l.host), l.min, l.max)
+            }
+            Self::Match { host } => format!("Match started, {}", role(host)),
+        }
+    }
+}
+
 /// The host's choice for the lobby it hosts: the mode object it's in (a new lobby is in a new one,
 /// or after a match) and the minimum chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +201,25 @@ mod game {
         })
     }
 
+    /// Where the game is now (see [`Stage`]).
+    pub(crate) fn stage() -> Stage {
+        if let Some(lobby) = current() {
+            return Stage::Lobby(lobby);
+        }
+        let playing = || {
+            if !known() {
+                return None;
+            }
+            let object = memory::read_u32(MODE_OBJECT)? as usize;
+            if object == 0 || memory::read_u32(object)? != ONLINE_MODE {
+                return None;
+            }
+            let flags = memory::read(object, 8)?;
+            (flags[IN_MATCH] != 0).then_some(Stage::Match { host: flags[IS_HOST] != 0 })
+        };
+        playing().unwrap_or(Stage::Menus)
+    }
+
     /// Keeps the host's choice in its lobby; called every frame (on the overlay's thread).
     pub(crate) fn tick() {
         let mut chosen = CHOSEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -258,6 +303,18 @@ pub(crate) fn keep_sizes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_read_as_lines() {
+        let lobby = Lobby {
+            kind: Kind::QuickMatch,
+            host: false,
+            min: 2,
+            max: 12,
+        };
+        assert_eq!(Stage::Lobby(lobby).describe(), "In a Quick Match lobby, joined (starts at 2 of 12 players)");
+        assert_eq!(Stage::Match { host: true }.describe(), "Match started, hosting");
+    }
 
     #[test]
     fn kinds_as_the_record_has_them() {
