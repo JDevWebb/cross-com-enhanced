@@ -46,18 +46,20 @@ impl KerberosTicketInternal {
         self.issued_to == crate::prudp::address_bytes(ip)
     }
 
-    /// Whether `ip` is next to the address the ticket was issued to: the same /24 (IPv4) or
-    /// /64 (IPv6). A VPN or a carrier's NAT sends a PC's connections out of neighbouring
-    /// addresses (Cloudflare WARP: Mailz on eu1, 2026-10-05, asked for the ticket from
-    /// 104.28.198.246 and used it from .247), so their game couldn't sign in. Someone replaying
-    /// a ticket they saw would have to send from inside the player's own range too.
+    /// Whether `ip` is next to the address the ticket was issued to: the same /16 (IPv4) or
+    /// /48 (IPv6). A VPN or a carrier's NAT sends a PC's connections out of neighbouring
+    /// addresses, so their game couldn't sign in: Cloudflare WARP (Mailz on eu1, 2026-10-05,
+    /// asked for the ticket from 104.28.198.246 and used it from .247; a test on 2026-11-30
+    /// signed in from 104.28.234.217 and reached the secure service from 104.28.202.217).
+    /// Someone replaying a ticket they saw would have to send from inside the player's
+    /// provider's block too.
     #[must_use]
     pub fn is_near(&self, ip: std::net::IpAddr) -> bool {
         let other = crate::prudp::address_bytes(ip);
         let v4_mapped = |a: &[u8; 16]| a[..10] == [0; 10] && a[10..12] == [0xff, 0xff];
         match (v4_mapped(&self.issued_to), v4_mapped(&other)) {
-            (true, true) => self.issued_to[..15] == other[..15],
-            (false, false) => self.issued_to[..8] == other[..8],
+            (true, true) => self.issued_to[..14] == other[..14],
+            (false, false) => self.issued_to[..6] == other[..6],
             _ => false,
         }
     }
@@ -254,10 +256,13 @@ mod tests {
         let warp = t("104.28.198.246");
         assert!(warp.is_near("104.28.198.247".parse().unwrap()));
         assert!(warp.is_near("::ffff:104.28.198.1".parse().unwrap()));
-        assert!(!warp.is_near("104.28.199.246".parse().unwrap()), "another /24");
+        assert!(warp.is_near("104.28.199.246".parse().unwrap()), "another /24 of WARP's");
+        assert!(t("104.28.234.217").is_near("104.28.202.217".parse().unwrap()), "WARP, 2026-11-30");
+        assert!(!warp.is_near("104.29.198.246".parse().unwrap()), "another /16");
         assert!(!warp.is_near("2001:db8::1".parse().unwrap()), "v4 and v6 aren't neighbours");
         let v6 = t("2001:db8:1:2::10");
         assert!(v6.is_near("2001:db8:1:2:ffff::1".parse().unwrap()));
-        assert!(!v6.is_near("2001:db8:1:3::10".parse().unwrap()), "another /64");
+        assert!(v6.is_near("2001:db8:1:3::10".parse().unwrap()), "another /64 of the /48");
+        assert!(!v6.is_near("2001:db8:2:2::10".parse().unwrap()), "another /48");
     }
 }
