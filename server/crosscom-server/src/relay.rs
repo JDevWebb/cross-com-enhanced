@@ -372,7 +372,7 @@ impl Relay {
             return None;
         };
         let failed = self.lock().failed.get(&pid).is_some_and(|at| at.elapsed() < AFTER_FAILED_JOIN);
-        if !(self.all || failed || self.sessions.punches_poorly(pid)) {
+        if !(self.all || failed || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
             return None;
         }
         let port = {
@@ -499,6 +499,23 @@ pub fn owns(pid: u32, url: &StationURL) -> bool {
         .is_some_and(|relay| relay.port_of(pid) == Some(url.port) && url.address.parse::<IpAddr>().is_ok_and(|ip| !relay.sessions.players_seen_at(ip).contains(&pid)))
 }
 
+/// The networks whose players are relayed from their first lobby, whatever their client says:
+/// their connections give each destination a port of their own (so two of them can't punch
+/// through to each other), and their clients can't tell, as their check asks only the server.
+/// Cloudflare's WARP (its addresses for players' traffic, `104.28.0.0/16`).
+const RELAYED_NETWORKS: [(&str, [u8; 4], u8); 1] = [("Cloudflare WARP", [104, 28, 0, 0], 16)];
+
+/// The network `ip` is on, if its players are relayed whatever their client says.
+#[must_use]
+pub fn relayed_network(ip: IpAddr) -> Option<&'static str> {
+    let IpAddr::V4(ip) = ip.to_canonical() else { return None };
+    let ip = u32::from(ip);
+    RELAYED_NETWORKS.iter().find_map(|&(name, net, bits)| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(bits)).unwrap_or(0);
+        (ip & mask == u32::from_be_bytes(net) & mask).then_some(name)
+    })
+}
+
 /// Where the address echo tells a game asking from `client` it's seen: its relay URL's address
 /// when the relay carries it (see [`Relay::echo`]).
 #[must_use]
@@ -535,6 +552,20 @@ mod tests {
             port_of: HashMap::new(),
             failed: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn warp_players_are_relayed_whatever_their_client_says() {
+        assert_eq!(relayed_network("104.28.202.217".parse().unwrap()), Some("Cloudflare WARP"));
+        assert_eq!(relayed_network("104.28.0.1".parse().unwrap()), Some("Cloudflare WARP"));
+        assert_eq!(relayed_network("104.29.0.1".parse().unwrap()), None);
+        assert_eq!(relayed_network("114.23.110.139".parse().unwrap()), None);
+        assert_eq!(
+            relayed_network("::ffff:104.28.1.1".parse().unwrap()),
+            Some("Cloudflare WARP"),
+            "as a dual-stack socket sees it"
+        );
+        assert_eq!(relayed_network("2606:4700::1".parse().unwrap()), None);
     }
 
     fn introduce(state: &mut State, owner: u32, peer: u32, seen: &str) -> usize {

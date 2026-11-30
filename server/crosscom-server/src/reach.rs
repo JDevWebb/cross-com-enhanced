@@ -193,6 +193,9 @@ impl Reach {
                 .is_some_and(|t| self.accounts.token_owner(request.account.trim(), t).ok().flatten() == Some(pid));
             ((pid, port), own, own || proven)
         });
+        if let Some(((pid, _), _, _)) = found {
+            self.sessions.said_nat(pid, &nat);
+        }
         let mut new_forward = false;
         if let Some(((pid, _), _, true)) = found {
             let before = self.sessions.reachability(pid).and_then(|r| r.forward.map(|(port, _)| port));

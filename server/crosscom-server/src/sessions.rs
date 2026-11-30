@@ -242,6 +242,9 @@ struct Inner {
     urls: HashMap<u32, (StationURL, Vec<StationURL>)>,
     /// Per player: its client's last report of its router.
     reachability: HashMap<u32, Reachability>,
+    /// Per player: whether its client last said its router gives each destination a port of
+    /// its own (`symmetric`), and when, from any report naming it from where its game is seen.
+    said_symmetric: HashMap<u32, (bool, Instant)>,
 }
 
 /// The session to end to make room for a new one: the oldest with nobody but its host in it, or
@@ -405,6 +408,31 @@ impl Sessions {
     /// It can join only a host whose announced address takes packets from anyone (`announce`).
     pub fn punches_poorly(&self, pid: u32) -> bool {
         self.reachability(pid).is_some_and(|r| r.nat == "symmetric") && self.forward_of(pid).is_none()
+    }
+
+    /// Whether `pid`'s matches should go through the relay: it punches poorly, or its client said
+    /// its router is symmetric in a report not (yet) kept. A report is kept only once the game
+    /// has announced the socket it names (or with the player's token), which a game does only
+    /// once in Multiplayer, after it has asked the server for its own address: a symmetric router
+    /// reported earlier still counts for that first answer. Anyone behind the player's address
+    /// can say it; at worst, the player is relayed.
+    pub fn needs_relay(&self, pid: u32) -> bool {
+        self.punches_poorly(pid)
+            || (self.reachability(pid).is_none()
+                && self
+                    .lock()
+                    .said_symmetric
+                    .get(&pid)
+                    .is_some_and(|&(symmetric, at)| symmetric && at.elapsed() < REACHABILITY_HOLDS))
+    }
+
+    /// Notes the kind of router `pid`'s client named in a report from where its game is seen.
+    pub fn said_nat(&self, pid: u32, nat: &str) {
+        let mut inner = self.lock();
+        if inner.said_symmetric.len() >= 100_000 && !inner.said_symmetric.contains_key(&pid) {
+            inner.said_symmetric.retain(|_, (_, at)| at.elapsed() < REACHABILITY_HOLDS);
+        }
+        inner.said_symmetric.insert(pid, (nat == "symmetric", Instant::now()));
     }
 
     /// Notes what `pid`'s client said about its router.
@@ -1057,6 +1085,30 @@ mod tests {
             },
         );
         assert!(!sessions.punches_poorly(1), "symmetric, but forwarded");
+    }
+
+    /// A client says its router is symmetric before its game is in Multiplayer (and the report
+    /// is kept): it's relayed from the game's first answer, which comes before.
+    #[test]
+    fn a_symmetric_router_said_early_gets_the_relay_from_the_start() {
+        let sessions = Sessions::default();
+        assert!(!sessions.needs_relay(1));
+        sessions.said_nat(1, "consistent");
+        assert!(!sessions.needs_relay(1));
+        sessions.said_nat(1, "symmetric");
+        assert!(sessions.needs_relay(1), "said, not yet kept");
+        assert!(!sessions.punches_poorly(1), "only the relay goes on what's merely said");
+        sessions.set_reachability(
+            1,
+            Reachability {
+                forward: None,
+                nat: "consistent".into(),
+                seen: "198.51.100.7".parse().unwrap(),
+                local: "192.168.1.20:2346".parse().unwrap(),
+                at: Instant::now(),
+            },
+        );
+        assert!(!sessions.needs_relay(1), "a kept report goes first");
     }
 
     /// A game that announced another adapter's address (a VPN's, a virtual machine's): the one
