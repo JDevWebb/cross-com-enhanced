@@ -11,7 +11,9 @@
 //! counted when the game asks for its result, or when it starts the next receive with the same
 //! `OVERLAPPED`, which it does only once the last one completed.
 //!
-//! The hooks only count; a thread of its own writes the log, once a second at most.
+//! The hooks count, and send a large packet to another player in pieces and put one that came in
+//! pieces back together before the game reads it (`split.rs`); a thread of its own writes the
+//! log, once a second at most.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::collections::HashMap;
@@ -234,6 +236,9 @@ mod hooks {
     use std::net::Ipv4Addr;
     use std::net::SocketAddr;
     use std::net::SocketAddrV4;
+    use std::sync::atomic::AtomicU16;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
     use std::sync::Mutex;
     use std::time::Duration;
     use std::time::Instant;
@@ -247,10 +252,13 @@ mod hooks {
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
     use super::Tracker;
+    use crate::split::Arrived;
+    use crate::split::Joiner;
 
     type Socket = usize;
     const AF_INET: u16 = 2;
     const SOCKET_ERROR: i32 = -1;
+    const MSG_PEEK: i32 = 2;
     /// `sizeof(SOCKADDR_IN)`.
     const SOCKADDR_IN: usize = 16;
 
@@ -270,9 +278,44 @@ mod hooks {
     type WsaRecvFromFn = unsafe extern "system" fn(Socket, *const c_void, u32, *mut u32, *mut u32, *mut u8, *mut i32, *mut c_void, *const c_void) -> i32;
     type GetOverlappedResultFn = unsafe extern "system" fn(Socket, *const c_void, *mut u32, i32, *mut u32) -> i32;
 
+    /// `WSABUF`: a buffer's length and address.
+    #[repr(C)]
+    struct WsaBuf {
+        len: u32,
+        buf: usize,
+    }
+
+    /// A receive under way on the peer socket: where the sender's address and the packet will be.
+    #[derive(Clone, Copy)]
+    struct Recv {
+        from: usize,
+        buf: usize,
+        cap: usize,
+    }
+
+    /// The last piece of a large packet, being sent with the game's `OVERLAPPED`: kept until
+    /// that `OVERLAPPED` is used again, and the packet's whole length, which the game is told
+    /// was sent.
+    struct Sending {
+        _piece: Vec<u8>,
+        _buf: Box<WsaBuf>,
+        len: u32,
+    }
+
+    /// The most large packets being sent at once (the game has a few `OVERLAPPED`s).
+    const MAX_SENDING: usize = 64;
+
     static TRACKER: Mutex<Option<Tracker>> = Mutex::new(None);
-    /// Receives under way: the `OVERLAPPED`'s address, and where the sender's address will be.
-    static PENDING: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+    /// Receives under way: the `OVERLAPPED`'s address, and where what comes will be.
+    static PENDING: Mutex<Option<HashMap<usize, Recv>>> = Mutex::new(None);
+    /// Large packets' last pieces being sent, by `OVERLAPPED`.
+    static SENDING: Mutex<Option<HashMap<usize, Sending>>> = Mutex::new(None);
+    static JOINER: Mutex<Option<Joiner>> = Mutex::new(None);
+    /// The next large packet's number.
+    static NUMBER: AtomicU16 = AtomicU16::new(0);
+    /// Large packets sent in pieces, and put back together.
+    static SPLIT: AtomicU64 = AtomicU64::new(0);
+    static JOINED: AtomicU64 = AtomicU64::new(0);
     static GETSOCKNAME: std::sync::OnceLock<GetSockNameFn> = std::sync::OnceLock::new();
 
     fn with(f: impl FnOnce(&mut Tracker)) {
@@ -330,30 +373,192 @@ mod hooks {
         }
     }
 
+    /// A buffer's address and length, from the `WSABUF`s the game passed (one, as it does).
+    fn wsabuf(bufs: *const c_void, count: u32) -> Option<(usize, usize)> {
+        if bufs.is_null() || count != 1 {
+            return None;
+        }
+        // SAFETY: the game's one WSABUF, valid for this call.
+        let b = unsafe { &*bufs.cast::<WsaBuf>() };
+        (b.buf != 0).then_some((b.buf, b.len as usize))
+    }
+
+    /// The `OVERLAPPED`'s count of bytes done, which `WSAGetOverlappedResult` gives the game.
+    fn set_done(ov: *const c_void, n: usize) {
+        // SAFETY: the game's OVERLAPPED: Internal, then InternalHigh, the count.
+        unsafe { *ov.cast::<usize>().cast_mut().add(1) = n };
+    }
+
+    /// `len` bytes at `data`, sent from the peer socket to another player, in pieces if too
+    /// large to cross some connections whole.
+    fn pieces(s: Socket, data: usize, len: usize, to: *const u8, tolen: i32) -> Option<Vec<Vec<u8>>> {
+        if len <= crate::split::MAX_DATAGRAM || data == 0 || address(to, usize::try_from(tolen).unwrap_or(0)).is_none() || !is_peer_socket(s) {
+            return None;
+        }
+        // SAFETY: the game's packet, `len` bytes, valid for this call.
+        let packet = unsafe { std::slice::from_raw_parts(data as *const u8, len) };
+        let pieces = crate::split::split(NUMBER.fetch_add(1, Ordering::Relaxed), packet)?;
+        SPLIT.fetch_add(1, Ordering::Relaxed);
+        Some(pieces)
+    }
+
+    /// `n` bytes came into `buf` (room for `cap`) on `s`, from the address at `from`: if they're
+    /// a piece, what the game reads instead, and its length. A piece of a packet not yet complete
+    /// becomes one zero byte, too short to be any packet: the game drops it as it does any junk.
+    fn rewrite(s: Socket, from: *const u8, buf: usize, n: usize, cap: usize) -> Option<usize> {
+        if buf == 0 || n == 0 || n > cap {
+            return None;
+        }
+        // SAFETY: the `n` bytes the receive put in the game's buffer.
+        let packet = unsafe { std::slice::from_raw_parts(buf as *const u8, n) };
+        if !crate::split::might_be_piece(packet) || !is_peer_socket(s) {
+            return None;
+        }
+        let peer = address(from, SOCKADDR_IN)?;
+        let arrived = JOINER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(Joiner::default)
+            .take(peer, packet, Instant::now());
+        let whole = match arrived {
+            Arrived::NotAPiece => return None,
+            Arrived::Whole(whole) if whole.len() <= cap => whole,
+            Arrived::Held | Arrived::Whole(_) => vec![0],
+        };
+        if whole.len() > 1 {
+            JOINED.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: the game's buffer has room for `cap` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(whole.as_ptr(), buf as *mut u8, whole.len()) };
+        Some(whole.len())
+    }
+
     fn send_to(s: Socket, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
-        quietly(|| sent(s, to, tolen));
+        let mut split = None;
+        quietly(|| {
+            sent(s, to, tolen);
+            split = pieces(s, buf as usize, usize::try_from(len).unwrap_or(0), to, tolen);
+        });
+        if let Some(split) = split {
+            for piece in &split {
+                let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags, to, tolen) };
+                if r == SOCKET_ERROR {
+                    return r;
+                }
+            }
+            return len;
+        }
         unsafe { SendTo.call(s, buf, len, flags, to, tolen) }
     }
 
     fn recv_from(s: Socket, buf: *mut u8, len: i32, flags: i32, from: *mut u8, fromlen: *mut i32) -> i32 {
-        let n = unsafe { RecvFrom.call(s, buf, len, flags, from, fromlen) };
-        if n != SOCKET_ERROR {
-            quietly(|| heard(s, from));
+        loop {
+            let n = unsafe { RecvFrom.call(s, buf, len, flags, from, fromlen) };
+            if n == SOCKET_ERROR {
+                return n;
+            }
+            let mut out = Some(n);
+            quietly(|| {
+                heard(s, from);
+                if flags & MSG_PEEK == 0 {
+                    match rewrite(s, from, buf as usize, usize::try_from(n).unwrap_or(0), usize::try_from(len).unwrap_or(0)) {
+                        // A piece of a packet not yet complete: read the next one instead.
+                        Some(1) => out = None,
+                        Some(m) => out = i32::try_from(m).ok(),
+                        None => {}
+                    }
+                }
+            });
+            if let Some(n) = out {
+                return n;
+            }
         }
-        n
     }
 
     #[allow(clippy::too_many_arguments)]
     fn wsa_send_to(s: Socket, bufs: *const c_void, count: u32, sent_bytes: *mut u32, flags: u32, to: *const u8, tolen: i32, ov: *mut c_void, done: *const c_void) -> i32 {
-        quietly(|| sent(s, to, tolen));
-        unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, to, tolen, ov, done) }
+        let mut split = None;
+        quietly(|| {
+            sent(s, to, tolen);
+            let mut sending = SENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let sending = sending.get_or_insert_with(HashMap::new);
+            if !ov.is_null() {
+                sending.remove(&(ov as usize));
+            }
+            // With a completion routine, or too many under way, it goes whole.
+            if done.is_null() && sending.len() < MAX_SENDING {
+                split = wsabuf(bufs, count).and_then(|(buf, len)| Some((len, pieces(s, buf, len, to, tolen)?)));
+            }
+        });
+        let Some((whole, mut split)) = split else {
+            return unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, to, tolen, ov, done) };
+        };
+        // All but the last piece at once; the last with the game's OVERLAPPED, which tells the game
+        // when it's sent.
+        let last = split.pop().expect("a packet in pieces has two or more");
+        for piece in &split {
+            let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags as i32, to, tolen) };
+            if r == SOCKET_ERROR {
+                return r;
+            }
+        }
+        let buf = Box::new(WsaBuf {
+            len: last.len() as u32,
+            buf: last.as_ptr() as usize,
+        });
+        let at: *const c_void = std::ptr::from_ref(&*buf).cast();
+        let whole = u32::try_from(whole).unwrap_or(u32::MAX);
+        let kept = Sending {
+            _piece: last,
+            _buf: buf,
+            len: whole,
+        };
+        if !ov.is_null() {
+            // Kept until this OVERLAPPED is used again: the send may finish after this returns.
+            SENDING
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert_with(HashMap::new)
+                .insert(ov as usize, kept);
+            let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, to, tolen, ov, done) };
+            if result == 0 {
+                told_sent(sent_bytes, ov, whole);
+            }
+            return result;
+        }
+        let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, to, tolen, ov, done) };
+        drop(kept);
+        if result == 0 {
+            told_sent(sent_bytes, ov, whole);
+        }
+        result
     }
 
-    /// The receive started with `ov` completed: its sender, if it was the peer socket's.
-    fn completed(s: Socket, ov: usize) {
-        let from = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().and_then(|p| p.remove(&ov));
-        if let Some(from) = from {
-            heard(s, from as *const u8);
+    /// The game is told the whole packet was sent, not its last piece.
+    fn told_sent(sent_bytes: *mut u32, ov: *mut c_void, whole: u32) {
+        if !sent_bytes.is_null() {
+            // SAFETY: the game's count of bytes sent.
+            unsafe { *sent_bytes = whole };
+        }
+        if !ov.is_null() {
+            set_done(ov, whole as usize);
+        }
+    }
+
+    /// The receive started with `ov` completed: its sender (if it was the peer socket's) is
+    /// counted, and with `got` (the count the game reads) a piece is dealt with before the game
+    /// reads it.
+    fn completed(s: Socket, ov: usize, got: Option<*mut u32>) {
+        let recv = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut().and_then(|p| p.remove(&ov));
+        let Some(recv) = recv else { return };
+        heard(s, recv.from as *const u8);
+        if let Some(got) = got.filter(|g| !g.is_null()) {
+            // SAFETY: the game's count of bytes received.
+            let n = unsafe { *got } as usize;
+            if let Some(m) = rewrite(s, recv.from as *const u8, recv.buf, n, recv.cap) {
+                unsafe { *got = m as u32 };
+                set_done(ov as *const c_void, m);
+            }
         }
     }
 
@@ -361,18 +566,38 @@ mod hooks {
     fn wsa_recv_from(s: Socket, bufs: *const c_void, count: u32, got: *mut u32, flags: *mut u32, from: *mut u8, fromlen: *mut i32, ov: *mut c_void, done: *const c_void) -> i32 {
         // The last receive with this OVERLAPPED is over (the game only starts another after).
         if !ov.is_null() {
-            quietly(|| completed(s, ov as usize));
+            quietly(|| {
+                completed(s, ov as usize, None);
+                if let Some(sending) = SENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut() {
+                    sending.remove(&(ov as usize));
+                }
+            });
         }
         let result = unsafe { WsaRecvFrom.call(s, bufs, count, got, flags, from, fromlen, ov, done) };
         quietly(|| {
+            // SAFETY: the game's flags, in and out.
+            let peek = !flags.is_null() && unsafe { *flags } & MSG_PEEK as u32 != 0;
+            let place = wsabuf(bufs, count).filter(|_| !peek);
             if result == 0 {
                 heard(s, from);
+                // Done at once: what came is in the buffer now.
+                if let (Some((buf, cap)), false) = (place, got.is_null()) {
+                    // SAFETY: the game's count of bytes received.
+                    let n = unsafe { *got } as usize;
+                    if let Some(m) = rewrite(s, from, buf, n, cap) {
+                        unsafe { *got = m as u32 };
+                        if !ov.is_null() {
+                            set_done(ov, m);
+                        }
+                    }
+                }
             } else if !ov.is_null() && !from.is_null() && is_peer_socket(s) {
                 // Under way (or failed, then never completed: replaced by the next one).
+                let (buf, cap) = place.unwrap_or((0, 0));
                 let mut pending = PENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let pending = pending.get_or_insert_with(HashMap::new);
                 if pending.len() < 64 || pending.contains_key(&(ov as usize)) {
-                    pending.insert(ov as usize, from as usize);
+                    pending.insert(ov as usize, Recv { from: from as usize, buf, cap });
                 }
             }
         });
@@ -382,7 +607,17 @@ mod hooks {
     fn wsa_get_overlapped_result(s: Socket, ov: *const c_void, got: *mut u32, wait: i32, flags: *mut u32) -> i32 {
         let ok = unsafe { WsaGetOverlappedResult.call(s, ov, got, wait, flags) };
         if ok != 0 && !ov.is_null() {
-            quietly(|| completed(s, ov as usize));
+            quietly(|| {
+                let whole = SENDING
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .and_then(|m| m.get(&(ov as usize)).map(|k| k.len));
+                match whole {
+                    Some(whole) => told_sent(got, ov.cast_mut(), whole),
+                    None => completed(s, ov as usize, Some(got)),
+                }
+            });
         }
         ok
     }
@@ -504,6 +739,8 @@ mod hooks {
         // A stage is logged once it has held for a second look: the game writes a lobby's sizes
         // in steps (the client then sets its minimum), which would log each step.
         let mut seen = stage;
+        let mut said = (0, 0);
+        let mut said_at: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             server.refresh();
@@ -525,6 +762,18 @@ mod hooks {
             };
             for event in events.iter().filter(|e| !server.is_server(peer_of(e))) {
                 info!("{}", super::line(event, |p| server.who(p)));
+            }
+            // Large packets in pieces: said the first time, then once a minute while it goes on.
+            let pieces = (SPLIT.load(Ordering::Relaxed), JOINED.load(Ordering::Relaxed));
+            if pieces != said && said_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+                info!(
+                    "Large packets between players: {} sent in pieces, {} put back together (some connections drop packets over {} bytes)",
+                    pieces.0,
+                    pieces.1,
+                    crate::split::MAX_DATAGRAM
+                );
+                said = pieces;
+                said_at = Some(Instant::now());
             }
         }
     }

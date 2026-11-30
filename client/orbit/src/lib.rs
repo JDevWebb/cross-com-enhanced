@@ -31,6 +31,8 @@ mod overlay;
 mod peers;
 #[cfg(windows)]
 mod quick_match;
+#[cfg(any(test, windows))]
+mod split;
 #[cfg(all(windows, target_arch = "x86"))]
 mod squad_minimum;
 #[cfg(windows)]
