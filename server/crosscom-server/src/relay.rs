@@ -71,6 +71,23 @@ const DROPS_EVERY: Duration = Duration::from_secs(10);
 /// The most players one port takes packets from.
 const MAX_PEERS: usize = 32;
 
+/// What starts a client's hello packet: then its tag (u64, little-endian), 12 bytes in all.
+/// Clients send one from the game's peer-to-peer socket just before the game's own packets to a
+/// port of the server (its address echo, the relay), so the server knows that public address and
+/// port as the player's whose report gave the tag: two players behind one public address are told
+/// apart (`crosscom_client_net::keep::hello`).
+const HELLO_MAGIC: [u8; 4] = [0xC7, 0x0C, 0x4E, 0x11];
+const HELLO_LEN: usize = 12;
+/// How long a hello holds (clients send one every 20 s to a port they keep sending to).
+const HELLO_HOLDS: Duration = Duration::from_secs(2 * 60);
+/// The most addresses known by their hellos at once.
+const MAX_HELLOS: usize = 10_000;
+
+/// The tag in a hello packet, if `data` is one.
+fn hello_tag(data: &[u8]) -> Option<u64> {
+    (data.len() == HELLO_LEN && data[..4] == HELLO_MAGIC).then(|| u64::from_le_bytes(data[4..].try_into().expect("8 bytes")))
+}
+
 /// The relay ports: `relay_ports` as set (`"21032-21047"`, `"off"`), or unset, the
 /// [`DEFAULT_PORTS`] after `secure_port`.
 ///
@@ -159,9 +176,27 @@ struct State {
     owners: Vec<Option<Owner>>,
     /// Each player's port index.
     port_of: HashMap<u32, usize>,
+    /// The player each address said hello from, and when.
+    hellos: HashMap<SocketAddr, (u32, Instant)>,
 }
 
 impl State {
+    /// `pid`'s client said hello from `from`.
+    fn said_hello(&mut self, from: SocketAddr, pid: u32) {
+        if self.hellos.len() >= MAX_HELLOS && !self.hellos.contains_key(&from) {
+            self.hellos.retain(|_, (_, at)| at.elapsed() < HELLO_HOLDS);
+            if self.hellos.len() >= MAX_HELLOS {
+                return;
+            }
+        }
+        self.hellos.insert(from, (pid, Instant::now()));
+    }
+
+    /// The player whose client said hello from `from` lately.
+    fn hello_from(&self, from: SocketAddr) -> Option<u32> {
+        self.hellos.get(&from).filter(|(_, at)| at.elapsed() < HELLO_HOLDS).map(|(pid, _)| *pid)
+    }
+
     /// `pid`'s port index, giving it one if it has none: a free one, or the one whose player has
     /// been quiet longest, past [`OWNER_IDLE`].
     fn port_for(&mut self, pid: u32) -> Option<usize> {
@@ -197,23 +232,25 @@ impl State {
             return Route::Drop(Why::NoPlayer);
         };
         let to_pid = owner.pid;
-        // The player sending from this address, else one seen at its address.
-        let sender = owner
-            .peers
-            .iter()
-            .find(|(_, p)| p.at == Some(from))
-            .or_else(|| {
-                owner
+        let hello = self.hellos.get(&from).filter(|(_, at)| at.elapsed() < HELLO_HOLDS).map(|(pid, _)| *pid);
+        // The player sending from this address; else the one whose client said hello from it
+        // (none, when that's the port's own player); else one seen at its address.
+        let sender = match owner.peers.iter().find(|(_, p)| p.at == Some(from)) {
+            Some((pid, _)) => Some(*pid),
+            None => match hello {
+                Some(pid) => owner.peers.contains_key(&pid).then_some(pid),
+                None => owner
                     .peers
                     .iter()
                     .filter(|(_, p)| p.seen == seen && p.heard.elapsed() < PEER_HOLDS)
                     .max_by_key(|(_, p)| p.heard)
-            })
-            .map(|(pid, _)| *pid);
+                    .map(|(pid, _)| *pid),
+            },
+        };
         let Some(sender) = sender else {
             // The player itself, trying the URL it announces: back to it, as its own router
             // would send a packet to its public address back in.
-            if owner.seen == Some(seen) && owner.allow(len) {
+            if owner.seen == Some(seen) && hello.is_none_or(|pid| pid == to_pid) && owner.allow(len) {
                 return Route::Forward {
                     from_port: i,
                     to: from,
@@ -359,6 +396,14 @@ impl Relay {
         }
     }
 
+    /// A client said hello with `tag` from `from`: noted as its player's, when the tag was said
+    /// from where `from` is seen.
+    fn hello(&self, from: SocketAddr, tag: u64) {
+        if let Some(pid) = self.sessions.relay_tag(tag, crate::here::seen(from).ip()) {
+            self.lock().said_hello(from, pid);
+        }
+    }
+
     /// `pid`'s relay port, if it has one.
     fn port_of(&self, pid: u32) -> Option<u16> {
         self.lock().port_of.get(&pid).map(|&i| self.ports[i])
@@ -368,8 +413,12 @@ impl Relay {
     /// one player seen there whose router needs it (or any, with `relay_all`).
     fn echo(&self, client: SocketAddr) -> Option<SocketAddr> {
         let seen = crate::here::seen(client).ip();
-        let [pid] = self.sessions.players_seen_at(seen)[..] else {
-            return None;
+        // The one player seen there; of several (a house, a carrier's NAT), the one whose client
+        // said hello from where the echo came.
+        let players = self.sessions.players_seen_at(seen);
+        let pid = match players[..] {
+            [pid] => pid,
+            _ => self.lock().hello_from(client).filter(|pid| players.contains(pid))?,
         };
         let failed = self.lock().failed.get(&pid).is_some_and(|at| at.elapsed() < AFTER_FAILED_JOIN);
         if !(self.all || failed || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
@@ -399,6 +448,10 @@ impl Relay {
                 Err(_) => continue,
             };
             if n > MAX_PACKET {
+                continue;
+            }
+            if let Some(tag) = hello_tag(&buf[..n]) {
+                self.hello(from, tag);
                 continue;
             }
             let seen = crate::here::seen(from).ip();
@@ -458,6 +511,7 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
             owners: (0..count).map(|_| None).collect(),
             port_of: HashMap::new(),
             failed: HashMap::new(),
+            hellos: HashMap::new(),
         }),
         ports: opened.clone(),
         sockets,
@@ -523,6 +577,16 @@ pub fn echo(client: SocketAddr) -> Option<SocketAddr> {
     RELAY.get()?.echo(client)
 }
 
+/// A datagram to the secure service, before it's read as PRUDP: a client's hello is taken (and
+/// noted, when there's a relay), anything else is left.
+pub fn hello_packet(data: &[u8], client: SocketAddr) -> bool {
+    let Some(tag) = hello_tag(data) else { return false };
+    if let Some(relay) = RELAY.get() {
+        relay.hello(client, tag);
+    }
+    true
+}
+
 /// A join between `a` and `b`, on different networks, failed within seconds: their games can't
 /// reach each other directly, so the relay carries them from now on (see [`Relay::echo`]).
 pub fn failed_join(logger: &Logger, a: u32, b: u32) {
@@ -551,6 +615,7 @@ mod tests {
             owners: (0..ports).map(|_| None).collect(),
             port_of: HashMap::new(),
             failed: HashMap::new(),
+            hellos: HashMap::new(),
         }
     }
 
@@ -632,6 +697,40 @@ mod tests {
                 first: None
             }
         );
+    }
+
+    /// Two players behind one address (1 and 3, at 198.51.100.1) both play 2 through the relay:
+    /// their hellos tell their packets apart, where the address alone would take the latest.
+    #[test]
+    fn hellos_tell_apart_players_behind_one_address() {
+        let mut s = state(4);
+        let house = "198.51.100.1";
+        let b_port = introduce(&mut s, 2, 1, house);
+        introduce(&mut s, 2, 3, house);
+        let one = addr("198.51.100.1:40001");
+        let three = addr("198.51.100.1:40003");
+        s.said_hello(one, 1);
+        s.said_hello(three, 3);
+        let one_port = introduce(&mut s, 1, 2, "203.0.113.2");
+        let three_port = introduce(&mut s, 3, 2, "203.0.113.2");
+        // 2 sends to 1's and 3's ports, so both have somewhere to go.
+        let _ = s.route(one_port, addr("203.0.113.2:50001"), "203.0.113.2".parse().unwrap(), 20);
+        let _ = s.route(three_port, addr("203.0.113.2:50003"), "203.0.113.2".parse().unwrap(), 20);
+        // 3 sends first (the latest heard at the address would be either), then 1.
+        let Route::Forward { from_port, .. } = s.route(b_port, three, house.parse().unwrap(), 20) else {
+            panic!("3's packet is forwarded");
+        };
+        assert_eq!(from_port, three_port, "from 3's own port");
+        let Route::Forward { from_port, .. } = s.route(b_port, one, house.parse().unwrap(), 20) else {
+            panic!("1's packet is forwarded");
+        };
+        assert_eq!(from_port, one_port, "from 1's own port");
+        // A hello of a player 2 was never introduced to: dropped, not taken for 1 or 3.
+        let four = addr("198.51.100.1:40004");
+        s.said_hello(four, 4);
+        assert_eq!(s.route(b_port, four, house.parse().unwrap(), 20), Route::Drop(Why::Stranger));
+        assert_eq!(hello_tag(&[0xC7, 0x0C, 0x4E, 0x11, 1, 0, 0, 0, 0, 0, 0, 0]), Some(1));
+        assert_eq!(hello_tag(&[0xC7, 0x0C, 0x4E, 0x11, 1]), None);
     }
 
     #[test]

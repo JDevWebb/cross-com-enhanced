@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -245,6 +246,12 @@ struct Inner {
     /// Per player: whether its client last said its router gives each destination a port of
     /// its own (`symmetric`), and when, from any report naming it from where its game is seen.
     said_symmetric: HashMap<u32, (bool, Instant)>,
+    /// Per player: where its game signed in from (the sign-in service), and whether its
+    /// connection to the secure service came from another public port or address.
+    signed_in_from: HashMap<u32, SocketAddr>,
+    ports_change: HashMap<u32, bool>,
+    /// Clients' tags (see `relay`): whose, where the server sees them, and when said.
+    relay_tags: HashMap<u64, (u32, IpAddr, Instant)>,
 }
 
 /// The session to end to make room for a new one: the oldest with nobody but its host in it, or
@@ -418,12 +425,56 @@ impl Sessions {
     /// can say it; at worst, the player is relayed.
     pub fn needs_relay(&self, pid: u32) -> bool {
         self.punches_poorly(pid)
+            || (self.lock().ports_change.get(&pid).is_some_and(|&c| c) && self.forward_of(pid).is_none())
             || (self.reachability(pid).is_none()
                 && self
                     .lock()
                     .said_symmetric
                     .get(&pid)
                     .is_some_and(|&(symmetric, at)| symmetric && at.elapsed() < REACHABILITY_HOLDS))
+    }
+
+    /// Notes `tag` as `pid`'s client's, said from `seen` (where the player's game is seen).
+    pub fn set_relay_tag(&self, tag: u64, pid: u32, seen: IpAddr) {
+        let mut inner = self.lock();
+        if inner.relay_tags.len() >= 100_000 && !inner.relay_tags.contains_key(&tag) {
+            inner.relay_tags.retain(|_, (_, _, at)| at.elapsed() < REACHABILITY_HOLDS);
+            if inner.relay_tags.len() >= 100_000 {
+                return;
+            }
+        }
+        inner.relay_tags.insert(tag, (pid, seen, Instant::now()));
+    }
+
+    /// Whose client's `tag` is, for a hello seen from `seen`: only from where it was said.
+    pub fn relay_tag(&self, tag: u64, seen: IpAddr) -> Option<u32> {
+        self.lock()
+            .relay_tags
+            .get(&tag)
+            .filter(|(_, at, said)| *at == seen && said.elapsed() < REACHABILITY_HOLDS)
+            .map(|(pid, _, _)| *pid)
+    }
+
+    /// Notes where `pid`'s game signed in from (the sign-in service sees it).
+    pub fn signed_in_from(&self, pid: u32, at: SocketAddr) {
+        let mut inner = self.lock();
+        inner.ports_change.remove(&pid);
+        inner.signed_in_from.insert(pid, at);
+    }
+
+    /// Notes where `pid`'s game reached the secure service from, and compares it with where it
+    /// signed in from: the game reaches both from its one socket, so a router that keeps a
+    /// socket's public port whatever the destination (most home routers) shows both at the same
+    /// address and port. One that gives each destination a port of its own (some routers, mobile
+    /// and carrier networks, VPNs such as Cloudflare's WARP) shows two: then two such players
+    /// can't punch through to each other, and their matches go through the relay from the
+    /// first lobby. What was seen at sign-in, when it differs.
+    pub fn reached_services_from(&self, pid: u32, at: SocketAddr) -> Option<SocketAddr> {
+        let mut inner = self.lock();
+        let signed_in = *inner.signed_in_from.get(&pid)?;
+        let changes = signed_in != at;
+        inner.ports_change.insert(pid, changes);
+        changes.then_some(signed_in)
     }
 
     /// Notes the kind of router `pid`'s client named in a report from where its game is seen.
@@ -1085,6 +1136,27 @@ mod tests {
             },
         );
         assert!(!sessions.punches_poorly(1), "symmetric, but forwarded");
+    }
+
+    /// A game that reaches the server's two services from different public ports is relayed from
+    /// the start; one seen at the same port for both isn't.
+    #[test]
+    fn a_connection_that_changes_ports_per_destination_is_relayed() {
+        let sessions = Sessions::default();
+        let at = |a: &str| a.parse::<SocketAddr>().unwrap();
+        assert_eq!(sessions.reached_services_from(1, at("198.51.100.7:2347")), None, "no sign-in seen");
+        assert!(!sessions.needs_relay(1));
+        sessions.signed_in_from(1, at("198.51.100.7:2347"));
+        assert_eq!(sessions.reached_services_from(1, at("198.51.100.7:2347")), None);
+        assert!(!sessions.needs_relay(1), "the same port: a home router");
+        sessions.signed_in_from(2, at("104.28.234.217:37843"));
+        assert_eq!(sessions.reached_services_from(2, at("104.28.234.217:37693")), Some(at("104.28.234.217:37843")));
+        assert!(sessions.needs_relay(2), "another port");
+        sessions.signed_in_from(3, at("104.28.234.217:37843"));
+        assert!(sessions.reached_services_from(3, at("104.28.202.217:37843")).is_some(), "another address");
+        assert!(sessions.needs_relay(3));
+        sessions.signed_in_from(2, at("203.0.113.5:2347"));
+        assert!(!sessions.needs_relay(2), "a new sign-in starts afresh");
     }
 
     /// A client says its router is symmetric before its game is in Multiplayer (and the report

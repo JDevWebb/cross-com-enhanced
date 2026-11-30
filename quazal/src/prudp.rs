@@ -598,6 +598,9 @@ where
     ctx: &'a Context,
     cookies: Cookies,
     client_registry: ClientRegistry<T>,
+    /// A handler for datagrams that aren't PRUDP, looked at before any parsing: true when it
+    /// took the datagram (nothing else is done with it).
+    pub raw_handler: Option<fn(data: &[u8], client: SocketAddr) -> bool>,
     /// A handler for user-defined packets.
     pub user_handler: Option<fn(logger: &Logger, packet: QPacket, client: SocketAddr, sock: &net::UdpSocket)>,
     /// A handler for expired clients.
@@ -671,6 +674,7 @@ where
             anonymous_order: std::collections::VecDeque::new(),
             guessing: Throttle::default(),
             client_registry: ClientRegistry::default(),
+            raw_handler: None,
             user_handler: None,
             expired_client_handler: None,
             disconnect_handler: None,
@@ -731,6 +735,9 @@ where
                     continue;
                 }
             };
+            if self.raw_handler.is_some_and(|take| take(&buf[..nread], client)) {
+                continue;
+            }
             let logger = self.logger.new(o!("client" => client));
             let mut data = &buf[..nread];
 

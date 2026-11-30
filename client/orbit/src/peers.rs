@@ -302,6 +302,11 @@ mod hooks {
         len: u32,
     }
 
+    /// How often a hello goes again to a port of the server the game keeps sending to.
+    const HELLO_AGAIN: Duration = Duration::from_secs(20);
+    /// When a hello last went to each of the server's ports (the address echo's, the relay's).
+    static HELLOS: Mutex<Option<HashMap<SocketAddrV4, Instant>>> = Mutex::new(None);
+
     /// The most large packets being sent at once (the game has a few `OVERLAPPED`s).
     const MAX_SENDING: usize = 64;
 
@@ -433,9 +438,38 @@ mod hooks {
         Some(whole.len())
     }
 
+    /// Before the game's packet from its peer-to-peer socket to a port of the server: a hello
+    /// (`keep::hello`), the first time and every [`HELLO_AGAIN`].
+    fn hello_first(s: Socket, to: *const u8, tolen: i32) {
+        let Some(dest) = address(to, usize::try_from(tolen).unwrap_or(0)) else {
+            return;
+        };
+        let server = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|t| t.server);
+        if server != Some(*dest.ip()) || !is_peer_socket(s) {
+            return;
+        }
+        let due = {
+            let mut hellos = HELLOS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hellos = hellos.get_or_insert_with(HashMap::new);
+            let due = hellos.get(&dest).is_none_or(|at| at.elapsed() >= HELLO_AGAIN);
+            if due {
+                if hellos.len() >= 64 {
+                    hellos.clear();
+                }
+                hellos.insert(dest, Instant::now());
+            }
+            due
+        };
+        if due {
+            let packet = crosscom_client_net::keep::hello();
+            unsafe { SendTo.call(s, packet.as_ptr(), packet.len() as i32, 0, to, tolen) };
+        }
+    }
+
     fn send_to(s: Socket, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
         let mut split = None;
         quietly(|| {
+            hello_first(s, to, tolen);
             sent(s, to, tolen);
             split = pieces(s, buf as usize, usize::try_from(len).unwrap_or(0), to, tolen);
         });
@@ -479,6 +513,7 @@ mod hooks {
     fn wsa_send_to(s: Socket, bufs: *const c_void, count: u32, sent_bytes: *mut u32, flags: u32, to: *const u8, tolen: i32, ov: *mut c_void, done: *const c_void) -> i32 {
         let mut split = None;
         quietly(|| {
+            hello_first(s, to, tolen);
             sent(s, to, tolen);
             let mut sending = SENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let sending = sending.get_or_insert_with(HashMap::new);

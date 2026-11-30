@@ -548,6 +548,8 @@ fn run_server(logger: &Logger, ctx: &Context, online: Option<Arc<online::Online>
         server.login_handler = Some(Box::new(move |pid, client: SocketAddr| online.signed_in(pid, client.ip())));
     }
     server.user_handler = Some(address_echo);
+    // Clients' hello packets before the game's address echo (see `relay::hello_packet`).
+    server.raw_handler = Some(relay::hello_packet);
     // Every game also signs in to the shared telemetry account (on a connection of its own): one
     // game's sign-in mustn't close everyone else's. Starting two together left both signed out.
     server.newest_sign_in_wins = |pid| pid != ticket::TRACKING_PID;

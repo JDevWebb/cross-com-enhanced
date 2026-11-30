@@ -59,6 +59,9 @@ struct ForwardRequest {
     forward: Option<Forward>,
     #[serde(default)]
     nat: String,
+    /// The client's tag (16 hex digits), which its hello packets carry (see `relay`).
+    #[serde(default)]
+    relay_tag: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +198,12 @@ impl Reach {
         });
         if let Some(((pid, _), _, _)) = found {
             self.sessions.said_nat(pid, &nat);
+            // Its hellos tell it apart from others at its address; anyone there can name the
+            // player, and at worst gets their packets taken for the player's, which they could
+            // already (the relay goes by address when there's no hello).
+            if let Some(tag) = request.relay_tag.as_deref().and_then(|t| u64::from_str_radix(t, 16).ok()) {
+                self.sessions.set_relay_tag(tag, pid, client);
+            }
         }
         let mut new_forward = false;
         if let Some(((pid, _), _, true)) = found {

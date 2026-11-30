@@ -441,8 +441,10 @@ player gets a UDP port of the server's (`relay_ports`, by default the 16 after t
 21032 to 21047), their games are told to reach each other there, and the server passes their
 packets on. No setting is needed on the players' side; it works with any client.
 
-- **Who goes through it:** a player on Cloudflare's WARP (seen at `104.28.0.0/16`), or whose client
-  reports a symmetric NAT and no port forward, from their first lobby; and
+- **Who goes through it:** a player whose game reaches the server's two UDP ports from different
+  public ports (its connection gives each destination a port of its own), on Cloudflare's WARP
+  (seen at `104.28.0.0/16`), or whose client reports a symmetric NAT and no port forward, from
+  their first lobby; and
   two players whose join failed within seconds, or whose games already reached each other through
   the relay, for the next two hours (from their next lobby: the game learns where it's reached as
   it opens Multiplayer). The relay's address is also offered to every player as a last resort,

@@ -65,6 +65,13 @@ impl<CI> SecureConnectionProtocolServerTrait<CI> for SecureConnection {
             // Where other players reach this one: the addresses it gives that may be passed on
             // (and what the server sees, for NAT traversal).
             self.sessions.set_urls(pid, url_public.clone(), request.vec_my_urls);
+            if let Some(signed_in) = self.sessions.reached_services_from(pid, *ci.address()) {
+                info!(
+                    logger,
+                    "{pid:#x} signed in from {signed_in} and reached the services from {}: its connection gives each destination a port of its own, so its matches go through the relay (if there is one) from its first lobby",
+                    ci.address()
+                );
+            }
         }
         Ok(RegisterExResponse {
             return_value: QResult::Ok,

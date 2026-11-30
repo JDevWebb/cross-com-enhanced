@@ -17,18 +17,26 @@
 //!
 //! Nothing is done for a server on a private network, nor when `port_forwarding = false`.
 //!
+//! A server that can't be reached at first is asked again (after 15 s, 30 s, a minute, then every
+//! two), and it all starts again when this PC's address towards the server changes (a VPN turned
+//! on or off): the server then learns how this connection maps ports, which decides whether the
+//! player's matches go through its relay.
+//!
 //! What it finds ([`Connection`]: how the router maps ports, the forward, and whether the server
 //! reached the game from outside) is kept for the overlay ([`connection`]) and written to
 //! [`STATUS_FILE`] in the game's folder for the launcher.
 
 use std::net::IpAddr;
+use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
+use log::debug;
 use log::info;
 use log::warn;
 use serde::Deserialize;
@@ -49,12 +57,20 @@ const RENEW: Duration = Duration::from_secs(10 * 60);
 const WAIT_FOR_GAME: Duration = Duration::from_secs(10);
 /// After the server couldn't be asked: when to ask again.
 const WAIT_AFTER_ERROR: Duration = Duration::from_secs(60);
+/// After the server couldn't be reached at the start: the waits before asking again, the last
+/// repeated.
+const FIRST_RETRIES: [Duration; 4] = [Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120)];
+/// How often, while waiting, this PC's address towards the server is looked at again.
+const LOOK_AGAIN: Duration = Duration::from_secs(15);
 /// After the router refused, or a forward let nothing in: when to try again.
 const RETRY: Duration = Duration::from_secs(30 * 60);
 const DESCRIPTION: &str = "Cross-Com (Future Soldier)";
 /// How long after a report the server is asked again for what its check found: it probes the
 /// game when the report comes, and waits up to 1.5 s for the answer.
 const VERDICT_AFTER: Duration = Duration::from_secs(3);
+/// What starts a hello packet (see [`hello`]); the server's relay knows it (`relay.rs`).
+pub const HELLO_MAGIC: [u8; 4] = [0xC7, 0x0C, 0x4E, 0x11];
+
 /// The file in the game's folder the launcher reads the last game's connection from.
 pub const STATUS_FILE: &str = "crosscom-connection.json";
 
@@ -146,6 +162,32 @@ pub fn connection() -> Option<Connection> {
     CONNECTION.try_lock().ok().and_then(|c| c.clone())
 }
 
+/// This client's tag: random, the same while the game runs. Its reports give it to the server
+/// (as theirs only from where the player's game is seen), and its hello packets carry it.
+#[must_use]
+pub fn relay_tag() -> u64 {
+    static TAG: OnceLock<u64> = OnceLock::new();
+    *TAG.get_or_init(|| {
+        use std::hash::BuildHasher;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        std::collections::hash_map::RandomState::new().hash_one((now, std::process::id()))
+    })
+}
+
+/// A hello packet: sent from the game's peer-to-peer socket to a port of the server just before
+/// the game's own packets there (its address echo, a player through the relay), and again every
+/// so often. A router sends both out from the same public port, even one that gives each
+/// destination a port of its own, so the server knows that port as this player's: two players
+/// behind one public address (a house, a carrier's NAT) are told apart, which the server can't
+/// do from the game's own packets.
+#[must_use]
+pub fn hello() -> [u8; 12] {
+    let mut packet = [0u8; 12];
+    packet[..4].copy_from_slice(&HELLO_MAGIC);
+    packet[4..].copy_from_slice(&relay_tag().to_le_bytes());
+    packet
+}
+
 /// Changes what's known, and writes it for the launcher.
 fn update(change: impl FnOnce(&mut Connection)) {
     let now = {
@@ -176,18 +218,70 @@ pub fn spawn(server: String, account: String, token: Option<String>, game_dir: O
     }
 }
 
+/// How [`keep`] ended.
+enum Ended {
+    /// Nothing to do for this server.
+    Done,
+    /// The server couldn't be reached (why): asked again later.
+    Unreachable(String),
+    /// This PC's address towards the server changed: start again.
+    Moved,
+}
+
 /// What [`spawn`]'s thread does, until the process ends (the test bot runs it too).
 /// `token`: the game token, sent with each report as proof it's this player's (never a password).
 pub fn run(server: &str, account: &str, token: Option<&str>) {
+    let mut failures = 0;
+    loop {
+        match keep(server, account, token) {
+            Ended::Done => return,
+            Ended::Unreachable(e) => {
+                let wait = FIRST_RETRIES[failures.min(FIRST_RETRIES.len() - 1)];
+                if failures == 0 {
+                    info!(
+                        "port forward: not used for now: {e}. Trying again in {} s, and every {} s after a while",
+                        wait.as_secs(),
+                        FIRST_RETRIES[FIRST_RETRIES.len() - 1].as_secs()
+                    );
+                } else {
+                    debug!("port forward: still not used: {e}");
+                }
+                failures += 1;
+                thread::sleep(wait);
+            }
+            Ended::Moved => {
+                info!("port forward: this PC's address towards the server changed (a VPN turned on or off?): looking again");
+                failures = 0;
+            }
+        }
+    }
+}
+
+/// Waits `total`, and says whether this PC's address towards `towards` stopped being `local`
+/// meanwhile (looked at every [`LOOK_AGAIN`]; no address at all, offline for a moment, isn't a
+/// change).
+fn moved_while_waiting(total: Duration, towards: Ipv4Addr, local: Ipv4Addr) -> bool {
+    let end = Instant::now() + total;
+    loop {
+        let now = Instant::now();
+        if now >= end {
+            return false;
+        }
+        thread::sleep(LOOK_AGAIN.min(end - now));
+        if portmap::local_ip_towards(towards).is_some_and(|l| l != local) {
+            return true;
+        }
+    }
+}
+
+/// [`run`], once: until the server can't be reached, or this PC's address towards it changes.
+fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
     let ports = match check::server_udp(server) {
         Ok(p) => p,
-        Err(e) => {
-            info!("port forward: not used: {e}");
-            return;
-        }
+        Err(e) => return Ended::Unreachable(e.to_string()),
     };
     let Some(server_ip) = ports.first().map(SocketAddr::ip) else {
-        return;
+        return Ended::Done;
     };
     // A server on this network needs no forward, unless it's hosted here for players on the
     // internet too (it says its public address): then the game is reached as for any other.
@@ -199,7 +293,7 @@ pub fn run(server: &str, account: &str, token: Option<&str>) {
             }
             None => {
                 info!("port forward: not needed for a server on this network ({server_ip})");
-                return;
+                return Ended::Done;
             }
         }
     } else {
@@ -209,11 +303,10 @@ pub fn run(server: &str, account: &str, token: Option<&str>) {
     // come straight across the network), so the router's word is taken.
     let beside = towards != server_ip;
     let IpAddr::V4(towards) = towards else {
-        return;
+        return Ended::Done;
     };
     let Some(local) = portmap::local_ip_towards(towards) else {
-        warn!("port forward: no local address towards {server_ip}");
-        return;
+        return Ended::Unreachable(format!("no local address towards {server_ip}"));
     };
     let (_, nat) = check::mapping(&ports);
     info!("port forward: the router maps ports {}", nat.as_str());
@@ -227,16 +320,23 @@ pub fn run(server: &str, account: &str, token: Option<&str>) {
         local: format!("{local}:{GAME_PEER_PORT}"),
         forward,
         nat: nat.as_str().into(),
+        relay_tag: Some(format!("{:016x}", relay_tag())),
     };
 
     // The game's socket's public port, once the game has registered it.
     let seen = loop {
         match api::forward(server, &report(None)) {
             Ok(api::ForwardAnswer { port: Some(port), .. }) => break port,
-            Ok(_) => thread::sleep(WAIT_FOR_GAME),
+            Ok(_) => {
+                if moved_while_waiting(WAIT_FOR_GAME, towards, local) {
+                    return Ended::Moved;
+                }
+            }
             Err(e) => {
                 warn!("port forward: {e}");
-                thread::sleep(WAIT_AFTER_ERROR);
+                if moved_while_waiting(WAIT_AFTER_ERROR, towards, local) {
+                    return Ended::Moved;
+                }
             }
         }
     };
@@ -276,7 +376,9 @@ pub fn run(server: &str, account: &str, token: Option<&str>) {
                             mapping.how
                         );
                         mapping.remove();
-                        thread::sleep(RETRY);
+                        if moved_while_waiting(RETRY, towards, local) {
+                            return Ended::Moved;
+                        }
                         continue;
                     }
                     checked = true;
@@ -295,7 +397,9 @@ pub fn run(server: &str, account: &str, token: Option<&str>) {
                 said(api::forward(server, &report(Some(forward))));
                 // Kept until its lease ends: dropping it doesn't take it away.
                 drop(mapping);
-                thread::sleep(RENEW);
+                if moved_while_waiting(RENEW, towards, local) {
+                    return Ended::Moved;
+                }
             }
             Err(e) => {
                 info!("port forward: the router didn't forward the game's port: {e}");
@@ -309,7 +413,9 @@ pub fn run(server: &str, account: &str, token: Option<&str>) {
                 said(api::forward(server, &report(None)));
                 thread::sleep(VERDICT_AFTER);
                 said(api::forward(server, &report(None)));
-                thread::sleep(RETRY);
+                if moved_while_waiting(RETRY, towards, local) {
+                    return Ended::Moved;
+                }
             }
         }
     }

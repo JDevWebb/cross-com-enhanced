@@ -43,6 +43,11 @@ pub struct ForwardReport {
     pub forward: Option<Forward>,
     /// How the router maps ports: `consistent`, `symmetric` or `unknown` (see `check::Nat`).
     pub nat: String,
+    /// This client's tag (`keep::relay_tag`, in hex): the server then knows the hello packets
+    /// it sends before the game's traffic to the server as this player's (see `keep::hello`).
+    /// Left out for a server that doesn't take it (older than 0.1.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_tag: Option<String>,
 }
 
 /// `POST /api/forward`'s answer.
@@ -71,7 +76,18 @@ fn post_json<T: Serialize>(server: &str, path: &str, body: &T) -> Result<Vec<u8>
 
 /// Tells the server about the game's socket on this network, and its forward if any.
 pub fn forward(server: &str, report: &ForwardReport) -> Result<ForwardAnswer, String> {
-    let answer = post_json(server, FORWARD_PATH, report)?;
+    let answer = match post_json(server, FORWARD_PATH, report) {
+        // An older server refuses the tag it doesn't know: the report without it.
+        Err(e) if report.relay_tag.is_some() && e.starts_with(&format!("{FORWARD_PATH}: 400")) => post_json(
+            server,
+            FORWARD_PATH,
+            &ForwardReport {
+                relay_tag: None,
+                ..report.clone()
+            },
+        )?,
+        answer => answer?,
+    };
     serde_json::from_slice(&answer).map_err(|e| format!("{FORWARD_PATH}: {e}"))
 }
 
@@ -115,6 +131,7 @@ mod tests {
             local: "192.168.1.20:2346".into(),
             forward: Some(Forward { port: 40000, how: "UPnP".into() }),
             nat: "consistent".into(),
+            relay_tag: None,
         };
         assert_eq!(
             serde_json::to_string(&report).unwrap(),

@@ -452,6 +452,7 @@ async fn reach(conn: &mut Conn, pid: u32, registered: &secure::RegisterExRespons
             local: local.to_string(),
             forward,
             nat: nat.as_str().into(),
+            relay_tag: None,
         };
         let answer = api::forward(&http, &report(None)).map_err(|e| eyre!(e))?;
         if answer.port != Some(local.port()) {

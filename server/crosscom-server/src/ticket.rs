@@ -280,6 +280,7 @@ impl<CI> TicketGrantingProtocolServerTrait<CI> for TicketGranting {
         crate::connections::gone(logger, pid);
         crate::announce::forget(pid);
         let stale = self.sessions.signed_in_afresh(pid);
+        self.sessions.signed_in_from(pid, *ci.address());
         if stale > 0 {
             info!(logger, "{pid:#x} signed in again: taken out of {stale} session(s) its last game was in");
         }

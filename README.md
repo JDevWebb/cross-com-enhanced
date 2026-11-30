@@ -155,7 +155,7 @@ If the test says another router or your internet provider is in front of yours (
 
 Some connections can't be reached directly at all: Cloudflare's WARP, many mobile networks and some providers give every destination a port of their own, and two players on them can't join each other ("Failed to join friend. Unable to establish connection to host"). For them the server **relays** the match: their games send to the server, and it passes their traffic on. There's nothing to set up.
 
-The server picks the players who need it: players on Cloudflare's WARP and those whose connection the client reports as strict, from their first lobby, and two players whose join just failed. It applies from your next lobby, so **if a join fails, go back to the main menu, open Multiplayer again and try once more**. A relayed match goes by way of the server, so it can lag more than a direct one between players near each other. A server's host can also put everyone's matches through the relay ([Hosting](docs/hosting.md#the-relay)).
+The server picks the players who need it: players whose connection gives each destination a port of its own (seen as they sign in), on Cloudflare's WARP, or reported as strict by the client, from their first lobby, and two players whose join just failed. It applies from your next lobby, so **if a join fails, go back to the main menu, open Multiplayer again and try once more**. A relayed match goes by way of the server, so it can lag more than a direct one between players near each other. A server's host can also put everyone's matches through the relay ([Hosting](docs/hosting.md#the-relay)).
 
 ### Antivirus warnings
 
