@@ -501,6 +501,48 @@ mod platform {
 const CHUNK: usize = 4 * 1024 * 1024;
 const OVERLAP: usize = 4096;
 
+/// What's kept on this PC of progress found in the game, before it's sent: the server and account
+/// it's for, when, the Career characters (to read), and every row as the server is sent them
+/// (`crosscom_identity::import::encode`, in hex), so it can be sent again.
+#[must_use]
+pub fn backup(server: &str, account: &str, time: i64, rows: &[Row]) -> serde_json::Value {
+    let mut collected = Collected::default();
+    collected.add(vec![rows.iter().map(|r| (0, r.clone())).collect()]);
+    let characters: Vec<serde_json::Value> = collected
+        .characters()
+        .iter()
+        .map(|c| serde_json::json!({ "slot": c.slot, "class": c.class, "level": c.level, "experience": c.experience }))
+        .collect();
+    let hex: String = crosscom_identity::import::encode(rows).iter().map(|b| format!("{b:02x}")).collect();
+    serde_json::json!({
+        "what": BACKUP_WHAT,
+        "server": server,
+        "account": account,
+        "time": time,
+        "characters": characters,
+        "count": rows.len(),
+        "rows": hex,
+    })
+}
+
+/// What a [`backup`] says it is.
+const BACKUP_WHAT: &str = "Cross-Com progress found in the game";
+
+/// The rows a [`backup`] holds.
+pub fn from_backup(text: &str) -> Result<Vec<Row>, String> {
+    let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("not a progress backup: {e}"))?;
+    if value["what"] != BACKUP_WHAT {
+        return Err("not a progress backup".into());
+    }
+    let hex = value["rows"].as_str().ok_or("a progress backup without its rows")?;
+    let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|b| u8::from_str_radix(b, 16).ok())).collect();
+    let rows = bytes.and_then(|b| crosscom_identity::import::decode(&b)).ok_or("a progress backup whose rows don't read")?;
+    if value["count"].as_u64() != Some(rows.len() as u64) {
+        return Err("a progress backup that's lost rows".into());
+    }
+    Ok(rows)
+}
+
 /// Whether `name` is the exe the game runs as.
 fn is_game_exe(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -656,6 +698,25 @@ mod tests {
         mem.0.push((0x2000, row));
         // The values' memory isn't readable.
         assert!(tables(&mem, &[0x1000]).is_empty());
+    }
+
+    #[test]
+    fn a_backup_reads_back_as_it_was_found() {
+        let rows: Vec<Row> = profile().into_iter().map(|(_, r)| r).collect();
+        let text = backup("grfs-test.jdevwebb.net", "Kozak", 1_764_547_200, &rows).to_string();
+        assert_eq!(from_backup(&text), Ok(rows.clone()));
+        let read: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(read["account"], "Kozak");
+        assert_eq!(read["characters"][0]["level"], 5, "the characters, to read");
+        assert_eq!(read["characters"].as_array().unwrap().len(), 1, "an empty slot isn't one");
+
+        let mut cut = read.clone();
+        cut["rows"] = serde_json::Value::from(&cut["rows"].as_str().unwrap()[..20]);
+        assert!(from_backup(&cut.to_string()).is_err());
+        let mut fewer = read;
+        fewer["count"] = 3.into();
+        assert!(from_backup(&fewer.to_string()).is_err());
+        assert!(from_backup("{}").is_err() && from_backup("not json").is_err());
     }
 
     #[test]

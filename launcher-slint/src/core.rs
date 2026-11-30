@@ -734,17 +734,40 @@ impl Launcher {
         command.spawn().map_err(|e| start_failed(&command, &e))
     }
 
-    /// Brings `rows` (found in the game) into `target`. What to tell the player.
+    /// Brings `rows` (found in the game) into `target`, kept first in the launcher's folder
+    /// ([`Launcher::keep_progress`]). What to tell the player.
     pub fn import_send(&self, target: &ImportTarget, rows: &[crosscom_launcher::progress::Row]) -> Result<String, String> {
         let identity = self.identity()?;
+        self.keep_progress(target, rows)?;
         // The server's own certificate, as it was when the import began: the game's settings may
         // have been read since, set for another server.
         crosscom_client_common::http::pin(&target.server, target.certificate);
-        let taken = server::import_progress(&target.server, &identity, rows)?;
+        let taken = server::import_progress(&target.server, &identity, rows)
+            .map_err(|e| format!("{}. What the game held is kept in the launcher's folder, in {PROGRESS_BACKUPS}.", e.trim_end_matches('.')))?;
         Ok(format!(
-            "Done: your progress is in {}'s account on {} ({taken} numbers). Close the game, then Play.",
+            "Done: your progress is in {}'s account on {} ({taken} numbers). Close the game, then Play. A copy is kept in the launcher's folder, in {PROGRESS_BACKUPS}.",
             target.account, target.server
         ))
+    }
+
+    /// Keeps what the game held, before it's sent: in a new folder of [`PROGRESS_BACKUPS`], the
+    /// rows found ([`crosscom_launcher::progress::backup`], `progress.json`) and a copy of the
+    /// game's profiles and the client's saves as they are now. The folder.
+    pub fn keep_progress(&self, target: &ImportTarget, rows: &[crosscom_launcher::progress::Row]) -> Result<PathBuf, String> {
+        let name = format!("{} on {} {}", target.account, server::host(&target.server), profiles::stamp());
+        let name: String = name.chars().map(|c| if c.is_alphanumeric() || " .-_()".contains(c) { c } else { '_' }).collect();
+        let to = profiles::unused(&self.dir().join(PROGRESS_BACKUPS).join(name));
+        std::fs::create_dir_all(&to).map_err(|e| format!("Couldn't keep a copy of your progress in {}: {e}", to.display()))?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let found = crosscom_launcher::progress::backup(&target.server, &target.account, i64::try_from(now).unwrap_or(0), rows);
+        let text = serde_json::to_string_pretty(&found).map_err(|e| e.to_string())?;
+        std::fs::write(to.join(PROGRESS_FILE), text).map_err(|e| format!("Couldn't keep a copy of your progress in {}: {e}", to.display()))?;
+        // The profiles too, where they're found; the rows are what matters, so not finding them
+        // doesn't stop the import.
+        if let Ok(root) = self.profiles_root() {
+            let _ = copy_saves(&root, &self.dir().join(SAVES), &to);
+        }
+        Ok(to)
     }
 
     /// Opens the game's profiles folder.
@@ -783,6 +806,10 @@ impl Launcher {
 const SAVES: &str = "Saves";
 /// Where profiles replaced or restored over are kept, in the launcher's folder.
 pub const PROFILE_BACKUPS: &str = "Profile backups";
+/// Where what the game held is kept each time progress is brought over, in the launcher's folder,
+/// and the file in each.
+pub const PROGRESS_BACKUPS: &str = "Progress backups";
+const PROGRESS_FILE: &str = "progress.json";
 /// A backup's folders: the game's profiles, and the client's saves.
 const BACKUP_PROFILES: &str = "profiles";
 const BACKUP_SAVES: &str = "Cross-Com saves";
@@ -1149,6 +1176,38 @@ mod identity_tests {
         assert!(said.contains(&identity::short(&other)) && said.contains("kept"), "{said}");
         assert_eq!(l.identity_short().unwrap(), identity::short(&other));
         assert!(l.use_identity("my password", false).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod progress_backup_tests {
+    use super::*;
+
+    #[test]
+    fn what_the_game_held_is_kept_before_its_sent_and_reads_back() {
+        let dir = std::env::temp_dir().join(format!("cc-progress-test-{}", std::process::id()));
+        let l = Launcher::new(dir.join("launcher.toml"));
+        let target = ImportTarget {
+            server: "https://grfs-test.jdevwebb.net".into(),
+            account: "Ko/zak".into(),
+            certificate: None,
+        };
+        let rows = vec![crosscom_launcher::progress::Row {
+            kind: 1,
+            board: 2,
+            keys: vec![0],
+            column: 4,
+            value: 80i32.to_le_bytes().to_vec(),
+        }];
+        let first = l.keep_progress(&target, &rows).unwrap();
+        let second = l.keep_progress(&target, &rows).unwrap();
+        assert_ne!(first, second, "each import keeps its own");
+        assert!(first.starts_with(dir.join(PROGRESS_BACKUPS)));
+        let name = first.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("Ko_zak on grfs-test.jdevwebb.net "), "{name}");
+        let text = std::fs::read_to_string(first.join(PROGRESS_FILE)).unwrap();
+        assert_eq!(crosscom_launcher::progress::from_backup(&text), Ok(rows));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

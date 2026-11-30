@@ -6,8 +6,9 @@
 //! numbers. So an import is taken on the server's terms, not the launcher's:
 //! - once per account (an operator can undo one, which lets the player try again);
 //! - only what a profile can hold: the rows the game itself could write (`stats`' limits), no
-//!   challenge numbers (board 18: about friends there), no Career character above level 50 and
-//!   no negative leaderboard number;
+//!   challenge numbers (board 18: about friends there), no Career character above level 80 (the
+//!   game's highest: 50, and 10 more for each of its three DLC packs) and no negative leaderboard
+//!   number;
 //! - the account's rows from before are kept with it, so undoing it puts them back;
 //! - and the account is left off the leaderboard until it has played a ranked match here (the
 //!   game's first op-0 write: what a match earned), so imported numbers alone don't rank.
@@ -25,10 +26,12 @@ use crate::stats::Store;
 
 /// The challenges' numbers: not brought over.
 const CHALLENGE_BOARD: u8 = 18;
-/// The Career characters' board, its level column, and the highest level.
+/// The Career characters' board, its level column, and the highest level: the game's level table
+/// goes to 80 (a player's own cap is 50, and 10 more for each DLC pack the game has), and it
+/// clamps a character it loads to that.
 const CHARACTERS: u8 = 2;
 const LEVEL: u8 = 4;
-const MAX_LEVEL: i32 = 50;
+const MAX_LEVEL: i32 = 80;
 
 /// One import, for an operator: the account, when, how many rows, and whether it has played here
 /// since.
@@ -281,8 +284,11 @@ mod tests {
     fn what_no_game_could_write_isnt_taken() {
         let store = Store::in_memory().unwrap();
         let mut high = profile();
-        high[2] = int(2, vec![0], 4, 51);
+        high[2] = int(2, vec![0], 4, 81);
         assert!(matches!(store.import(5, 1, high), Err(Refused::Unlikely(_))));
+        let mut below_zero = profile();
+        below_zero[2] = int(2, vec![0], 4, -1);
+        assert!(matches!(store.import(5, 1, below_zero), Err(Refused::Unlikely(_))));
         let mut negative = profile();
         negative[3] = int(10, vec![2], 2, -1);
         assert!(matches!(store.import(5, 1, negative), Err(Refused::Unlikely(_))));
@@ -291,6 +297,23 @@ mod tests {
         assert_eq!(store.import(5, 1, many), Err(Refused::TooMuch));
         assert_eq!(store.value(5, 2, &[0], 4), None, "nothing of a refused import is kept");
         assert!(store.imports().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_character_up_to_the_games_highest_level_is_taken() {
+        // 50 without DLC; each of the three packs adds 10.
+        for (pid, level) in [(5, 50), (6, 51), (7, 60), (8, 80)] {
+            let store = Store::in_memory().unwrap();
+            let mut rows = profile();
+            rows[2] = int(2, vec![0], 4, level);
+            assert_eq!(store.import(pid, 1, rows), Ok(4), "level {level}");
+            assert_eq!(store.value(pid, 2, &[0], 4), Some(level));
+        }
+        // Another board's column 4 isn't a level.
+        let store = Store::in_memory().unwrap();
+        let mut rows = profile();
+        rows.push(int(10, vec![0], 4, 5000));
+        assert_eq!(store.import(5, 1, rows), Ok(5));
     }
 
     #[test]

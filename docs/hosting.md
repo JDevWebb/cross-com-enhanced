@@ -586,9 +586,9 @@ The launcher is open source, so anyone could send any numbers. The server takes 
 own terms:
 
 - **Once per account.** A second import is refused.
-- **Only what a profile can hold:** no Career character above level 50, no negative leaderboard
-  number, nothing over the limits a game's own saving has. The challenges' numbers (about friends
-  on the other server) aren't taken.
+- **Only what a profile can hold:** no Career character above level 80 (the game's highest, with
+  all three DLC packs), no negative leaderboard number, nothing over the limits a game's own
+  saving has. The challenges' numbers (about friends on the other server) aren't taken.
 - **Off the leaderboard until played on.** An account that imported is left off the leaderboard
   until it has played a ranked match here.
 - **Undone by you.** What the account had before is kept with the import.
