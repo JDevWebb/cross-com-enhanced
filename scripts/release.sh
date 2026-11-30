@@ -39,6 +39,7 @@ case "$VERSION" in *-*) prerelease=1 ;; esac
 # didn't succeed.
 wait_for() {
   local workflow=$1 sha=$2 id="" _
+  echo "Waiting for GitHub's $workflow run for ${sha:0:7}..."
   for _ in $(seq 60); do
     id=$(gh run list -R "$REPO" --workflow "$workflow" --commit "$sha" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
     [ -n "$id" ] && break
@@ -76,18 +77,20 @@ if [ "$(git rev-parse HEAD)" != "$remote" ]; then
   git push "$PUSH_URL" HEAD:refs/heads/main
 fi
 # CI runs on the newest commit a push brings, unless the push only changes release.toml or release
-# notes (ci.yml's paths-ignore): then what it checked is the newest commit on main's own line
-# (merges included) that changed anything else, pushed before. A commit that has a CI run already
-# is the one: main pushed before this script, with code and release notes together, was checked
-# at its newest commit, though that commit only changed the release notes.
-head=$(git rev-parse HEAD)
-if [ -n "$(gh run list -R "$REPO" --workflow CI --commit "$head" --limit 1 --json databaseId --jq '.[0].databaseId // empty')" ]; then
-  tested=$head
-elif [ -z "$remote" ] || ! git diff --quiet "$remote" HEAD -- . ':(exclude)release.toml' ':(exclude)docs/releases'; then
-  tested=$head
-else
-  tested=$(git log -1 --first-parent --format=%H -- . ':(exclude)release.toml' ':(exclude)docs/releases')
-fi
+# notes (ci.yml's paths-ignore). So the run that checked this code is on the newest commit, going
+# back along main's own line, that either has a CI run (it checked everything up to it: a push of
+# code and notes together runs once, on its newest commit, though that commit only changed notes)
+# or changed anything besides release.toml and the notes (pushed just now: its run is starting).
+has_ci() { [ -n "$(gh run list -R "$REPO" --workflow CI --commit "$1" --limit 1 --json databaseId --jq '.[0].databaseId // empty')" ]; }
+tested=""
+for c in $(git rev-list --first-parent --max-count=200 HEAD); do
+  if has_ci "$c" || ! git rev-parse -q --verify "$c^" >/dev/null ||
+    ! git diff --quiet "$c^" "$c" -- . ':(exclude)release.toml' ':(exclude)docs/releases'; then
+    tested=$c
+    break
+  fi
+done
+[ -n "$tested" ] || die "no commit on main that CI would have checked"
 wait_for CI "$tested"
 
 say "Tagging $TAG"
