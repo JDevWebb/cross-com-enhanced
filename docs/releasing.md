@@ -231,8 +231,9 @@ A tag with a suffix (`v0.2.0-rc.1`) makes a pre-release, which isn't followed by
   inside.
 
 `.github/workflows/codeql.yml` runs CodeQL on the Rust code, the vendored C, the scripts and the
-workflows, each week and on every change; results in test code are dropped first
-(`scripts/codeql-drop-tests.py`).
+workflows, each week and on every change. `scripts/codeql-filter.py` drops results in test code
+first, and the few in shipped code that were looked into and aren't problems: each is listed there
+with why, matched by the code it flagged, so it's reported again if that code changes.
 
 ### How the launcher updates itself
 

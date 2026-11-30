@@ -1,8 +1,9 @@
 # CodeQL code scanning, in place of GitHub's default setup (the same languages, query suite and
-# categories). One difference: results in
-# Rust test code (`#[cfg(test)]` items, tests/ folders, tools/testbot) are dropped before the
-# upload by scripts/codeql-drop-tests.py. Test fixtures aren't shipped, and default setup can't
-# leave them out: they sit in the same files as the code.
+# categories). One difference: scripts/codeql-filter.py drops some results before the upload:
+# - those in Rust test code (`#[cfg(test)]` items, tests/ folders, tools/testbot). Test fixtures
+#   aren't shipped, and default setup can't leave them out: they sit in the same files as the code;
+# - the few in shipped code that were looked into and aren't problems, each listed in the script
+#   with why, and matched by the code itself, so a change to that code reports it again.
 name: CodeQL
 
 on:
@@ -49,9 +50,9 @@ jobs:
           category: /language:${{ matrix.language }}
           upload: never
           output: sarif-results
-      - name: Drop results in test code
+      - name: Drop results in test code, and the accepted ones
         run: |
-          for f in sarif-results/*.sarif; do python3 scripts/codeql-drop-tests.py "$f" .; done
+          for f in sarif-results/*.sarif; do python3 scripts/codeql-filter.py "$f" .; done
       - uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
         with:
           sarif_file: sarif-results
