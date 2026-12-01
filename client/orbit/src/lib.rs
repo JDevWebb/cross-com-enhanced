@@ -39,6 +39,8 @@ mod split;
 mod squad_minimum;
 #[cfg(windows)]
 mod video;
+#[cfg(any(test, windows))]
+mod wire;
 
 use std::ffi::CString;
 use std::sync::OnceLock;
@@ -158,6 +160,15 @@ fn start() {
         if let Some(os) = crosscom_client_common::system::os_version() {
             log::info!("{os}");
         }
+    }
+    // Which build of the game this is (copies from different stores may differ): read and hashed
+    // on a thread of its own, not to hold the game up. In each process: the first often starts
+    // the game again and ends before the hash is done.
+    if let Ok(path) = std::env::current_exe() {
+        std::thread::spawn(move || match crosscom_client_common::exe::describe(&path) {
+            Ok(line) => log::info!("The game's exe: {line}"),
+            Err(e) => log::warn!("Couldn't read the game's exe ({}): {e}", path.display()),
+        });
     }
     match rotated {
         Ok(runs::Start::New(Some(last))) => log::info!("The last run's log is {}", last.display()),

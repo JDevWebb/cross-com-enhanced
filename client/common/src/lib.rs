@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod dlc;
+pub mod exe;
 pub mod http;
 pub mod lobby_size;
 pub mod logging;
