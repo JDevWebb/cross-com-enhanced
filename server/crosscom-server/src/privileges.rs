@@ -1,9 +1,17 @@
 //! What a player may do and has unlocked (`PrivilegesProtocol`).
 //!
-//! The list is the one the official servers gave every player, as recorded by the Phoenix
-//! Network Future Soldier backend: playing online, and the pre-order and promotion unlocks.
+//! The list starts from the one the official servers gave every player, as recorded by the
+//! Phoenix Network Future Soldier backend: playing online, and the pre-order and promotion
+//! unlocks. The recorded account didn't have every promotion, and none can be had any more, so
+//! the list also has the weapons the game locks behind the others (the M60 and RPK, four
+//! pistols), and each player with Arctic Strike installed gets the pack's six weapons.
+//!
+//! The game keeps a table of what each privilege unlocks. It skips an id from 5000 to 5999
+//! unless a condition of its own holds, and has a twin for each from 2000 that it never skips:
+//! both are given.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use grfs_protocols::privileges_service::privileges_protocol::*;
 use grfs_protocols::privileges_service::types::Privilege;
@@ -54,6 +62,21 @@ const PRIVILEGES: &[(u32, &str)] = &[
     (0x13C4, "Unlock a Tom Clancy weapon skin"),
     (0x13CE, "Unlock a Splinter Cell weapon skin"),
     (0x13D6, "Unknown privilege"),
+    // The twins of the four above.
+    (2050, "Unlock an R6 weapon skin"),
+    (2060, "Unlock a Tom Clancy weapon skin"),
+    (2070, "Unlock a Splinter Cell weapon skin"),
+    (2065, "Unknown privilege"),
+    // Weapons the recorded list didn't have.
+    (6004, "Weapons M60 and RPK"),
+    (5090, "Weapon Defender"),
+    (5100, "Weapon Wild Boar"),
+    (5110, "Weapon MP-412"),
+    (5120, "Weapon Five-seveN"),
+    (2090, "Weapon Defender"),
+    (2100, "Weapon Wild Boar"),
+    (2110, "Weapon MP-412"),
+    (2120, "Weapon Five-seveN"),
     // The DLC packs. The game mounts a pack only when it holds the pack's ownership privilege,
     // 9001-9003 by the pack's index; without one, a match on that pack's maps (and Stockade,
     // Arctic Strike's mode, on any map) gets its host kicked for content it hasn't downloaded.
@@ -66,7 +89,23 @@ const PRIVILEGES: &[(u32, &str)] = &[
     (3020, "DLC 3 trial"),
 ];
 
-struct Privileges;
+/// Arctic Strike's six weapons (the F2000, OCP-11, Mk17 PDW, MP9, Type 05 JS and a sixth PDW)
+/// in one privilege. Owning the pack (9001) only mounts it: the weapons are this one's, given to
+/// a player whose client says the pack is installed.
+const ARCTIC_WEAPONS: (u32, &str) = (6006, "DLC 1 weapons: Arctic Strike");
+
+/// The privileges of a player whose game has `packs` (see `packs`; `None`: it didn't say).
+fn of(packs: Option<u32>) -> Vec<(u32, &'static str)> {
+    let mut list = PRIVILEGES.to_vec();
+    if packs.is_some_and(|p| p & crate::packs::ARCTIC != 0) {
+        list.push(ARCTIC_WEAPONS);
+    }
+    list
+}
+
+struct Privileges {
+    packs: Arc<crate::packs::Packs>,
+}
 
 impl<CI> PrivilegesProtocolServerTrait<CI> for Privileges {
     fn get_privileges(
@@ -78,8 +117,11 @@ impl<CI> PrivilegesProtocolServerTrait<CI> for Privileges {
         _client_registry: &ClientRegistry<CI>,
         _socket: &std::net::UdpSocket,
     ) -> Result<GetPrivilegesResponse, Error> {
-        crate::ticket::player(ci)?;
-        let privileges = PRIVILEGES.iter().map(|&(id, d)| (id, Privilege { id, description: d.into() })).collect::<HashMap<_, _>>();
+        let pid = crate::ticket::player(ci)?;
+        let privileges = of(self.packs.player(pid))
+            .into_iter()
+            .map(|(id, d)| (id, Privilege { id, description: d.into() }))
+            .collect::<HashMap<_, _>>();
         Ok(GetPrivilegesResponse { privileges })
     }
 
@@ -107,10 +149,10 @@ impl<CI> PrivilegesProtocolServerTrait<CI> for Privileges {
         _client_registry: &ClientRegistry<CI>,
         _socket: &std::net::UdpSocket,
     ) -> Result<GetPrivilegesExResponse, Error> {
-        crate::ticket::player(ci)?;
-        let privileges_ex = PRIVILEGES
-            .iter()
-            .map(|&(id, d)| PrivilegeEx {
+        let pid = crate::ticket::player(ci)?;
+        let privileges_ex = of(self.packs.player(pid))
+            .into_iter()
+            .map(|(id, d)| PrivilegeEx {
                 id,
                 description: d.into(),
                 duration: -1,
@@ -122,6 +164,38 @@ impl<CI> PrivilegesProtocolServerTrait<CI> for Privileges {
     }
 }
 
-pub fn new_protocol<CI: 'static>() -> Box<dyn Protocol<CI>> {
-    Box::new(PrivilegesProtocolServer::new(Privileges))
+pub fn new_protocol<CI: 'static>(packs: Arc<crate::packs::Packs>) -> Box<dyn Protocol<CI>> {
+    Box::new(PrivilegesProtocolServer::new(Privileges { packs }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::packs::ARCTIC;
+    use crate::packs::KHYBER;
+
+    fn has(list: &[(u32, &str)], id: u32) -> bool {
+        list.iter().any(|&(i, _)| i == id)
+    }
+
+    #[test]
+    fn arctic_strikes_weapons_go_with_the_pack() {
+        assert!(has(&of(Some(ARCTIC | KHYBER)), 6006));
+        assert!(!has(&of(Some(KHYBER)), 6006));
+        assert!(!has(&of(None), 6006), "a client that doesn't say");
+        // Everyone gets the weapons no pack holds.
+        for id in [6004, 5090, 2090, 5120, 2120, 2050, 2065] {
+            assert!(has(&of(None), id), "{id}");
+        }
+    }
+
+    #[test]
+    fn no_privilege_twice_and_none_of_the_everything_ids() {
+        let list = of(Some(ARCTIC));
+        let ids: std::collections::HashSet<u32> = list.iter().map(|&(i, _)| i).collect();
+        assert_eq!(ids.len(), list.len());
+        // 998 and 999 make the game unlock all it has; the profile keeps at most 199 ids.
+        assert!(!ids.contains(&998) && !ids.contains(&999));
+        assert!(list.len() < 199);
+    }
 }

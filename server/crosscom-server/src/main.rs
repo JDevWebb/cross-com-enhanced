@@ -481,7 +481,7 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
                     Arc::clone(&packs),
                 ));
                 handler.register_protocol(Box::new(maps::MapList::new(Arc::clone(&packs))));
-                handler.register_protocol(privileges::new_protocol());
+                handler.register_protocol(privileges::new_protocol(Arc::clone(&packs)));
                 let social = social::protocols(Arc::clone(&friends), Arc::clone(&accounts));
                 for protocol in menu::protocols().into_iter().chain(fixed::protocols()).chain(social) {
                     handler.register_protocol(protocol);
