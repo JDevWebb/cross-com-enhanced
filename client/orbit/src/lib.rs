@@ -20,6 +20,8 @@ mod late_signin;
 #[cfg(any(test, windows))]
 mod lobby;
 #[cfg(windows)]
+mod lobby_join;
+#[cfg(windows)]
 mod logs;
 #[cfg(windows)]
 mod memory;
@@ -201,6 +203,7 @@ fn start() {
     #[cfg(target_arch = "x86")]
     late_signin::install();
     lobby::keep_sizes();
+    lobby_join::install();
     if CONFIG.get().is_some_and(|c| c.skip_intro_videos) {
         video::install();
     }

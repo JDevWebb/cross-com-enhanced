@@ -1,0 +1,119 @@
+//! Why the game left a lobby (`crosscom_client_common::lobby_join`).
+//!
+//! Once the game has loaded its AI library, the reason the library keeps for its menus' last
+//! change of screen is watched: each new reason is logged with the screens it came between, so a
+//! join that ends by the game's own choice says which rule ended it. Nothing in the game is
+//! changed.
+//!
+//! The game unloads the library and loads it again (during its start, and for each menu and level
+//! after), so it's looked for again whenever it's gone, and read only through
+//! `ReadProcessMemory`, which fails (rather than crash the game) if the library goes away between
+//! a check and a read.
+
+use std::time::Duration;
+use std::time::Instant;
+
+use crosscom_client_common::lobby_join;
+use crosscom_client_common::quick_match::MODULE;
+use log::debug;
+use log::info;
+use log::warn;
+
+use crate::memory::layout;
+use crate::memory::read;
+use crate::memory::read_u32;
+
+/// How long to wait for the library the first time.
+const WAIT: Duration = Duration::from_secs(180);
+/// How often the menus' reason is looked at: a join that fails is over in a second.
+const TICK: Duration = Duration::from_millis(50);
+
+/// Where the library at `base` keeps the address of its menus.
+fn menus(base: usize) -> Result<usize, String> {
+    let (sections, image_size) = layout(base).ok_or("its headers can't be read")?;
+    let mut last = String::from("no code section");
+    for (start, size) in sections {
+        let code = read(base + start, size).ok_or("its code can't be read")?;
+        match lobby_join::menus(&code) {
+            Ok(at) => {
+                return Some(at as usize)
+                    .filter(|&a| a >= base && a + 4 <= base + image_size)
+                    .ok_or_else(|| "outside the library".into())
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// The menus' screen and the reason for their last change, if the menus are there.
+fn state(menus: usize) -> Option<(u32, u32)> {
+    let object = read_u32(menus).filter(|&at| at != 0)? as usize + lobby_join::STATE_OBJECT;
+    Some((read_u32(object + lobby_join::SCREEN)?, read_u32(object + lobby_join::REASON)?))
+}
+
+/// The line for a new reason.
+fn line(from: u32, to: u32, reason: u32) -> String {
+    let meaning = lobby_join::reason(reason).map(|m| format!(": {m}")).unwrap_or_default();
+    format!("The game's menus went from screen {from} to {to} for its reason {reason}{meaning}")
+}
+
+/// Waits for the AI library on a thread of its own, and again whenever it's loaded again; while
+/// it's loaded, logs each new reason its menus change screen for.
+pub(crate) fn install() {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let mut first = true;
+        loop {
+            let Some(base) = crate::memory::module(MODULE) else {
+                if first && started.elapsed() > WAIT {
+                    warn!("{MODULE} never loaded; the game's reasons for leaving a lobby aren't logged");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let menus = match menus(base) {
+                Ok(menus) => menus,
+                Err(e) => {
+                    if crate::memory::module(MODULE) != Some(base) {
+                        continue; // unloaded while it was being read
+                    }
+                    warn!("The game's reasons for leaving a lobby aren't logged (a game build not known: {e})");
+                    return;
+                }
+            };
+            if first {
+                debug!("Watching the game's reasons for leaving a lobby");
+            }
+            first = false;
+            // Each load starts its menus afresh.
+            let mut last: Option<(u32, u32)> = None;
+            while crate::memory::module(MODULE) == Some(base) {
+                if let Some(now) = state(menus) {
+                    match last {
+                        Some((screen, reason)) if reason != now.1 => info!("{}", line(screen, now.0, now.1)),
+                        Some((screen, _)) if screen != now.0 => debug!("The game's menus went from screen {screen} to {}", now.0),
+                        _ => {}
+                    }
+                    last = Some(now);
+                }
+                std::thread::sleep(TICK);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_line_names_a_reason_it_knows() {
+        assert_eq!(
+            line(3, 0, 0xb),
+            "The game's menus went from screen 3 to 0 for its reason 11: the host has DLC content this game doesn't have"
+        );
+        assert_eq!(line(6, 0, 9), "The game's menus went from screen 6 to 0 for its reason 9");
+    }
+}
