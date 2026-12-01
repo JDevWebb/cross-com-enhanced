@@ -409,6 +409,7 @@ enum Route {
     Info,
     KeyLogin,
     ImportProgress,
+    SignedIn,
     Leaderboard,
     Logs,
     Forward,
@@ -429,6 +430,7 @@ fn route(request_line: &str) -> Route {
         ("GET", crate::leaderboard::PATH) => Route::Leaderboard,
         ("POST", crate::api::KEY_LOGIN_PATH) => Route::KeyLogin,
         ("POST", crate::api::IMPORT_PATH) => Route::ImportProgress,
+        ("POST", crate::api::SIGNED_IN_PATH) => Route::SignedIn,
         ("POST", crate::logs::PATH) => Route::Logs,
         ("POST", crate::reach::FORWARD_PATH) => Route::Forward,
         ("POST", crate::reach::REACH_PATH) => Route::Reach,
@@ -462,7 +464,7 @@ fn respond(logger: &Logger, http: &Http, peer: SocketAddr, request: &[u8]) -> Op
     }
     // What players' clients send about them (logs, their routers) goes over HTTPS too, where the
     // server has it: through the proxy, only over HTTPS.
-    if matches!(route, Route::Logs | Route::Forward | Route::Reach) && !client.may_send_passwords() {
+    if matches!(route, Route::Logs | Route::Forward | Route::Reach | Route::SignedIn) && !client.may_send_passwords() {
         warn!(logger, "{peer}: {line:?} through the proxy without HTTPS, refused");
         return Some(crate::signup::error("403 Forbidden", "this server takes this over HTTPS only"));
     }
@@ -564,6 +566,10 @@ fn respond(logger: &Logger, http: &Http, peer: SocketAddr, request: &[u8]) -> Op
                 (status, json)
             }
         },
+        Route::SignedIn => match body(crate::api::MAX_BODY) {
+            None => too_big(),
+            Some(body) => http.api.signed_in(body),
+        },
         Route::ImportProgress => match body(crate::api::MAX_IMPORT_BODY) {
             None => too_big(),
             Some(body) => {
@@ -618,7 +624,10 @@ fn content_length(head: &str) -> Option<usize> {
 /// and one to the JSON routes that isn't `application/json` too (`415`). Logs are `text/plain`,
 /// but need `X-Crosscom-Account`, a header a page can't add without asking either.
 fn from_a_web_page(route: &Route, head: &str) -> Option<crate::signup::Answer> {
-    if !matches!(route, Route::KeyLogin | Route::SignUp | Route::ImportProgress | Route::Forward | Route::Reach | Route::Logs) {
+    if !matches!(
+        route,
+        Route::KeyLogin | Route::SignUp | Route::ImportProgress | Route::SignedIn | Route::Forward | Route::Reach | Route::Logs
+    ) {
         return None;
     }
     let site = header(head, "sec-fetch-site").map(str::to_ascii_lowercase);

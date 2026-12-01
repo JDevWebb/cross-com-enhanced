@@ -2,7 +2,9 @@
 //! Always on.
 //!
 //! - `GET /api/info`: `{"name": "Cross-Com Enhanced", "game": "ghost-recon-future-soldier",
-//!   "version": "0.1.0", "players_online": 3, "news": [...], "udp_ports": [21030, 21031]}`, the news as
+//!   "version": "0.1.0", "players_online": 3, "players_today": 5, "waiting": [{"kind": "Quick Match",
+//!   "mode": "Conflict", "players": 1}], "news": [...], "udp_ports": [21030, 21031]}`: `waiting` the
+//!   lobbies a search would find (see `Sessions::waiting`; no names), the news as
 //!   the game shows it (see `news.rs`), each `{"title", "body", "date": "YYYY-MM-DD", "shows"}`
 //!   with `shows` null or `"multiplayer"`, `"campaign"` or `"guerrilla"`.
 //! - `POST /api/key-login` with `{"global_id": ..., "time": ..., "host": ..., "signature": ...}`:
@@ -47,6 +49,10 @@ pub const GAME: &str = "ghost-recon-future-soldier";
 pub const NAME: &str = "Cross-Com Enhanced";
 pub const KEY_LOGIN_PATH: &str = "/api/key-login";
 pub const IMPORT_PATH: &str = "/api/import-progress";
+/// `POST` with `{"account": ..., "token": ...}` (the game's token): `{"signed_in": bool}`, whether
+/// that account's game is signed in now. The overlay asks before it says the game signed in: a
+/// game's sign-in it can't see itself (the game's telemetry account signs in either way).
+pub const SIGNED_IN_PATH: &str = "/api/signed-in";
 /// The biggest import taken: a whole profile is about 1,100 rows, some 16 KB, twice that in hex.
 pub const MAX_IMPORT_BODY: usize = 256 * 1024;
 /// The biggest request body taken: an identity, a time and a signature fit many times over.
@@ -60,6 +66,7 @@ pub struct Api {
     stats: Option<Arc<crate::stats::Store>>,
     leaderboards: leaderboard::Cache,
     udp_ports: Vec<u16>,
+    sessions: Option<Arc<crate::sessions::Sessions>>,
 }
 
 #[derive(Serialize)]
@@ -68,6 +75,10 @@ struct Info {
     game: &'static str,
     version: &'static str,
     players_online: usize,
+    /// Players who signed in to the game in the last 24 hours.
+    players_today: usize,
+    /// Lobbies waiting for players, which a search would find (no names).
+    waiting: Vec<crate::sessions::Waiting>,
     news: Vec<news::Shown>,
     udp_ports: Vec<u16>,
     /// The server's public address, when it has one: a server hosted at home, set up on its
@@ -93,6 +104,13 @@ struct ImportProgress {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SignedInAsk {
+    account: String,
+    token: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct KeyLogin {
     global_id: String,
     time: i64,
@@ -110,7 +128,15 @@ impl Api {
             stats: None,
             leaderboards: leaderboard::Cache::default(),
             udp_ports: Vec::new(),
+            sessions: None,
         }
+    }
+
+    /// The sessions, whose waiting lobbies `/api/info` lists.
+    #[must_use]
+    pub fn with_sessions(mut self, sessions: Arc<crate::sessions::Sessions>) -> Self {
+        self.sessions = Some(sessions);
+        self
     }
 
     /// The UDP ports the game signs in on, auth then secure: both answer the address echo,
@@ -151,6 +177,19 @@ impl Api {
         }
     }
 
+    /// The `POST /api/signed-in` answer for `body`: whether the account whose token it carries is
+    /// signed in to the game now. Only that account's own token is answered.
+    pub fn signed_in(&self, body: &[u8]) -> Answer {
+        let Ok(ask) = serde_json::from_slice::<SignedInAsk>(body) else {
+            return error("400 Bad Request", "send {\"account\": ..., \"token\": ...}");
+        };
+        match self.accounts.token_owner(ask.account.trim(), &ask.token) {
+            Ok(Some(pid)) => ("200 OK", json!({ "signed_in": self.online.is_online(pid) }).to_string()),
+            Ok(None) => error("401 Unauthorized", "not that account's game token"),
+            Err(_) => error("500 Internal Server Error", "couldn't check the token"),
+        }
+    }
+
     /// The `GET /api/info` answer.
     pub fn info(&self, logger: &Logger) -> String {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -159,6 +198,8 @@ impl Api {
             game: GAME,
             version: env!("CROSSCOM_RELEASE"),
             players_online: self.online.count(),
+            players_today: self.online.today(),
+            waiting: self.sessions.as_ref().map(|s| s.waiting()).unwrap_or_default(),
             news: news::shown(&news::load(&self.news, logger), now),
             udp_ports: self.udp_ports.clone(),
             public_address: crate::here::public().map(|ip| ip.to_string()),
@@ -306,12 +347,35 @@ pub(crate) mod tests {
         assert_eq!(json["game"], "ghost-recon-future-soldier");
         assert_eq!(json["name"], "Cross-Com Enhanced");
         assert_eq!(json["players_online"], 1);
+        assert_eq!(json["players_today"], 1);
+        online.gone(0x10_0000);
+        let json: serde_json::Value = serde_json::from_str(&api.info(&logger)).unwrap();
+        assert_eq!(
+            (json["players_online"].as_u64(), json["players_today"].as_u64()),
+            (Some(0), Some(1)),
+            "gone, but played today"
+        );
+        assert_eq!(json["waiting"], serde_json::json!([]), "no sessions to look at");
         let news = json["news"].as_array().unwrap();
         assert_eq!(news.len(), 1, "the welcome, without a news file");
         assert_eq!(news[0]["title"], "Welcome to Cross-Com");
         assert_eq!(news[0]["shows"], serde_json::Value::Null);
         let date = news[0]["date"].as_str().unwrap();
         assert!(date.len() == 10 && date.as_bytes()[4] == b'-' && date.as_bytes()[7] == b'-', "{date}");
+    }
+
+    #[test]
+    fn says_whether_the_tokens_account_is_signed_in() {
+        let (api, online) = api();
+        let pid = api.accounts.pid("Kozak").unwrap().unwrap();
+        let token = api.accounts.issue_token(pid).unwrap();
+        let ask = |account: &str, token: &str| api.signed_in(format!(r#"{{"account":"{account}","token":"{token}"}}"#).as_bytes());
+        assert_eq!(ask("Kozak", &token), ("200 OK", r#"{"signed_in":false}"#.to_owned()));
+        online.signed_in(pid, "192.0.2.1".parse().unwrap());
+        assert_eq!(ask("Kozak", &token), ("200 OK", r#"{"signed_in":true}"#.to_owned()));
+        assert_eq!(ask("Ghost", &token).0, "401 Unauthorized", "another account's");
+        assert_eq!(ask("Kozak", "cct_AAAAAAAAAAAAAAAAAAAAAAAAAAAA").0, "401 Unauthorized");
+        assert_eq!(api.signed_in(b"{oops").0, "400 Bad Request");
     }
 
     #[test]

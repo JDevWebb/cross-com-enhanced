@@ -109,7 +109,53 @@ pub const SQUAD: u32 = 106;
 pub const OPPONENT: u32 = 108;
 const SQUAD_SEARCH_RANGE: [u32; 2] = [110, 111];
 
+/// A lobby other players can join from a search, as `/api/info` says it: what kind and mode, and
+/// how many are in it. Nothing names its players.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Waiting {
+    /// `Quick Match` or `Squad match`.
+    pub kind: &'static str,
+    /// The game mode, when the lobby says it (property 116).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<&'static str>,
+    pub players: usize,
+}
+
+/// The most waiting lobbies `/api/info` lists.
+pub const MAX_WAITING: usize = 20;
+
+/// A mode's name, by property 116's numbering (`maps::mode`).
+fn mode_name(mode: u32) -> Option<&'static str> {
+    use crate::maps::mode;
+    Some(match mode {
+        mode::STOCKADE => "Stockade",
+        mode::CONFLICT => "Conflict",
+        mode::DECOY => "Decoy",
+        mode::SABOTEUR => "Saboteur",
+        mode::SIEGE => "Siege",
+        mode::TAKEOVER => "Takeover",
+        _ => return None,
+    })
+}
+
 impl Session {
+    /// The lobby as `/api/info` lists it, when a search may find it: matchmade (not a party or a
+    /// custom match), with a public slot free.
+    fn waiting(&self) -> Option<Waiting> {
+        if self.attribute(NOT_MATCHMADE).unwrap_or(0) != 0 || !self.public_slot_free() {
+            return None;
+        }
+        let kind = match self.attribute(MATCH_TYPE) {
+            Some(SQUAD_MATCH) => "Squad match",
+            _ => "Quick Match",
+        };
+        Some(Waiting {
+            kind,
+            mode: self.attribute(crate::packs::MODE).and_then(mode_name),
+            players: self.participants.len(),
+        })
+    }
+
     pub fn attribute(&self, id: u32) -> Option<u32> {
         self.attributes.iter().find(|(i, _)| *i == id).map(|&(_, v)| v)
     }
@@ -273,6 +319,14 @@ fn set_attributes(into: &mut Vec<(u32, u32)>, from: &[(u32, u32)]) {
 impl Sessions {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The lobbies other players can join from a search, oldest first (at most [`MAX_WAITING`]).
+    pub fn waiting(&self) -> Vec<Waiting> {
+        let inner = self.lock();
+        let mut open: Vec<(u64, Waiting)> = inner.sessions.values().filter_map(|s| s.waiting().map(|w| (s.created, w))).collect();
+        open.sort_by_key(|(created, _)| *created);
+        open.into_iter().take(MAX_WAITING).map(|(_, w)| w).collect()
     }
 
     /// Where `pid` can be reached: the address the server sees it at, and those it registered that
@@ -1441,6 +1495,29 @@ mod tests {
         (117, 0),
         (102, 3),
     ];
+
+    #[test]
+    fn waiting_lists_only_lobbies_a_search_can_join() {
+        let sessions = Sessions::default();
+        assert!(sessions.waiting().is_empty());
+        sessions.create(11, 1, &[(7, 1), (3, 6), (4, 0), (102, 0), (100, 1)]).unwrap(); // a party
+        let quick = sessions.create(10, 1, &QUICK_MATCH).unwrap();
+        sessions.join(10, quick).unwrap();
+        assert_eq!(
+            sessions.waiting(),
+            vec![Waiting {
+                kind: "Quick Match",
+                mode: Some("Conflict"),
+                players: 1
+            }]
+        );
+        let mut custom = QUICK_MATCH;
+        custom[0] = (7, 1);
+        sessions.create(12, 1, &custom).unwrap();
+        assert_eq!(sessions.waiting().len(), 1, "a custom match isn't offered to searches");
+        let json = serde_json::to_string(&sessions.waiting()).unwrap();
+        assert_eq!(json, r#"[{"kind":"Quick Match","mode":"Conflict","players":1}]"#, "no names");
+    }
 
     #[test]
     fn a_quick_match_search_finds_only_open_public_matches_like_it() {

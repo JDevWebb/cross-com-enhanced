@@ -27,12 +27,37 @@ pub struct ServerInfo {
     pub game: Option<String>,
     pub version: Option<String>,
     pub players_online: Option<u32>,
+    /// Players who signed in to the game in the last 24 hours.
+    pub players_today: Option<u32>,
+    /// Lobbies waiting for players, which a search would find.
+    pub waiting: Vec<Waiting>,
     /// The UDP ports the game signs in on (auth, then secure), which answer the address echo.
     pub udp_ports: Vec<u16>,
     /// The server's public address, when a server on this network (hosted from a launcher at
     /// home) has one: the game's port is forwarded for players on the internet then.
     pub public_address: Option<String>,
     pub news: Vec<NewsItem>,
+}
+
+/// A lobby waiting for players (the server names none of them).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Waiting {
+    /// `Quick Match` or `Squad match`.
+    pub kind: String,
+    pub mode: Option<String>,
+    pub players: u32,
+}
+
+impl Waiting {
+    /// `Quick Match · Conflict`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self.mode.as_deref().filter(|m| !m.is_empty()) {
+            Some(mode) => format!("{} · {mode}", self.kind),
+            None => self.kind.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Deserialize)]
@@ -60,6 +85,24 @@ pub enum Reply {
 pub fn fetch(server: &str, timeout: Duration) -> Result<Reply, Unreachable> {
     let (status, body) = get(server, PATH, timeout)?;
     Ok(reply(status, &body))
+}
+
+/// Where the overlay asks whether the game's own sign-in was accepted.
+pub const SIGNED_IN_PATH: &str = "/api/signed-in";
+
+/// Whether `account`'s game is signed in to `server` now, asked with its game `token`. `None`:
+/// the server can't say (an older one, or not that account's token).
+pub fn signed_in(server: &str, account: &str, token: &str, timeout: Duration) -> Result<Option<bool>, Unreachable> {
+    let body = serde_json::json!({ "account": account, "token": token }).to_string();
+    let (status, answer) = post(server, SIGNED_IN_PATH, &[("Content-Type", "application/json".into())], body.as_bytes(), timeout)?;
+    Ok(signed_in_answer(status, &answer))
+}
+
+fn signed_in_answer(status: u16, body: &[u8]) -> Option<bool> {
+    if status != 200 {
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(body).ok()?.get("signed_in")?.as_bool()
 }
 
 /// The leaderboard's page.
@@ -137,6 +180,8 @@ pub enum Change {
     Unreachable,
     /// News items not there at the last check.
     NewNews(usize),
+    /// More lobbies wait for players than at the last check: the newest, described.
+    Waiting(String),
 }
 
 /// Follows the checks, to say what changed.
@@ -146,6 +191,8 @@ pub struct Watch {
     failing: bool,
     /// The news items seen so far, once the server has given its news.
     seen: Option<HashSet<NewsItem>>,
+    /// How many lobbies waited at the last check.
+    waiting: usize,
 }
 
 impl Watch {
@@ -166,6 +213,13 @@ impl Watch {
                 }
             }
             self.seen = Some(now);
+            // Oldest first: the last is the newest.
+            if info.waiting.len() > self.waiting {
+                if let Some(newest) = info.waiting.last() {
+                    changes.push(Change::Waiting(newest.describe()));
+                }
+            }
+            self.waiting = info.waiting.len();
         }
         changes
     }
@@ -177,6 +231,33 @@ mod tests {
 
     fn ok(body: &str) -> Reply {
         reply(200, body.as_bytes())
+    }
+
+    #[test]
+    fn reads_whether_the_game_signed_in() {
+        assert_eq!(signed_in_answer(200, br#"{"signed_in":true}"#), Some(true));
+        assert_eq!(signed_in_answer(200, br#"{"signed_in":false}"#), Some(false));
+        assert_eq!(signed_in_answer(404, b"{}"), None, "an older server");
+        assert_eq!(signed_in_answer(401, br#"{"error":"x"}"#), None);
+        assert_eq!(signed_in_answer(200, b"oops"), None);
+    }
+
+    #[test]
+    fn says_when_a_lobby_starts_waiting() {
+        let info = |waiting: &str| ok(&format!(r#"{{"game":"ghost-recon-future-soldier","players_today":3,"waiting":[{waiting}]}}"#));
+        let conflict = r#"{"kind":"Quick Match","mode":"Conflict","players":1}"#;
+        let squad = r#"{"kind":"Squad match","players":2}"#;
+        let Reply::Info(read) = info(conflict) else { panic!() };
+        assert_eq!(read.players_today, Some(3));
+        assert_eq!(read.waiting[0].describe(), "Quick Match · Conflict");
+        let mut watch = Watch::default();
+        assert_eq!(watch.update(&Ok(info(""))), vec![]);
+        assert_eq!(watch.update(&Ok(info(conflict))), vec![Change::Waiting("Quick Match · Conflict".into())]);
+        assert_eq!(watch.update(&Ok(info(conflict))), vec![], "the same one");
+        assert_eq!(watch.update(&Ok(info(&format!("{conflict},{squad}")))), vec![Change::Waiting("Squad match".into())]);
+        assert_eq!(watch.update(&Ok(info(""))), vec![], "gone");
+        let mut first = Watch::default();
+        assert_eq!(first.update(&Ok(info(conflict))), vec![Change::Waiting("Quick Match · Conflict".into())], "waiting already");
     }
 
     #[test]

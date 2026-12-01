@@ -403,6 +403,7 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
         signup: config.signup.then(|| signup::SignUp::new(Arc::clone(&accounts), config.signup_code.clone())),
         api: api::Api::new(Arc::clone(&accounts), Arc::clone(&failed_sign_ins), config.news.clone(), Arc::clone(&online))
             .with_stats(Arc::clone(&stats))
+            .with_sessions(Arc::clone(&sessions))
             .with_udp_ports(vec![config.auth_port, config.secure_port]),
         // Checked as the settings were read.
         proxies: config.trusted_proxies().unwrap_or_default(),

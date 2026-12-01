@@ -42,7 +42,11 @@ use windows::Win32::System::LibraryLoader::LoadLibraryA;
 /// How long after the library loads the overlay hooks the game's drawing.
 const START_DELAY: Duration = Duration::from_secs(10);
 /// How often the server is asked for its info.
-const POLL_EVERY: Duration = Duration::from_secs(60);
+/// Often enough to tell of a lobby waiting for players while its host still waits.
+const POLL_EVERY: Duration = Duration::from_secs(20);
+/// How often, and how many times, the server is asked whether the game's sign-in was taken.
+const SIGN_IN_CHECK: Duration = Duration::from_secs(3);
+const SIGN_IN_CHECKS: u32 = 20;
 /// How often the port forward's findings are looked at.
 const CONNECTION_EVERY: Duration = Duration::from_secs(3);
 /// How long one request may take, at each step.
@@ -251,8 +255,13 @@ pub(crate) fn start(config: &Config) {
         let (tx, rx) = mpsc::channel();
         let _ = WAKE.set(Mutex::new(tx));
         let username = config.username.clone();
+        // The game token, to ask whether the game's own sign-in was accepted (an older setup
+        // with the password in its place isn't asked: no toast then).
+        let token = Some(config.password.clone()).filter(|p| crosscom_client_common::config::is_game_token(p));
         let polled = server.clone();
-        let spawned = std::thread::Builder::new().name("crosscom-server-info".into()).spawn(move || poll(&polled, &username, &rx));
+        let spawned = std::thread::Builder::new()
+            .name("crosscom-server-info".into())
+            .spawn(move || poll(&polled, &username, token.as_deref(), &rx));
         if let Err(e) = spawned {
             error!("Overlay: couldn't start asking the server for its info: {e}");
         }
@@ -335,10 +344,13 @@ pub(super) fn library_loads(dll: &CStr) -> bool {
     unsafe { LoadLibraryA(PCSTR(dll.as_ptr().cast())) }.is_ok()
 }
 
-/// Asks the server for its info every minute (sooner when the game signs in), until the game ends.
-fn poll(server: &str, username: &str, wake: &mpsc::Receiver<()>) {
+/// Asks the server for its info every [`POLL_EVERY`] (sooner when the game signs in), until the
+/// game ends.
+fn poll(server: &str, username: &str, token: Option<&str>, wake: &mpsc::Receiver<()>) {
     let mut watch = Watch::default();
     let mut signed_in_shown = false;
+    // Asks left to see the game's sign-in accepted, every [`SIGN_IN_CHECK`] once it has begun.
+    let mut sign_in_checks = SIGN_IN_CHECKS;
     let mut other_game_shown = false;
     loop {
         let result = server_info::fetch(server, POLL_TIMEOUT);
@@ -347,6 +359,12 @@ fn poll(server: &str, username: &str, wake: &mpsc::Receiver<()>) {
                 Change::Unreachable => toast("Server unreachable", true),
                 Change::NewNews(1) => toast("1 new news", false),
                 Change::NewNews(n) => toast(format!("{n} new news"), false),
+                // Not for a player in a lobby or match already: their own lobby, as like as not.
+                Change::Waiting(what) if crate::lobby::stage() == crate::lobby::Stage::Menus => {
+                    info!("A lobby is waiting for players: {what}");
+                    toast(format!("A player is waiting: {what} (Multiplayer > Join Game)"), false);
+                }
+                Change::Waiting(_) => {}
             }
         }
         match &result {
@@ -385,11 +403,27 @@ fn poll(server: &str, username: &str, wake: &mpsc::Receiver<()>) {
                 Err(e) => s.error = Some(e.0),
             }
         });
-        if online && login_was_given() && !signed_in_shown && !username.is_empty() {
-            signed_in_shown = true;
-            toast(format!("Cross-Com: signed in as {username}"), false);
+        // Only once the server says the game's own sign-in was taken: one it refuses (an outdated
+        // client, a wrong token) gets the game's own message, not this.
+        let checking = login_was_given() && !signed_in_shown && sign_in_checks > 0 && !username.is_empty();
+        let mut next = POLL_EVERY;
+        if let Some(token) = token.filter(|_| checking) {
+            sign_in_checks -= 1;
+            match server_info::signed_in(server, username, token, POLL_TIMEOUT) {
+                Ok(Some(true)) => {
+                    signed_in_shown = true;
+                    info!("Signed in: the server has the game signed in as {username}");
+                    toast(format!("Cross-Com: signed in as {username}"), false);
+                }
+                // An older server, or not this account's token: nothing to say.
+                Ok(None) => sign_in_checks = 0,
+                Ok(Some(false)) | Err(_) => next = SIGN_IN_CHECK,
+            }
+            if sign_in_checks == 0 && !signed_in_shown {
+                info!("The server didn't have the game signed in as {username} (yet): no sign-in toast");
+            }
         }
-        match wake.recv_timeout(POLL_EVERY) {
+        match wake.recv_timeout(next) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL_EVERY),
         }

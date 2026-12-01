@@ -86,6 +86,13 @@ impl Online {
         self.pids().contains(&pid)
     }
 
+    /// How many players signed in to the game in the last 24 hours.
+    pub fn today(&self) -> usize {
+        let now = Instant::now();
+        let recent = self.recent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        recent.values().filter(|seen| seen.iter().any(|(_, at)| now.duration_since(*at) < RECENT)).count()
+    }
+
     pub fn count(&self) -> usize {
         self.pids().len()
     }

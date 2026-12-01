@@ -110,6 +110,8 @@ fn play_with(w: &AppWindow, info: core::Info) {
     let info = server::Info {
         version: "0.1.0".into(),
         players_online: 7,
+        players_today: Some(12),
+        waiting: Vec::new(),
         news: vec![
             news("Double XP weekend", "All weekend, every ranked match.", "2026-11-20", Some("multiplayer")),
             news(

@@ -350,6 +350,17 @@ impl Overlay {
         self.row(ui, "Server version", &version, FG);
         let players = info.and_then(|i| i.players_online).map_or_else(|| "-".into(), |n| n.to_string());
         self.row(ui, "Players online", &players, FG);
+        if let Some(today) = info.and_then(|i| i.players_today) {
+            self.row(ui, "Played today", &today.to_string(), FG);
+        }
+        if let Some(info) = info {
+            let waiting = if info.waiting.is_empty() {
+                "No lobbies open".to_owned()
+            } else {
+                info.waiting.iter().map(|w| format!("{} ({})", w.describe(), w.players)).collect::<Vec<_>>().join(", ")
+            };
+            self.row(ui, "Waiting", &waiting, if info.waiting.is_empty() { MUTED } else { GOOD });
+        }
         if let Some(checked) = s.checked {
             let ago = checked.elapsed().as_secs();
             self.row(ui, "Checked", &if ago < 5 { "just now".into() } else { format!("{ago} s ago") }, MUTED);

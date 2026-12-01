@@ -167,11 +167,37 @@ fn sign_in_address(online_config: &str) -> Option<String> {
 pub struct Info {
     pub version: String,
     pub players_online: u32,
+    /// Players who signed in to the game in the last 24 hours (older servers don't say).
+    #[serde(default)]
+    pub players_today: Option<u32>,
+    /// Lobbies waiting for players, which a search would find (older servers don't say).
+    #[serde(default)]
+    pub waiting: Vec<Waiting>,
     pub news: Vec<News>,
     /// The oldest Cross-Com release the server lets in, if it has a limit (older servers don't
     /// say).
     #[serde(default)]
     pub min_client: Option<String>,
+}
+
+/// A lobby waiting for players: what kind and mode, and how many are in it (no names).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiting {
+    pub kind: String,
+    #[serde(default)]
+    pub mode: Option<String>,
+    pub players: u32,
+}
+
+impl Waiting {
+    /// `Quick Match · Conflict`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self.mode.as_deref().filter(|m| !m.is_empty()) {
+            Some(mode) => format!("{} · {mode}", self.kind),
+            None => self.kind.clone(),
+        }
+    }
 }
 
 impl Info {
@@ -598,6 +624,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.players_online, 3);
+        assert_eq!((info.players_today, info.waiting.len()), (None, 0), "an older server");
+        let newer: Info =
+            serde_json::from_str(r#"{"version":"0.1.6","players_online":1,"players_today":4,"waiting":[{"kind":"Quick Match","mode":"Conflict","players":1}],"news":[]}"#).unwrap();
+        assert_eq!(newer.players_today, Some(4));
+        assert_eq!(newer.waiting[0].describe(), "Quick Match · Conflict");
         assert_eq!(info.news[0].shows, None);
         assert_eq!(info.news[1].shows.as_deref(), Some("multiplayer"));
     }

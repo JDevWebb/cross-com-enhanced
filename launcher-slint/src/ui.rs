@@ -33,6 +33,8 @@ const MIN_PLAYERS_FROM: u8 = crosscom_client_common::config::MIN_QUICK_MATCH_PLA
 
 /// How long a note stays in the corner.
 const TOAST: Duration = Duration::from_secs(5);
+/// How often Play's server card asks again who's online.
+const SERVER_REFRESH: Duration = Duration::from_secs(30);
 
 thread_local! {
     /// The server Setup last checked, so an answer for one since changed is let go.
@@ -123,18 +125,24 @@ pub fn news_row(item: &server::News) -> NewsRow {
     }
 }
 
-/// The server card's line once the server answered: its players and version.
+/// The server card's line once the server answered: a lobby waiting for players first (the time
+/// to start the game), else who's online (and has played today), and its version.
 pub fn server_detail(info: Option<&server::Info>) -> String {
-    match info {
-        None => "An older server: no player count or news.".into(),
-        Some(i) => {
-            let players = if i.players_online == 1 {
-                "1 player".to_owned()
-            } else {
-                format!("{} players", i.players_online)
-            };
-            format!("{players} online · server {}", i.version)
-        }
+    let Some(i) = info else {
+        return "An older server: no player count or news.".into();
+    };
+    let today = i.players_today.filter(|n| *n > 0).map(|n| format!(" · {n} played today")).unwrap_or_default();
+    if let Some(lobby) = i.waiting.first() {
+        let more = match i.waiting.len() {
+            1 => String::new(),
+            n => format!(" (+{} more)", n - 1),
+        };
+        return format!("Waiting for players: {}{more} · {} online", lobby.describe(), i.players_online);
+    }
+    match i.players_online {
+        0 => format!("Nobody online right now{today} · server {}", i.version),
+        1 => format!("1 player online{today} · server {}", i.version),
+        n => format!("{n} players online{today} · server {}", i.version),
     }
 }
 
@@ -374,6 +382,26 @@ fn load_news(w: &AppWindow, l: &Arc<Launcher>) {
             w.set_server_detail(s(detail));
             w.set_news(ModelRc::new(VecModel::from(news)));
             w.set_news_note(s(note));
+        },
+    );
+}
+
+/// Play's server card again (not the news, nor the checklist): who's online and waiting.
+fn refresh_server(w: &AppWindow, l: &Arc<Launcher>) {
+    if w.get_news_loading() || w.get_server_state() != "up" {
+        return;
+    }
+    let l = l.clone();
+    background(
+        w,
+        move || l.server_info(),
+        |w, answer| {
+            // Still up as Play last saw it: a failed or outdated answer is for the next full look.
+            if let Ok(Some(info)) = answer {
+                if w.get_server_state() == "up" && info.needs_newer().is_none() {
+                    w.set_server_detail(s(server_detail(Some(&info))));
+                }
+            }
         },
     );
 }
@@ -1411,6 +1439,18 @@ pub fn run() -> Result<(), slint::PlatformError> {
     wire(&w, &l);
     w.set_host_carries_server(crosscom_launcher::hosting::built_in().is_some() || cfg!(debug_assertions));
     w.set_host_internet(l.host_internet());
+    // Play's server card, while Play is shown: who's online, and lobbies waiting for players.
+    let server_timer = slint::Timer::default();
+    {
+        let (weak, l) = (w.as_weak(), l.clone());
+        server_timer.start(slint::TimerMode::Repeated, SERVER_REFRESH, move || {
+            if let Some(w) = weak.upgrade() {
+                if w.get_shown() == "play" {
+                    refresh_server(&w, &l);
+                }
+            }
+        });
+    }
     // Host's status, while it's shown or the server runs.
     let host_timer = slint::Timer::default();
     {
@@ -1520,13 +1560,25 @@ mod tests {
 
     #[test]
     fn says_how_the_server_is() {
-        let info = server::Info {
+        let mut info = server::Info {
             version: "0.1.0".into(),
             players_online: 1,
+            players_today: None,
+            waiting: Vec::new(),
             news: Vec::new(),
             min_client: None,
         };
         assert_eq!(server_detail(Some(&info)), "1 player online · server 0.1.0");
         assert!(server_detail(None).contains("older server"));
+        info.players_online = 0;
+        info.players_today = Some(5);
+        assert_eq!(server_detail(Some(&info)), "Nobody online right now · 5 played today · server 0.1.0");
+        info.players_online = 2;
+        info.waiting = vec![server::Waiting {
+            kind: "Quick Match".into(),
+            mode: Some("Conflict".into()),
+            players: 1,
+        }];
+        assert_eq!(server_detail(Some(&info)), "Waiting for players: Quick Match · Conflict · 2 online");
     }
 }
