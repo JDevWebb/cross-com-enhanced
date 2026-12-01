@@ -19,6 +19,11 @@
 //! quotes too, so a path with one of those, a backtick or a control character is refused before
 //! Windows is asked (see [`script`]), and every kind of single quote is doubled anyway.
 //! PowerShell and `netsh` are started from Windows' system folder, never by their bare names.
+//!
+//! Windows Firewall may be off: turned off for every network, or its service stopped (another
+//! firewall in its place). Rules can't be added then, and none are needed: nothing is asked or
+//! added, and the launcher says it's off (see [`state`]). Another firewall is the player's to
+//! set up.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -185,9 +190,95 @@ pub enum Outcome {
     /// Already there for this folder.
     Present,
     Added,
+    /// Windows Firewall is off (see [`state`]): there's nothing to add.
+    Off(&'static str),
     /// The player said no to Windows' permission prompt.
     Declined,
     Failed(String),
+}
+
+/// Whether Windows Firewall filters this PC's connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wall {
+    On,
+    /// Off, and why, as the launcher says it.
+    Off(&'static str),
+}
+
+/// What Windows Firewall does, from whether its service runs (`None`: not known) and whether
+/// each of its profiles (domain, private, public) is on. Off when its service doesn't run (its
+/// rules aren't applied, and can't be added), or when every profile is off. With one profile off
+/// and another on, it may still filter the network the PC is on: taken for on.
+#[must_use]
+pub fn decide(service_running: Option<bool>, profiles_on: [bool; 3]) -> Wall {
+    if service_running == Some(false) {
+        Wall::Off("its service isn't running, so another firewall may be in its place")
+    } else if profiles_on.iter().all(|on| !on) {
+        Wall::Off("it's turned off for every network")
+    } else {
+        Wall::On
+    }
+}
+
+/// What Windows Firewall does on this PC: its service, from Windows' service manager, and its
+/// profiles, from the registry (Group Policy's settings over the local ones, as Windows takes
+/// them; one set nowhere is on). Neither depends on Windows' language.
+#[cfg(windows)]
+#[must_use]
+pub fn state() -> Wall {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    use winreg::RegKey;
+    const LOCAL: &str = r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy";
+    const POLICY: &str = r"SOFTWARE\Policies\Microsoft\WindowsFirewall";
+    // The profiles as the local settings and Group Policy name them.
+    const PROFILES: [(&str, &str); 3] = [
+        ("DomainProfile", "DomainProfile"),
+        ("StandardProfile", "PrivateProfile"),
+        ("PublicProfile", "PublicProfile"),
+    ];
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let enabled = |path: String| -> Option<bool> { machine.open_subkey(path).ok()?.get_value::<u32, _>("EnableFirewall").ok().map(|v| v != 0) };
+    let profiles_on = PROFILES.map(|(local, policy)| enabled(format!("{POLICY}\\{policy}")).or_else(|| enabled(format!("{LOCAL}\\{local}"))).unwrap_or(true));
+    decide(service_running(), profiles_on)
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn state() -> Wall {
+    Wall::Off("there's no Windows Firewall")
+}
+
+/// Whether Windows Firewall's service (`mpssvc`) is running, if Windows says.
+#[cfg(windows)]
+fn service_running() -> Option<bool> {
+    use windows_sys::Win32::System::Services::CloseServiceHandle;
+    use windows_sys::Win32::System::Services::OpenSCManagerW;
+    use windows_sys::Win32::System::Services::OpenServiceW;
+    use windows_sys::Win32::System::Services::QueryServiceStatus;
+    use windows_sys::Win32::System::Services::SC_MANAGER_CONNECT;
+    use windows_sys::Win32::System::Services::SERVICE_QUERY_STATUS;
+    use windows_sys::Win32::System::Services::SERVICE_RUNNING;
+    use windows_sys::Win32::System::Services::SERVICE_STATUS;
+    let name: Vec<u16> = "mpssvc".encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: handles opened here are closed here; `name` is NUL-terminated.
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return None;
+        }
+        let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let running = if service.is_null() {
+            // No such service: no Windows Firewall to filter anything.
+            Some(false)
+        } else {
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            let asked = QueryServiceStatus(service, &raw mut status);
+            CloseServiceHandle(service);
+            (asked != 0).then_some(status.dwCurrentState == SERVICE_RUNNING)
+        };
+        CloseServiceHandle(manager);
+        running
+    }
 }
 
 /// Whether each rule is there, for that very program (`netsh` needs no permission).
@@ -213,6 +304,9 @@ fn present(rules: &[Rule]) -> bool {
 /// Adds those of `rules` that aren't there, asking Windows for permission (one prompt) if any.
 #[cfg(windows)]
 fn ensure_rules(rules: &[Rule]) -> Outcome {
+    if let Wall::Off(why) = state() {
+        return Outcome::Off(why);
+    }
     let missing: Vec<Rule> = rules.iter().filter(|r| !present(std::slice::from_ref(r))).cloned().collect();
     if missing.is_empty() {
         return Outcome::Present;
@@ -253,6 +347,9 @@ pub fn ensure(dir: &Path) -> Outcome {
 #[cfg(windows)]
 #[must_use]
 pub fn ensure_would_ask(dir: &Path) -> bool {
+    if state() != Wall::On {
+        return false;
+    }
     let mut rules = game_rules(dir);
     if rules.is_empty() {
         return false;
@@ -273,7 +370,7 @@ pub fn game_allowed(dir: &Path) -> bool {
 #[cfg(windows)]
 #[must_use]
 pub fn ensure_launcher_would_ask() -> bool {
-    !present(&launcher_rule().into_iter().collect::<Vec<_>>())
+    state() == Wall::On && !present(&launcher_rule().into_iter().collect::<Vec<_>>())
 }
 
 /// Makes sure this launcher is allowed (for the connection test), asking Windows if it isn't.
@@ -294,7 +391,7 @@ pub fn ensure_server(program: &Path) -> Outcome {
 #[cfg(windows)]
 #[must_use]
 pub fn server_would_ask(program: &Path) -> bool {
-    !present(&server_rules(program))
+    state() == Wall::On && !present(&server_rules(program))
 }
 
 #[cfg(not(windows))]
@@ -388,6 +485,16 @@ fn elevated(file: &Path, args: &str) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn windows_firewall_is_off_when_its_service_stops_or_every_profile_is_off() {
+        assert_eq!(decide(Some(true), [true, true, true]), Wall::On);
+        assert_eq!(decide(None, [true, false, true]), Wall::On, "the service not known: by the profiles");
+        assert_eq!(decide(Some(true), [false, true, false]), Wall::On, "one network still filtered");
+        assert!(matches!(decide(Some(true), [false, false, false]), Wall::Off(_)));
+        assert!(matches!(decide(None, [false, false, false]), Wall::Off(_)));
+        assert!(matches!(decide(Some(false), [true, true, true]), Wall::Off(why) if why.contains("service")));
+    }
+
     use super::*;
 
     #[test]

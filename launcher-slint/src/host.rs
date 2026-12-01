@@ -516,6 +516,12 @@ fn is_vpn(ip: Ipv4Addr) -> bool {
 fn firewall_line(exe: &std::path::Path) -> Line {
     match firewall::ensure_server(exe) {
         firewall::Outcome::Present | firewall::Outcome::Added => line("Windows Firewall", "Server allowed", "good", "Windows lets players reach the server."),
+        firewall::Outcome::Off(why) => line(
+            "Windows Firewall",
+            "Off",
+            "muted",
+            &format!("Windows Firewall is off ({why}): it doesn't stop players reaching the server."),
+        ),
         firewall::Outcome::Declined => line(
             "Windows Firewall",
             "Not allowed",

@@ -354,7 +354,7 @@ impl Launcher {
         // the rule; a launcher that moved asks again).
         use crosscom_launcher::firewall::Outcome;
         let unchecked = match crosscom_launcher::firewall::ensure_launcher() {
-            Outcome::Present | Outcome::Added => None,
+            Outcome::Present | Outcome::Added | Outcome::Off(_) => None,
             Outcome::Declined => Some("Windows Firewall wasn't allowed to let the test in (the game checks it itself when you play)".to_owned()),
             Outcome::Failed(why) => Some(format!("the launcher couldn't be let through Windows Firewall ({why})")),
         };
@@ -924,6 +924,14 @@ pub struct Check {
 pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
     let firewall = if !cfg!(windows) {
         None
+    } else if let crosscom_launcher::firewall::Wall::Off(why) = crosscom_launcher::firewall::state() {
+        Some(Check {
+            label: "Firewall",
+            value: "Off".into(),
+            tone: "muted",
+            detail: format!("Windows Firewall is off ({why}): it doesn't stop other players reaching your game."),
+            action: "",
+        })
     } else if !crosscom_launcher::firewall::game_allowed(dir) {
         Some(Check {
             label: "Firewall",
@@ -1007,6 +1015,7 @@ pub fn allow_firewall(dir: &Path) -> String {
     use crosscom_launcher::firewall::Outcome;
     match crosscom_launcher::firewall::ensure(dir) {
         Outcome::Present | Outcome::Added => "The game is let through Windows Firewall.".into(),
+        Outcome::Off(why) => format!("Windows Firewall is off ({why}): it doesn't stop other players reaching your game."),
         Outcome::Declined => "Windows Firewall wasn't changed: Windows asks again the first time you play online.".into(),
         Outcome::Failed(why) => format!("Couldn't let the game through Windows Firewall: {why}"),
     }
@@ -1029,7 +1038,7 @@ pub fn launcher_firewall_would_ask() -> bool {
 fn firewall_note(outcome: crosscom_launcher::firewall::Outcome) -> String {
     use crosscom_launcher::firewall::Outcome;
     match outcome {
-        Outcome::Present | Outcome::Added => String::new(),
+        Outcome::Present | Outcome::Added | Outcome::Off(_) => String::new(),
         Outcome::Declined => " The game wasn't let through Windows Firewall: when Windows asks, the first time you play online, allow it.".into(),
         Outcome::Failed(why) => format!(" The game couldn't be let through Windows Firewall ({why}): when Windows asks, the first time you play online, allow it."),
     }
