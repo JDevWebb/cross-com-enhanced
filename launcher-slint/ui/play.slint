@@ -320,6 +320,7 @@ export component PlayScreen inherits Rectangle {
                         }
                         Text {
                             text: root.info.client == "update" ? "The client is brought up to date first"
+                                : root.info.client == "aside" ? "Cross-Com's client goes back in first"
                                 : (root.info.dx9 ? "DirectX 9" : "DirectX 11") + (root.info.skip-intro ? " · intro videos skipped" : "");
                             horizontal-alignment: center;
                             font-size: 12px;
@@ -381,9 +382,10 @@ export component PlayScreen inherits Rectangle {
                     }
                     StatusLine {
                         label: "Client";
-                        value: root.info.client == "yes" ? "Installed" : root.info.client == "update" ? "Update ready" : "Not installed";
-                        tone: root.info.client == "yes" ? "good" : root.info.client == "update" ? "warn" : "bad";
-                        detail: root.info.client == "update" ? "Installed when you press Play." : "";
+                        value: root.info.client == "yes" ? "Installed" : root.info.client == "update" ? "Update ready" : root.info.client == "aside" ? "Out for now" : "Not installed";
+                        tone: root.info.client == "yes" ? "good" : root.info.client == "update" || root.info.client == "aside" ? "warn" : "bad";
+                        detail: root.info.client == "update" ? "Installed when you press Play."
+                            : root.info.client == "aside" ? "Taken out to bring progress over from another server; put back when you press Play." : "";
                     }
                     for check in root.checks: StatusLine {
                         label: check.label;

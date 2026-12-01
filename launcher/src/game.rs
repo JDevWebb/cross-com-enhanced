@@ -275,6 +275,53 @@ pub fn use_other_service(game: &Path, client: &[File]) -> Result<bool, String> {
     restore(game).map(|()| true)
 }
 
+/// The DLLs the game had before Cross-Com's, when they're kept: put back by [`step_aside`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// Another online service's (see [`other_service`]).
+    OtherService,
+    /// The game's own: a service that plays with them (its own launcher, a redirect) works again.
+    GamesOwn,
+}
+
+/// Takes Cross-Com's client out of `game` for now, putting back the DLLs kept from before it
+/// (another service's, or the game's own), so the game plays the way it did before Cross-Com: to
+/// bring progress over from another server. Play puts Cross-Com's back (keeping these again).
+/// What was put back; `None` when nothing is kept (Cross-Com's client stays).
+pub fn step_aside(game: &Path, client: &[File]) -> Result<Option<Kept>, String> {
+    if !CLIENT_DLLS.iter().all(|d| original(game, d).is_file()) {
+        return Ok(None);
+    }
+    // Only when what's kept isn't Cross-Com's own (an old install kept over the originals).
+    let makers: Vec<Maker> = CLIENT_DLLS
+        .iter()
+        .filter_map(|d| std::fs::read(original(game, d)).ok().map(|b| maker(&b, client)))
+        .collect();
+    if makers.len() != CLIENT_DLLS.len() || makers.contains(&Maker::Ours) {
+        return Ok(None);
+    }
+    let kept = if makers.iter().any(|m| matches!(m, Maker::Other(_))) {
+        Kept::OtherService
+    } else {
+        Kept::GamesOwn
+    };
+    restore(game)?;
+    let note = "Cross-Com's client is out of the game for now, to bring progress over from another server. \
+                The Cross-Com launcher's Play puts it back.\n";
+    std::fs::write(game.join(ASIDE_MARKER), note).map_err(|e| format!("couldn't note that Cross-Com's client is out for now: {e}"))?;
+    Ok(Some(kept))
+}
+
+/// Left in the game's folder while Cross-Com's client is stepped aside ([`step_aside`]): the
+/// game is still set up for Cross-Com, and Play puts the client back ([`install`] takes it away).
+pub const ASIDE_MARKER: &str = "crosscom-client-aside.txt";
+
+/// Whether Cross-Com's client is stepped aside in `game` for now (see [`step_aside`]).
+#[must_use]
+pub fn stepped_aside(game: &Path) -> bool {
+    game.join(ASIDE_MARKER).is_file()
+}
+
 fn original(game: &Path, dll: &str) -> PathBuf {
     game.join(format!("{dll}{ORIGINAL_SUFFIX}"))
 }
@@ -291,6 +338,7 @@ pub fn install(game: &Path, client: &[File]) -> Result<(), String> {
         }
         replace(&current, bytes).map_err(|e| format!("couldn't install {dll}: {e} (is the game running?)"))?;
     }
+    let _ = std::fs::remove_file(game.join(ASIDE_MARKER));
     Ok(())
 }
 
@@ -344,20 +392,46 @@ mod tests {
 
     #[test]
     fn knows_another_services_dlls_from_the_games_own_and_ours() {
-        let game = game();
+        let dir = game();
         let ours: Vec<File> = vec![(CLIENT_DLLS[0], b"ours"), (CLIENT_DLLS[1], b"ours")];
-        assert!(other_service(game.path(), &ours).is_some(), "unknown DLLs");
-        assert_eq!(use_other_service(game.path(), &ours), Ok(false), "nothing kept to put back");
-        install(game.path(), &ours).unwrap();
-        assert!(other_service(game.path(), &ours).is_some(), "kept as the originals");
-        assert_eq!(use_other_service(game.path(), &ours), Ok(true));
-        assert_eq!(std::fs::read(game.path().join(CLIENT_DLLS[0])).unwrap(), b"ubisoft");
-        assert_eq!(installed(game.path(), &ours), Installed::No, "Play installs Cross-Com's again");
+        assert!(other_service(dir.path(), &ours).is_some(), "unknown DLLs");
+        assert_eq!(use_other_service(dir.path(), &ours), Ok(false), "nothing kept to put back");
+        install(dir.path(), &ours).unwrap();
+        assert!(other_service(dir.path(), &ours).is_some(), "kept as the originals");
+        assert_eq!(use_other_service(dir.path(), &ours), Ok(true));
+        assert_eq!(std::fs::read(dir.path().join(CLIENT_DLLS[0])).unwrap(), b"ubisoft");
+        assert_eq!(installed(dir.path(), &ours), Installed::No, "Play installs Cross-Com's again");
+
+        // Stepping aside: the game's own DLLs kept (a Steam copy, a service that redirects the
+        // game) are put back too; another service's are said as such; Cross-Com's never.
+        let steam = game();
+        let own = pe(Some(b"..Ubisoft Entertainment.."), b"loader");
+        for dll in CLIENT_DLLS {
+            std::fs::write(steam.path().join(dll), &own).unwrap();
+        }
+        assert_eq!(step_aside(steam.path(), &ours), Ok(None), "nothing kept yet");
+        install(steam.path(), &ours).unwrap();
+        assert_eq!(step_aside(steam.path(), &ours), Ok(Some(Kept::GamesOwn)));
+        assert_eq!(std::fs::read(steam.path().join(CLIENT_DLLS[0])).unwrap(), own, "the game's own back");
+        assert_eq!(installed(steam.path(), &ours), Installed::No);
+        assert!(stepped_aside(steam.path()), "noted: still set up for Cross-Com");
+        install(steam.path(), &ours).unwrap();
+        assert!(!stepped_aside(steam.path()), "back in");
+        assert_eq!(installed(steam.path(), &ours), Installed::Yes);
+        assert_eq!(std::fs::read(steam.path().join(format!("{}{ORIGINAL_SUFFIX}", CLIENT_DLLS[0]))).unwrap(), own, "kept again");
+        install(dir.path(), &ours).unwrap();
+        assert_eq!(step_aside(dir.path(), &ours), Ok(Some(Kept::OtherService)));
+        let kept_ours = game();
+        install(kept_ours.path(), &ours).unwrap();
+        for dll in CLIENT_DLLS {
+            std::fs::write(kept_ours.path().join(format!("{dll}{ORIGINAL_SUFFIX}")), b"..Cross-Com..").unwrap();
+        }
+        assert_eq!(step_aside(kept_ours.path(), &ours), Ok(None), "Cross-Com's own kept: left as is");
 
         // An older Cross-Com client, by its name in it.
-        std::fs::write(game.path().join(CLIENT_DLLS[0]), b"..Cross-Com..").unwrap();
-        std::fs::write(game.path().join(CLIENT_DLLS[1]), b"..Cross-Com..").unwrap();
-        assert_eq!(other_service(game.path(), &ours), None);
+        std::fs::write(dir.path().join(CLIENT_DLLS[0]), b"..Cross-Com..").unwrap();
+        std::fs::write(dir.path().join(CLIENT_DLLS[1]), b"..Cross-Com..").unwrap();
+        assert_eq!(other_service(dir.path(), &ours), None);
     }
 
     /// A PE file's bones: the header's offset, `PE\0\0`, a PE32 optional header, and a signature

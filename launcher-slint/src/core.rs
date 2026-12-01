@@ -102,6 +102,8 @@ pub enum ClientState {
     Yes,
     /// This launcher carries another version: installed when Play is pressed.
     Update,
+    /// Out for now, to bring progress over from another server: put back when Play is pressed.
+    Aside,
 }
 
 /// The fewest players a Quick Match starts with unless the player chooses otherwise (the game's own
@@ -692,8 +694,15 @@ impl Launcher {
         // Already running: it's looked at as it is (its files can't be changed under it).
         let said = if crosscom_launcher::progress::game_process().is_some() {
             "The game is running: have it in its main menu, signed in to the other server."
-        } else if game::use_other_service(&dir, &files)? {
-            "The game is set to play on the other online service for now (Play puts Cross-Com's client back). Start it the way you did there, sign in if it asks, and wait in its main menu."
+        } else if let Some(kept) = game::step_aside(&dir, &files)? {
+            match kept {
+                game::Kept::OtherService => {
+                    "The game is set to play on the other online service for now (Play puts Cross-Com's client back). Start it the way you did there, sign in if it asks, and wait in its main menu."
+                }
+                game::Kept::GamesOwn => {
+                    "Cross-Com's client is out of the game for now, so it plays the way it did before Cross-Com (Play puts it back). Start it the way you played on the other server (with its launcher, if it has one), sign in if it asks, and wait in its main menu."
+                }
+            }
         } else {
             "Start the game the way you play on the other server, sign in if it asks, and wait in its main menu."
         };
@@ -714,7 +723,7 @@ impl Launcher {
         let same = settings::client(&dir).server.is_some_and(|s| server::host(&s) == server::host(&target.server));
         (ours && same).then(|| {
             format!(
-                "The game is playing on {} itself, so there's nothing to bring over. Close it, and start it the way you played on the other server.",
+                "The game is playing on {} itself (Cross-Com's client is in it), so there's nothing to bring over. Close the game and press Bring my progress over… again: the launcher takes Cross-Com's client out for now. Then start the game the way you played on the other server, not with Play.",
                 target.server
             )
         })
@@ -866,6 +875,7 @@ fn client_state(dir: Option<&Path>) -> ClientState {
     match (dir, client::files()) {
         (None, _) => ClientState::NoGame,
         (Some(dir), Some(files)) => match game::installed(dir, &files) {
+            Installed::No if game::stepped_aside(dir) => ClientState::Aside,
             Installed::No => ClientState::No,
             Installed::Yes => ClientState::Yes,
             Installed::Other => ClientState::Update,

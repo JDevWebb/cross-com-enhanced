@@ -572,6 +572,24 @@ export component SettingsScreen inherits Rectangle {
 
                 // The game's profiles.
                 if root.section == "saves": VerticalLayout {
+                    // Progress from another server first: players coming from one look for it first.
+                    SettingRow {
+                        title: "Progress from another server";
+                        sub: root.import-other + "Played online on another server? Bring your Career characters and numbers into your account here, once: start the game for that server, wait in its main menu, and the launcher reads them from the game.";
+                        if root.import-step == "": Btn {
+                            text: "Bring my progress over…";
+                            enabled: !root.saves-busy && root.info.account != "";
+                            clicked => { root.import-begin(); }
+                        }
+                        if root.import-step == "watching": Btn { text: "Start the game"; clicked => { root.import-start-game(); } }
+                        if root.import-step == "watching" || root.import-step == "found": Btn { text: "Cancel"; clicked => { root.import-cancel(); } }
+                        if root.import-step == "found": Btn { text: "Bring it over"; kind: "primary"; clicked => { root.import-send(); } }
+                        if root.import-step == "sending": Btn { text: "Bring it over"; busy: true; enabled: false; }
+                    }
+                    if root.import-said != "": VerticalLayout {
+                        padding-top: 10px;
+                        Said { text: root.import-step == "watching" ? root.import-said + " Looking for your progress in the game…" : root.import-said; failed: root.import-failed; }
+                    }
                     VerticalLayout {
                         padding-top: 15px;
                         Text {
@@ -623,23 +641,6 @@ export component SettingsScreen inherits Rectangle {
                         Btn { text: "Open folder"; clicked => { root.saves-open(); } }
                     }
                     if root.saves-said != "": VerticalLayout { padding-top: 10px; Said { text: root.saves-said; failed: root.saves-failed; } }
-                    SettingRow {
-                        title: "Progress from another server";
-                        sub: root.import-other + "Played online on another server? Bring your Career characters and numbers into your account here, once: start the game for that server, wait in its main menu, and the launcher reads them from the game.";
-                        if root.import-step == "": Btn {
-                            text: "Bring my progress over…";
-                            enabled: !root.saves-busy && root.info.account != "";
-                            clicked => { root.import-begin(); }
-                        }
-                        if root.import-step == "watching": Btn { text: "Start the game"; clicked => { root.import-start-game(); } }
-                        if root.import-step == "watching" || root.import-step == "found": Btn { text: "Cancel"; clicked => { root.import-cancel(); } }
-                        if root.import-step == "found": Btn { text: "Bring it over"; kind: "primary"; clicked => { root.import-send(); } }
-                        if root.import-step == "sending": Btn { text: "Bring it over"; busy: true; enabled: false; }
-                    }
-                    if root.import-said != "": VerticalLayout {
-                        padding-top: 10px;
-                        Said { text: root.import-step == "watching" ? root.import-said + " Looking for your progress in the game…" : root.import-said; failed: root.import-failed; }
-                    }
                     if root.playing: VerticalLayout {
                         padding-top: 10px;
                         Text { text: "The game is running: close it to restore or switch profiles."; color: Theme.warn; font-size: Type.small; wrap: word-wrap; }

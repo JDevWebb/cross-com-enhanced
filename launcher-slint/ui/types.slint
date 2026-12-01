@@ -18,7 +18,8 @@ export struct DlcRow {
 export struct InfoView {
     // The game's folder, or "".
     game-dir: string,
-    // Cross-Com's client in the game: "none" (no game), "no", "yes" or "update".
+    // Cross-Com's client in the game: "none" (no game), "no", "yes", "update" or "aside" (out for now,
+    // for a progress import: Play puts it back).
     client: string,
     // Whether this launcher carries the client (a release build does).
     carries-client: bool,

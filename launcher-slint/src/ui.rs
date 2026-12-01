@@ -63,6 +63,7 @@ pub fn info_view(info: &core::Info) -> InfoView {
             ClientState::No => "no",
             ClientState::Yes => "yes",
             ClientState::Update => "update",
+            ClientState::Aside => "aside",
         }),
         carries_client: info.carries_client,
         server: s(info.server.as_deref().unwrap_or_default()),
