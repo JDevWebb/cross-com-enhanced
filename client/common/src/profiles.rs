@@ -319,19 +319,46 @@ fn rename(folder: &Path, account: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The deepest a copied folder goes below where the copy starts: a game profile is two levels
+/// deep, a backup of every profile four.
+const MAX_COPY_DEPTH: usize = 12;
+/// The most files one copy takes: every profile on a PC is a few dozen.
+const MAX_COPY_FILES: usize = 20_000;
+
 /// Copies the folder `from` to `to`, everything in it.
 ///
+/// Links (symbolic links, junctions) are skipped, not followed: a link back up the tree (a
+/// Documents folder linked into itself, a synced folder's placeholders) would otherwise copy
+/// forever. It goes folder by folder, not by recursion; folders more than [`MAX_COPY_DEPTH`]
+/// levels down are left out (no profile is that deep: only a copy of such a loop, made by an
+/// older client, is), and it stops past [`MAX_COPY_FILES`] files.
+///
 /// # Errors
-/// Reading or writing failed.
+/// Reading or writing failed, or the folder holds more files than any profiles folder.
 pub fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
-    fs::create_dir_all(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            copy_dir(&path, &to.join(entry.file_name()))?;
-        } else {
-            fs::copy(&path, to.join(entry.file_name()))?;
+    let mut pending = vec![(from.to_path_buf(), to.to_path_buf(), 0usize)];
+    let mut files = 0usize;
+    while let Some((from, to, depth)) = pending.pop() {
+        fs::create_dir_all(&to)?;
+        for entry in fs::read_dir(&from)? {
+            let entry = entry?;
+            // The entry's own type, links not followed (a junction is a link on Windows).
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                continue;
+            }
+            let target = to.join(entry.file_name());
+            if kind.is_dir() {
+                if depth < MAX_COPY_DEPTH {
+                    pending.push((entry.path(), target, depth + 1));
+                }
+            } else {
+                files += 1;
+                if files > MAX_COPY_FILES {
+                    return Err(io::Error::other(format!("{} holds more than {MAX_COPY_FILES} files", from.display())));
+                }
+                fs::copy(entry.path(), target)?;
+            }
         }
     }
     Ok(())
@@ -379,6 +406,39 @@ pub fn stamp() -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_copy_skips_links_and_stops_at_its_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("profiles");
+        fs::create_dir_all(from.join("Kozak").join("5505194")).unwrap();
+        fs::write(from.join("Kozak").join("5505194").join("profile.dat"), b"p").unwrap();
+        // A link back up the tree: followed, it would copy forever.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&from, from.join("Kozak").join("loop")).unwrap();
+        let to = dir.path().join("copy");
+        copy_dir(&from, &to).unwrap();
+        assert_eq!(fs::read(to.join("Kozak").join("5505194").join("profile.dat")).unwrap(), b"p");
+        assert!(!to.join("Kozak").join("loop").exists(), "the link isn't followed");
+
+        let deep = dir.path().join("deep");
+        let mut at = deep.clone();
+        for n in 0..=MAX_COPY_DEPTH {
+            at = at.join(n.to_string());
+        }
+        fs::create_dir_all(&at).unwrap();
+        fs::write(deep.join("top.dat"), b"t").unwrap();
+        fs::write(at.join("bottom.dat"), b"b").unwrap();
+        let copy = dir.path().join("deep copy");
+        copy_dir(&deep, &copy).unwrap();
+        assert!(copy.join("top.dat").is_file(), "the rest is copied");
+        let mut copied_bottom = copy.clone();
+        for n in 0..=MAX_COPY_DEPTH {
+            copied_bottom = copied_bottom.join(n.to_string());
+        }
+        assert!(!copied_bottom.join("bottom.dat").exists(), "deeper than a profiles folder: left out");
+    }
+
     use super::*;
 
     /// As the game writes it (the Surface's own, its name aside).

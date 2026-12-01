@@ -706,6 +706,7 @@ impl Launcher {
         } else {
             "Start the game the way you play on the other server, sign in if it asks, and wait in its main menu."
         };
+        crate::journal::note(&format!("Import: begun for {} on {server}: {said}", config.username));
         let target = ImportTarget {
             server,
             account: config.username,
@@ -771,10 +772,18 @@ impl Launcher {
         let found = crosscom_launcher::progress::backup(&target.server, &target.account, i64::try_from(now).unwrap_or(0), rows);
         let text = serde_json::to_string_pretty(&found).map_err(|e| e.to_string())?;
         std::fs::write(to.join(PROGRESS_FILE), text).map_err(|e| format!("Couldn't keep a copy of your progress in {}: {e}", to.display()))?;
+        crate::journal::note(&format!("Import: kept {} numbers in {}", rows.len(), to.display()));
         // The profiles too, where they're found; the rows are what matters, so not finding them
         // doesn't stop the import.
-        if let Ok(root) = self.profiles_root() {
-            let _ = copy_saves(&root, &self.dir().join(SAVES), &to);
+        match self.profiles_root() {
+            Ok(root) => {
+                crate::journal::note(&format!("Import: copying the profiles from {}", root.display()));
+                match copy_saves(&root, &self.dir().join(SAVES), &to) {
+                    Ok(()) => crate::journal::note("Import: profiles copied"),
+                    Err(e) => crate::journal::note(&format!("Import: profiles not copied (the import goes on): {e}")),
+                }
+            }
+            Err(e) => crate::journal::note(&format!("Import: no profiles to copy: {e}")),
         }
         Ok(to)
     }

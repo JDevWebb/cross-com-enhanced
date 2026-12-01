@@ -45,13 +45,20 @@ fn s(text: impl AsRef<str>) -> SharedString {
     SharedString::from(text.as_ref())
 }
 
+/// The stack a background job runs with: room to spare for copying folders and reading the
+/// game, where a thread's default (2 MiB) is all a deep copy would have.
+const JOB_STACK: usize = 16 * 1024 * 1024;
+
 /// Runs `job` on a thread of its own, then `done` with what it gave on the window's thread.
 fn background<T: Send + 'static>(w: &AppWindow, job: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&AppWindow, T) + Send + 'static) {
     let weak = w.as_weak();
-    std::thread::spawn(move || {
+    let spawned = std::thread::Builder::new().name("launcher-job".into()).stack_size(JOB_STACK).spawn(move || {
         let out = job();
         let _ = weak.upgrade_in_event_loop(move |w| done(&w, out));
     });
+    if let Err(e) = spawned {
+        crate::journal::note(&format!("Couldn't start a background job: {e}"));
+    }
 }
 
 /// The launcher's state as the screens show it.
@@ -955,6 +962,7 @@ fn import_watch(w: &AppWindow, l: &Arc<Launcher>, target: core::ImportTarget, ca
                     same = 0;
                 }
                 Some(Err(e)) => {
+                    crate::journal::note(&format!("Import: couldn't look at the game: {e}"));
                     tell("", format!("Couldn't look at the game: {e}"), true);
                     break;
                 }
@@ -963,7 +971,14 @@ fn import_watch(w: &AppWindow, l: &Arc<Launcher>, target: core::ImportTarget, ca
                     same = if !rows.is_empty() && rows.len() == last { same + 1 } else { 0 };
                     last = rows.len();
                     if same + 1 >= IMPORT_SAME && collected.player().is_some() {
+                        crate::journal::note(&format!(
+                            "Import: found {} numbers, {} Career character(s), in {} table(s)",
+                            rows.len(),
+                            collected.characters().len(),
+                            collected.tables
+                        ));
                         if let Some(refused) = l.import_refused(&target) {
+                            crate::journal::note(&format!("Import: refused: {refused}"));
                             tell("", refused, true);
                             break;
                         }
@@ -1007,10 +1022,19 @@ fn import_send(w: &AppWindow, l: &Arc<Launcher>) {
     };
     w.set_import_step(s("sending"));
     let l = l.clone();
+    crate::journal::note(&format!("Import: sending {} numbers to {} as {}", rows.len(), target.server, target.account));
     background(
         w,
-        move || l.import_send(&target, &rows),
+        // A panic here says so, rather than leaving Bring it over turning (and it's in the log).
+        move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l.import_send(&target, &rows)))
+                .unwrap_or_else(|_| Err("the launcher hit a bug bringing it over: nothing was sent. Its log (launcher.log, in its folder) says where".into()))
+        },
         |w, sent| {
+            match &sent {
+                Ok(said) => crate::journal::note(&format!("Import: {said}")),
+                Err(e) => crate::journal::note(&format!("Import: not brought over: {e}")),
+            }
             *importing() = None;
             match sent {
                 Ok(said) => import_show(w, "", said, false),
@@ -1216,6 +1240,7 @@ fn play(w: &AppWindow, l: &Arc<Launcher>) {
                     Some(dir) => crosscom_launcher::logs::wait_for_game(&dir, first),
                     None => first,
                 };
+                crate::journal::note(&format!("Play: the game ended (exit code {})", exit.map_or_else(|| "unknown".into(), |c| c.to_string())));
                 let _ = weak.upgrade_in_event_loop(move |w| {
                     // "The game is starting." no longer holds once it has ended.
                     w.set_play_said(s(""));
@@ -1230,6 +1255,10 @@ fn play(w: &AppWindow, l: &Arc<Launcher>) {
         },
         move |w, started| {
             w.set_starting(false);
+            match &started {
+                Ok(said) => crate::journal::note(&format!("Play: {said}")),
+                Err(e) => crate::journal::note(&format!("Play: didn't start: {e}")),
+            }
             match started {
                 Ok(said) => {
                     w.set_play_said(s(said));

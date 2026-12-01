@@ -6,6 +6,7 @@ slint::include_modules!();
 
 mod core;
 mod host;
+mod journal;
 mod shots;
 mod ui;
 mod update;
@@ -30,12 +31,17 @@ fn main() {
         let _ = std::fs::write(out, find_progress(seconds).to_string());
         return;
     }
+    // The launcher's own log, in its folder: a launcher that stops leaves a line saying where.
+    if let Some(dir) = core::Launcher::default_prefs_path().parent() {
+        journal::start(dir);
+    }
     // OpenGL where there's OpenGL 2 or later; Slint's software renderer where there isn't (a
     // virtual machine without its graphics driver), or with CROSSCOM_RENDERER=software.
     if std::env::var("CROSSCOM_RENDERER").as_deref() == Ok("software") && std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-software");
     }
     if let Err(e) = ui::run() {
+        journal::note(&format!("The window couldn't open: {e}"));
         let said = format!("The launcher couldn't open its window: {e}\n\nIf this is a virtual machine, turn on its 3D acceleration or install its graphics driver, or start the launcher with CROSSCOM_RENDERER=software.");
         #[cfg(windows)]
         rfd::MessageDialog::new()
