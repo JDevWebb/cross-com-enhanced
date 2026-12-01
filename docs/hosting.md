@@ -306,12 +306,13 @@ process list.
 
 Always on, on port 80 next to the online config. The launcher uses it; so can a website or a bot.
 
-`GET /api/info` gives the server's version, how many players are signed in to it, and the news
-(as the game shows it: the first 14 items, cut the same way; the date is today's for an item
-without one):
+`GET /api/info` gives the server's version, how many players are signed in to it and have played
+in the last 24 hours, the lobbies waiting for players, and the news (as the game shows it: the
+first 14 items, cut the same way; the date is today's for an item without one):
 
 ```json
-{"name": "Cross-Com Enhanced", "game": "ghost-recon-future-soldier", "version": "0.1.0", "players_online": 3, "news": [
+{"name": "Cross-Com Enhanced", "game": "ghost-recon-future-soldier", "version": "0.1.6", "players_online": 3, "players_today": 8,
+ "waiting": [{"kind": "Quick Match", "mode": "Conflict", "players": 1}], "news": [
   {"title": "Double XP weekend", "body": "All weekend, every ranked match.", "date": "2026-11-20", "shows": "multiplayer"}
 ], "udp_ports": [21030, 21031]}
 ```
@@ -319,7 +320,11 @@ without one):
 `game` says which game the server is for: the launcher and the overlay check it, and say so
 when an address reaches another game's server (on a machine that hosts both, see above).
 `shows` is `null`, `"multiplayer"`, `"campaign"` or `"guerrilla"`. A player counts from their
-sign-in until their game disconnects, or a minute after it stops answering. `udp_ports` are the
+sign-in until their game disconnects, or a minute after it stops answering. `waiting` lists the
+lobbies a Quick Match or squad match search would find (matchmade, with a public slot free),
+oldest first and at most 20: what kind, the mode when the lobby says it, and how many are in it,
+never who. The overlay tells players in the game's menus when one starts waiting, and the
+launcher shows it on Play. `udp_ports` are the
 sign-in ports, which clients' connection tests ask (see [Connection records](#connection-records)).
 A server whose `public_address` is a public one also gives it as `public_address`: a client
 that set the server up by an address on its own network (the host's own game, at `127.0.0.1`)
@@ -341,6 +346,11 @@ server, or was used already (each goes through once), `400` for a time more than
 Failed tries count with the game's own sign-in: after 10 in 15 minutes from one address, or for
 one identity, it answers `429`. Like sign-up, it goes over HTTPS when the server has it; through a
 trusted proxy, both answer `403` to a request that didn't come over HTTPS.
+
+`POST /api/signed-in` with `{"account": ..., "token": ...}` (the account's game token) answers
+`200 {"signed_in": true | false}`: whether that account's game is signed in now. The overlay asks
+before it says the game signed in. Only the token's own account is answered (`401` otherwise),
+over HTTPS only, as the router reports are.
 
 `POST /api/check-host` with `{"web_port": 8080, "udp_ports": [21030, 21031]}` checks a server
 hosted at the caller's own address from outside, as a host's launcher asks the community server
@@ -459,7 +469,9 @@ packets on. No setting is needed on the players' side; it works with any client.
   them at, and only so much a second. It reaches no one a direct connection couldn't.
 - **Its ports** must be open, or forwarded to the server, like the others. `relay_ports = "off"`
   turns it off; with fewer ports, fewer players are relayed at once. The log says when it starts
-  carrying two players (`Relaying ...`) and when it decides a pair needs it.
+  carrying two players (`Relaying ...`) and when it decides a pair needs it, and warns, at most
+  once a minute, when players needed a port while every one was in use (`Relay full: ...`): more
+  ports are the answer.
 
 ## Connection records
 
