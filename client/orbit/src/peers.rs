@@ -990,6 +990,11 @@ mod hooks {
             seen = now;
             if held && now != stage {
                 info!("{}", now.describe());
+                // Out of the menus into a Quick Match lobby of its own: the search found none.
+                let hosts_quick_match = matches!(now, crate::lobby::Stage::Lobby(l) if l.host && l.kind == crate::lobby::Kind::QuickMatch);
+                if stage == crate::lobby::Stage::Menus && hosts_quick_match {
+                    crate::overlay::hosting_after_a_search();
+                }
                 stage = now;
             }
             let events = {

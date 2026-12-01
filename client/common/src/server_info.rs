@@ -47,6 +47,9 @@ pub struct Waiting {
     pub kind: String,
     pub mode: Option<String>,
     pub players: u32,
+    /// The DLC packs a player needs to join it, by number (1 Arctic Strike, 3 Khyber Strike):
+    /// its host's and its mode's. None from a server that doesn't say.
+    pub packs: Vec<u8>,
 }
 
 impl Waiting {
@@ -57,6 +60,21 @@ impl Waiting {
             Some(mode) => format!("{} · {mode}", self.kind),
             None => self.kind.clone(),
         }
+    }
+
+    /// Why a player with the packs `installed` (their numbers, as `dlc::installed_numbers` gives
+    /// them) can't join it, or `None` if they can: `it needs Arctic Strike and Khyber Strike,
+    /// which you don't have`. The game refuses a lobby whose host has a pack it hasn't, whatever
+    /// the lobby plays, so Quick Match never finds such a lobby.
+    #[must_use]
+    pub fn out_of_reach(&self, installed: &str) -> Option<String> {
+        let missing: Vec<&str> = self
+            .packs
+            .iter()
+            .filter(|n| !installed.contains(&n.to_string()))
+            .filter_map(|n| crate::dlc::PACKS.get(usize::from(*n).checked_sub(1)?).map(|p| p.name))
+            .collect();
+        (!missing.is_empty()).then(|| format!("it needs {}, which you don't have", missing.join(" and ")))
     }
 }
 
@@ -180,8 +198,8 @@ pub enum Change {
     Unreachable,
     /// News items not there at the last check.
     NewNews(usize),
-    /// More lobbies wait for players than at the last check: the newest, described.
-    Waiting(String),
+    /// More lobbies wait for players than at the last check: the newest.
+    Waiting(Waiting),
 }
 
 /// Follows the checks, to say what changed.
@@ -216,7 +234,7 @@ impl Watch {
             // Oldest first: the last is the newest.
             if info.waiting.len() > self.waiting {
                 if let Some(newest) = info.waiting.last() {
-                    changes.push(Change::Waiting(newest.describe()));
+                    changes.push(Change::Waiting(newest.clone()));
                 }
             }
             self.waiting = info.waiting.len();
@@ -251,13 +269,40 @@ mod tests {
         assert_eq!(read.players_today, Some(3));
         assert_eq!(read.waiting[0].describe(), "Quick Match · Conflict");
         let mut watch = Watch::default();
+        let described = |changes: Vec<Change>| -> Vec<String> {
+            changes
+                .into_iter()
+                .map(|c| match c {
+                    Change::Waiting(w) => w.describe(),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        };
         assert_eq!(watch.update(&Ok(info(""))), vec![]);
-        assert_eq!(watch.update(&Ok(info(conflict))), vec![Change::Waiting("Quick Match · Conflict".into())]);
+        assert_eq!(described(watch.update(&Ok(info(conflict)))), ["Quick Match · Conflict"]);
         assert_eq!(watch.update(&Ok(info(conflict))), vec![], "the same one");
-        assert_eq!(watch.update(&Ok(info(&format!("{conflict},{squad}")))), vec![Change::Waiting("Squad match".into())]);
+        assert_eq!(described(watch.update(&Ok(info(&format!("{conflict},{squad}"))))), ["Squad match"]);
         assert_eq!(watch.update(&Ok(info(""))), vec![], "gone");
         let mut first = Watch::default();
-        assert_eq!(first.update(&Ok(info(conflict))), vec![Change::Waiting("Quick Match · Conflict".into())], "waiting already");
+        assert_eq!(described(first.update(&Ok(info(conflict)))), ["Quick Match · Conflict"], "waiting already");
+    }
+
+    #[test]
+    fn says_why_a_lobby_is_out_of_reach() {
+        let lobby = |packs: &str| -> Waiting { serde_json::from_str(&format!(r#"{{"kind":"Quick Match","mode":"Conflict","players":1{packs}}}"#)).unwrap() };
+        assert_eq!(lobby("").out_of_reach(""), None, "a server that doesn't say, or a lobby for anyone");
+        assert_eq!(lobby(r#","packs":[1,3]"#).out_of_reach("123"), None);
+        assert_eq!(lobby(r#","packs":[1,3]"#).out_of_reach("13"), None);
+        assert_eq!(
+            lobby(r#","packs":[1,3]"#).out_of_reach("").as_deref(),
+            Some("it needs Arctic Strike and Khyber Strike, which you don't have")
+        );
+        assert_eq!(
+            lobby(r#","packs":[1,3]"#).out_of_reach("12").as_deref(),
+            Some("it needs Khyber Strike, which you don't have")
+        );
+        assert_eq!(lobby(r#","packs":[1]"#).out_of_reach("3").as_deref(), Some("it needs Arctic Strike, which you don't have"));
+        assert_eq!(lobby(r#","packs":[9]"#).out_of_reach(""), None, "a pack this client doesn't know");
     }
 
     #[test]

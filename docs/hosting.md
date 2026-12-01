@@ -323,8 +323,11 @@ when an address reaches another game's server (on a machine that hosts both, see
 sign-in until their game disconnects, or a minute after it stops answering. `waiting` lists the
 lobbies a Quick Match or squad match search would find (matchmade, with a public slot free),
 oldest first and at most 20: what kind, the mode when the lobby says it, and how many are in it,
-never who. The overlay tells players in the game's menus when one starts waiting, and the
-launcher shows it on Play. `udp_ports` are the
+never who. A lobby a player needs DLC packs to join also has `packs`, their numbers (`[1, 3]`:
+Arctic Strike and Khyber Strike): its host's packs, since the game refuses a lobby whose host
+has a pack it hasn't, and its mode's (Stockade, Takeover). The overlay tells players in the
+game's menus when one starts waiting, or that one is waiting they can't join and which pack it
+needs, and the launcher shows it on Play. `udp_ports` are the
 sign-in ports, which clients' connection tests ask (see [Connection records](#connection-records)).
 A server whose `public_address` is a public one also gives it as `public_address`: a client
 that set the server up by an address on its own network (the host's own game, at `127.0.0.1`)

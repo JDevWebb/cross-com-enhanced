@@ -187,6 +187,10 @@ pub struct Waiting {
     #[serde(default)]
     pub mode: Option<String>,
     pub players: u32,
+    /// The DLC packs a player needs to join it, by number (1 Arctic Strike, 3 Khyber Strike):
+    /// its host's and its mode's. None from a server that doesn't say.
+    #[serde(default)]
+    pub packs: Vec<u8>,
 }
 
 impl Waiting {
@@ -196,6 +200,26 @@ impl Waiting {
         match self.mode.as_deref().filter(|m| !m.is_empty()) {
             Some(mode) => format!("{} · {mode}", self.kind),
             None => self.kind.clone(),
+        }
+    }
+
+    /// ` (needs Arctic Strike and Khyber Strike)`, or nothing for a lobby anyone can join: the
+    /// game refuses a lobby whose host has a DLC pack it hasn't.
+    #[must_use]
+    pub fn needs(&self) -> String {
+        let names: Vec<&str> = self
+            .packs
+            .iter()
+            .filter_map(|n| match n {
+                1 => Some("Arctic Strike"),
+                3 => Some("Khyber Strike"),
+                _ => None,
+            })
+            .collect();
+        if names.is_empty() {
+            String::new()
+        } else {
+            format!(" (needs {})", names.join(" and "))
         }
     }
 }
@@ -629,6 +653,9 @@ mod tests {
             serde_json::from_str(r#"{"version":"0.1.6","players_online":1,"players_today":4,"waiting":[{"kind":"Quick Match","mode":"Conflict","players":1}],"news":[]}"#).unwrap();
         assert_eq!(newer.players_today, Some(4));
         assert_eq!(newer.waiting[0].describe(), "Quick Match · Conflict");
+        assert_eq!(newer.waiting[0].needs(), "", "a lobby for anyone");
+        let lobby: Waiting = serde_json::from_str(r#"{"kind":"Quick Match","mode":"Conflict","players":1,"packs":[1,3]}"#).unwrap();
+        assert_eq!(lobby.needs(), " (needs Arctic Strike and Khyber Strike)");
         assert_eq!(info.news[0].shows, None);
         assert_eq!(info.news[1].shows.as_deref(), Some("multiplayer"));
     }

@@ -199,6 +199,42 @@ pub(crate) struct Toast {
     pub bad: bool,
 }
 
+/// The DLC packs installed, by their numbers (`dlc::installed_numbers`), looked for once.
+pub(crate) fn installed_packs() -> &'static str {
+    static INSTALLED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        crosscom_client_common::game_dir()
+            .map(|dir| crosscom_client_common::dlc::installed_numbers(&dir))
+            .unwrap_or_default()
+    })
+}
+
+/// What to tell a player whose Quick Match search found nothing while lobbies wait that their
+/// game can't join for its DLC packs (`waiting`: (the lobby, why it's out of reach)), or `None`
+/// when there's none.
+fn nothing_found(out_of_reach: &[(String, String)]) -> Option<String> {
+    let (what, why) = out_of_reach.first()?;
+    Some(match out_of_reach.len() {
+        1 => format!("Your search found no lobby, so you're hosting. One is waiting ({what}), but you can't join: {why}"),
+        n => format!("Your search found no lobby, so you're hosting. {n} are waiting, but you can't join them: the first ({what}) because {why}"),
+    })
+}
+
+/// The game began hosting a Quick Match lobby: its search found none to join. If lobbies are
+/// waiting that it can't join for its DLC packs (as the server last said), the player is told:
+/// the game itself says nothing, it just hosts.
+pub(crate) fn hosting_after_a_search() {
+    let waiting = STATUS
+        .lock()
+        .ok()
+        .and_then(|s| s.as_ref().and_then(|s| s.info.as_ref().map(|i| i.waiting.clone())))
+        .unwrap_or_default();
+    let out_of_reach: Vec<(String, String)> = waiting.iter().filter_map(|w| Some((w.describe(), w.out_of_reach(installed_packs())?))).collect();
+    if let Some(text) = nothing_found(&out_of_reach) {
+        toast(text, true);
+    }
+}
+
 fn toast(text: impl Into<String>, bad: bool) {
     let text = text.into();
     info!("Overlay toast: {text}");
@@ -359,12 +395,25 @@ fn poll(server: &str, username: &str, token: Option<&str>, wake: &mpsc::Receiver
                 Change::Unreachable => toast("Server unreachable", true),
                 Change::NewNews(1) => toast("1 new news", false),
                 Change::NewNews(n) => toast(format!("{n} new news"), false),
-                // Not for a player in a lobby or match already: their own lobby, as like as not.
-                Change::Waiting(what) if crate::lobby::stage() == crate::lobby::Stage::Menus => {
-                    info!("A lobby is waiting for players: {what}");
-                    toast(format!("A player is waiting: {what} (Multiplayer > Join Game)"), false);
+                Change::Waiting(lobby) => {
+                    let what = lobby.describe();
+                    let in_menus = crate::lobby::stage() == crate::lobby::Stage::Menus;
+                    match lobby.out_of_reach(installed_packs()) {
+                        // Why Quick Match won't find it: the game refuses a lobby whose host has
+                        // a DLC pack it hasn't. Said while hosting too: it's why nobody came.
+                        Some(why) if !matches!(crate::lobby::stage(), crate::lobby::Stage::Match { .. }) => {
+                            info!("A lobby is waiting for players, out of reach: {what}: {why}");
+                            toast(format!("A player is waiting ({what}), but you can't join: {why}"), true);
+                        }
+                        Some(_) => {}
+                        // Not for a player in a lobby or match already: their own lobby, as like as not.
+                        None if in_menus => {
+                            info!("A lobby is waiting for players: {what}");
+                            toast(format!("A player is waiting: {what} (Multiplayer > Join Game)"), false);
+                        }
+                        None => {}
+                    }
                 }
-                Change::Waiting(_) => {}
             }
         }
         match &result {
@@ -471,6 +520,18 @@ fn connection_toast(shown: Option<Reachable>, now: Reachable) -> Option<(String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn says_why_a_search_found_nothing() {
+        assert_eq!(nothing_found(&[]), None, "no lobby out of reach: nothing to say");
+        let one = [("Quick Match · Conflict".to_owned(), "it needs Arctic Strike, which you don't have".to_owned())];
+        assert_eq!(
+            nothing_found(&one).unwrap(),
+            "Your search found no lobby, so you're hosting. One is waiting (Quick Match · Conflict), but you can't join: it needs Arctic Strike, which you don't have"
+        );
+        let two = [one[0].clone(), one[0].clone()];
+        assert!(nothing_found(&two).unwrap().contains("2 are waiting"));
+    }
 
     #[test]
     fn says_when_the_connection_changes() {

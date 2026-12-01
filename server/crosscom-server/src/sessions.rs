@@ -119,6 +119,11 @@ pub struct Waiting {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<&'static str>,
     pub players: usize,
+    /// The DLC packs a player needs to join it, by number (1 Arctic Strike, 3 Khyber Strike):
+    /// its host's (the game refuses a lobby whose host has a pack it hasn't, and a search isn't
+    /// offered one) and its mode's. So a client can tell its player why a lobby isn't for them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub packs: Vec<u8>,
 }
 
 /// The most waiting lobbies `/api/info` lists.
@@ -149,10 +154,17 @@ impl Session {
             Some(SQUAD_MATCH) => "Squad match",
             _ => "Quick Match",
         };
+        let mode = self.attribute(crate::packs::MODE);
+        let host = self.attribute(PACKS).unwrap_or(0);
+        let needs = [
+            (1, host & 1 != 0 || mode == Some(crate::maps::mode::STOCKADE)),
+            (3, host & 2 != 0 || mode == Some(crate::maps::mode::TAKEOVER)),
+        ];
         Some(Waiting {
             kind,
-            mode: self.attribute(crate::packs::MODE).and_then(mode_name),
+            mode: mode.and_then(mode_name),
             players: self.participants.len(),
+            packs: needs.iter().filter(|(_, needed)| *needed).map(|&(pack, _)| pack).collect(),
         })
     }
 
@@ -1508,7 +1520,8 @@ mod tests {
             vec![Waiting {
                 kind: "Quick Match",
                 mode: Some("Conflict"),
-                players: 1
+                players: 1,
+                packs: vec![]
             }]
         );
         let mut custom = QUICK_MATCH;
@@ -1517,6 +1530,31 @@ mod tests {
         assert_eq!(sessions.waiting().len(), 1, "a custom match isn't offered to searches");
         let json = serde_json::to_string(&sessions.waiting()).unwrap();
         assert_eq!(json, r#"[{"kind":"Quick Match","mode":"Conflict","players":1}]"#, "no names");
+    }
+
+    #[test]
+    fn waiting_says_the_packs_a_lobby_needs() {
+        let sessions = Sessions::default();
+        let lobby = |host: u32, packs: u32, mode: u32| {
+            let mut properties = QUICK_MATCH.to_vec();
+            for p in &mut properties {
+                match p.0 {
+                    PACKS => p.1 = packs,
+                    116 => p.1 = mode,
+                    _ => {}
+                }
+            }
+            let key = sessions.create(host, 1, &properties).unwrap();
+            sessions.join(host, key).unwrap();
+            sessions.get(key).unwrap().waiting().unwrap().packs
+        };
+        assert_eq!(lobby(20, 0, 2), Vec::<u8>::new(), "a host without packs, Conflict: for anyone");
+        assert_eq!(lobby(21, 1, 2), vec![1], "its host has Arctic Strike");
+        assert_eq!(lobby(22, 3, 2), vec![1, 3]);
+        assert_eq!(lobby(23, 2, 6), vec![3], "Takeover is Khyber Strike's");
+        assert_eq!(lobby(24, 1, 1), vec![1], "Stockade is Arctic Strike's");
+        let json = serde_json::to_string(&sessions.waiting()).unwrap();
+        assert!(json.contains(r#""players":1,"packs":[1,3]}"#), "{json}");
     }
 
     #[test]

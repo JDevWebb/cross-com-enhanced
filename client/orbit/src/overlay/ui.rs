@@ -357,7 +357,14 @@ impl Overlay {
             let waiting = if info.waiting.is_empty() {
                 "No lobbies open".to_owned()
             } else {
-                info.waiting.iter().map(|w| format!("{} ({})", w.describe(), w.players)).collect::<Vec<_>>().join(", ")
+                info.waiting
+                    .iter()
+                    .map(|w| match w.out_of_reach(super::installed_packs()) {
+                        Some(why) => format!("{} ({}; {why})", w.describe(), w.players),
+                        None => format!("{} ({})", w.describe(), w.players),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
             self.row(ui, "Waiting", &waiting, if info.waiting.is_empty() { MUTED } else { GOOD });
         }

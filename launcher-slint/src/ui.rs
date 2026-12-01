@@ -145,7 +145,7 @@ pub fn server_detail(info: Option<&server::Info>) -> String {
             1 => String::new(),
             n => format!(" (+{} more)", n - 1),
         };
-        return format!("Waiting for players: {}{more} · {} online", lobby.describe(), i.players_online);
+        return format!("Waiting for players: {}{}{more} · {} online", lobby.describe(), lobby.needs(), i.players_online);
     }
     match i.players_online {
         0 => format!("Nobody online right now{today} · server {}", i.version),
@@ -1608,7 +1608,13 @@ mod tests {
             kind: "Quick Match".into(),
             mode: Some("Conflict".into()),
             players: 1,
+            packs: vec![],
         }];
         assert_eq!(server_detail(Some(&info)), "Waiting for players: Quick Match · Conflict · 2 online");
+        info.waiting[0].packs = vec![1, 3];
+        assert_eq!(
+            server_detail(Some(&info)),
+            "Waiting for players: Quick Match · Conflict (needs Arctic Strike and Khyber Strike) · 2 online"
+        );
     }
 }
