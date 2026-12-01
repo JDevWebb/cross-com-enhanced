@@ -141,27 +141,36 @@ mod hook {
         let listed: Vec<Ipv4Addr> = pointers.iter().map(|&p| unsafe { Ipv4Addr::new(*p, *p.add(1), *p.add(2), *p.add(3)) }).collect();
         let chosen = CHOSEN.get().copied().flatten();
         let towards = crosscom_client_net::portmap::local_ip_towards(SERVER.get().copied().unwrap_or(INTERNET));
-        let Some(i) = super::to_front(&listed, chosen, towards) else {
+        // This PC's own addresses only: any other name's answer doesn't hold the adapter.
+        let own = towards.is_some_and(|t| listed.contains(&t)) || chosen.is_some_and(|c| listed.contains(&c));
+        if !own {
             return;
-        };
-        // Only the pointers move: each still points to its own address, in ws2_32's buffer.
-        let moved = pointers.remove(i);
-        pointers.insert(0, moved);
-        for (k, p) in pointers.iter().enumerate() {
-            unsafe { *entry.h_addr_list.add(k) = *p };
         }
+        let moved = super::to_front(&listed, chosen, towards);
+        if let Some(i) = moved {
+            // Only the pointers move: each still points to its own address, in ws2_32's buffer.
+            let p = pointers.remove(i);
+            pointers.insert(0, p);
+            for (k, p) in pointers.iter().enumerate() {
+                unsafe { *entry.h_addr_list.add(k) = *p };
+            }
+        }
+        // Said once for each list Windows gives, moved or not: which address other players get
+        // is the first thing to know about a join that fails.
         let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *said != listed {
-            let why = if chosen == Some(listed[i]) {
-                "peer_address"
-            } else {
-                "the adapter that reaches the server"
-            };
-            info!(
-                "The game's own address: {} first ({why}); Windows listed {}",
-                listed[i],
-                listed.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(", ")
-            );
+            let all = listed.iter().map(Ipv4Addr::to_string).collect::<Vec<_>>().join(", ");
+            match moved {
+                Some(i) => {
+                    let why = if chosen == Some(listed[i]) {
+                        "peer_address"
+                    } else {
+                        "the adapter that reaches the server"
+                    };
+                    info!("The game's own address: {} first ({why}); Windows listed {all}", listed[i]);
+                }
+                None => info!("The game's own address: {} (first as Windows listed them: {all})", listed[0]),
+            }
             if chosen.is_some_and(|c| !listed.contains(&c)) {
                 warn!("peer_address isn't one of this PC's addresses; the adapter that reaches the server goes first instead");
             }

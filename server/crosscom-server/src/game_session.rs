@@ -123,6 +123,16 @@ fn joining(session: &sessions::Session, added: impl Iterator<Item = u32>) -> Vec
     added.filter(|&p| p != session.host && session.joined(p)).collect()
 }
 
+/// Station URLs for the log: their addresses and ports, in order, without parameters.
+fn urls_text(urls: &[StationURL]) -> String {
+    let shown: Vec<String> = urls.iter().map(|u| format!("{}:{}", u.address, u.port)).collect();
+    if shown.is_empty() {
+        "no address".to_owned()
+    } else {
+        shown.join(", ")
+    }
+}
+
 fn key(k: &GameSessionKey) -> sessions::Key {
     (k.type_id, k.session_id)
 }
@@ -184,11 +194,17 @@ impl GameSessions {
 
     /// `pid` leaves `k` on its own: its join's record ends only if it's in it (a player that never
     /// joined, or already left, has nothing to end).
-    fn leave(&self, logger: &Logger, pid: u32, k: sessions::Key) -> Result<(), Error> {
+    fn leave(&self, logger: &Logger, pid: u32, k: sessions::Key, how: &str) -> Result<(), Error> {
         if self.sessions.get(k).is_some_and(|s| s.has(pid)) {
             connections::ended(logger, pid, k, connections::End::Left);
         }
-        self.sessions.remove(k, &[pid]).map_err(error)
+        let left = self.sessions.remove(k, &[pid]).map_err(error);
+        let now = self
+            .sessions
+            .get(k)
+            .map_or_else(|| "it's ended".to_owned(), |s| format!("{} left in it", s.participants.len()));
+        info!(logger, "{pid:#x} {how} session {k:?} ({now})");
+        left
     }
 
     /// The session, if `pid` is in it: only members see who else is.
@@ -289,25 +305,34 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         _socket: &std::net::UdpSocket,
     ) -> Result<LeaveSessionResponse, Error> {
         let pid = player(ci)?;
-        self.leave(logger, pid, key(&request.game_session_key))?;
+        self.leave(logger, pid, key(&request.game_session_key), "left")?;
         Ok(LeaveSessionResponse)
     }
 
     fn get_session(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: GetSessionRequest,
         _client_registry: &ClientRegistry<CI>,
         _socket: &std::net::UdpSocket,
     ) -> Result<GetSessionResponse, Error> {
-        player(ci)?;
+        let pid = player(ci)?;
         let k = key(&request.game_session_key);
-        let session = self.sessions.get(k).ok_or(Error::AccessDenied)?;
-        Ok(GetSessionResponse {
-            search_result: self.result(Viewer::of(ci), (k, session)),
-        })
+        let Some(session) = self.sessions.get(k) else {
+            info!(logger, "{pid:#x} asked for session {k:?}: there's none");
+            return Err(Error::AccessDenied);
+        };
+        let (host, members) = (session.host, session.participants.len());
+        let result = self.result(Viewer::of(ci), (k, session));
+        // What a joining game is told of the host, just before it reaches for it.
+        info!(
+            logger,
+            "{pid:#x} asked for session {k:?}: host {host:#x}, {members} in it, the host at {}",
+            urls_text(&result.host_urls.0)
+        );
+        Ok(GetSessionResponse { search_result: result })
     }
 
     fn search_sessions(
@@ -341,6 +366,18 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         for (k, _) in &found {
             self.sessions.offer(*k, pid);
         }
+        info!(
+            logger,
+            "{pid:#x} searched (type {}, {:?}): found {}{}",
+            query.type_id,
+            properties(&query.parameters),
+            if found.is_empty() {
+                "none".to_owned()
+            } else {
+                format!("{:?}", found.iter().map(|(k, s)| (*k, s.host)).collect::<Vec<_>>())
+            },
+            if held > 0 { format!(", {held} held back") } else { String::new() }
+        );
         Ok(SearchSessionsResponse {
             search_results: QList(found.into_iter().map(|r| self.result(Viewer::of(ci), r)).collect()),
         })
@@ -485,7 +522,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
     /// The game joins the session itself next; accepting only answers the invitation.
     fn accept_invitation(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: AcceptInvitationRequest,
@@ -496,12 +533,17 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         let i = request.game_session_invitation;
         self.invitations.remove(key(&i.session_key), i.sender_pid, pid, std::time::Instant::now());
         self.sessions.answer(key(&i.session_key), pid, true);
+        let there = self
+            .sessions
+            .get(key(&i.session_key))
+            .map_or_else(|| "a session that's ended".to_owned(), |s| format!("host {:#x}, {} in it", s.host, s.participants.len()));
+        info!(logger, "{pid:#x} accepted {:#x}'s invitation into {:?} ({there})", i.sender_pid, key(&i.session_key));
         Ok(AcceptInvitationResponse)
     }
 
     fn decline_invitation(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: DeclineInvitationRequest,
@@ -512,6 +554,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         let i = request.game_session_invitation;
         self.invitations.remove(key(&i.session_key), i.sender_pid, pid, std::time::Instant::now());
         self.sessions.answer(key(&i.session_key), pid, false);
+        info!(logger, "{pid:#x} declined {:#x}'s invitation into {:?}", i.sender_pid, key(&i.session_key));
         Ok(DeclineInvitationResponse)
     }
 
@@ -542,10 +585,20 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
     ) -> Result<AddParticipantsResponse, Error> {
         let pid = player(ci)?;
         let k = key(&request.game_session_key);
+        let (public, private) = (&request.public_participant_ids.0, &request.private_participant_ids.0);
         if !self.sessions.is_host(pid, k) {
+            info!(
+                logger,
+                "{pid:#x} tried adding {public:x?} (public) {private:x?} (private) to {k:?}, which it doesn't host: refused"
+            );
             return Err(Error::AccessDenied);
         }
-        self.sessions.add(k, &request.public_participant_ids.0, &request.private_participant_ids.0).map_err(error)?;
+        if let Err(e) = self.sessions.add(k, public, private) {
+            info!(logger, "{pid:#x} couldn't add {public:x?} (public) {private:x?} (private) to {k:?}: {e:?}");
+            return Err(error(e));
+        }
+        let now = self.sessions.get(k).map_or(0, |s| s.participants.len());
+        info!(logger, "{pid:#x} added {public:x?} (public) {private:x?} (private) to {k:?} ({now} in it)");
         let added = request.public_participant_ids.0.iter().chain(&request.private_participant_ids.0).copied();
         for joining in self.sessions.get(k).map(|s| joining(&s, added)).unwrap_or_default() {
             connections::joined(logger, joining, k, pid);
@@ -581,6 +634,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
                 connections::ended(logger, out, k, how);
             }
         }
+        info!(logger, "{pid:#x} took {ids:x?} out of {k:?}{}", if only_self { " (itself)" } else { " (as host)" });
         // Players the host takes out may not join again on their own.
         if only_self {
             self.sessions.remove(k, ids).map_err(error)?;
@@ -676,7 +730,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         _socket: &std::net::UdpSocket,
     ) -> Result<AbandonSessionResponse, Error> {
         let pid = player(ci)?;
-        self.leave(logger, pid, key(&request.game_session_key))?;
+        self.leave(logger, pid, key(&request.game_session_key), "abandoned")?;
         Ok(AbandonSessionResponse)
     }
 

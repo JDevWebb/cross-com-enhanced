@@ -416,11 +416,14 @@ fn poll(server: &str, username: &str, token: Option<&str>, wake: &mpsc::Receiver
                     toast(format!("Cross-Com: signed in as {username}"), false);
                 }
                 // An older server, or not this account's token: nothing to say.
-                Ok(None) => sign_in_checks = 0,
+                Ok(None) => {
+                    sign_in_checks = 0;
+                    info!("The server can't say whether the game signed in (an older server, or another account's token): no sign-in toast");
+                }
+                Ok(Some(false)) | Err(_) if sign_in_checks == 0 => {
+                    info!("The server didn't have the game signed in as {username} within a minute: no sign-in toast");
+                }
                 Ok(Some(false)) | Err(_) => next = SIGN_IN_CHECK,
-            }
-            if sign_in_checks == 0 && !signed_in_shown {
-                info!("The server didn't have the game signed in as {username} (yet): no sign-in toast");
             }
         }
         match wake.recv_timeout(next) {
