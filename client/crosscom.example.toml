@@ -31,3 +31,9 @@ send_logs = true
 # runs (UPnP, PCP or NAT-PMP), so other players reach it directly, and tell the server about it
 # (true or false).
 port_forwarding = true
+
+# The address the game gives other players for itself, when this PC has several network adapters
+# (a VPN for LAN play, such as Radmin VPN or Hamachi, beside your network's). Left out, the game
+# gives the address of the adapter that reaches the server, which is what you want unless your
+# matches go over that VPN.
+# peer_address = "192.168.1.20"

@@ -53,6 +53,9 @@ pub struct Config {
     /// Ask the router to forward the game's peer-to-peer port while it runs (UPnP, PCP or
     /// NAT-PMP), so other players reach it directly (on unless set to false).
     pub port_forwarding: bool,
+    /// The address the game gives other players for itself, when this PC has several (a VPN's
+    /// adapter beside the network's). Unset: the address of the adapter that reaches the server.
+    pub peer_address: Option<std::net::Ipv4Addr>,
 }
 
 impl Default for Config {
@@ -70,6 +73,7 @@ impl Default for Config {
             overlay_key: DEFAULT_OVERLAY_KEY.to_owned(),
             send_logs: true,
             port_forwarding: true,
+            peer_address: None,
         }
     }
 }
@@ -250,6 +254,14 @@ mod tests {
         assert_eq!(config.username, "Kozak");
         assert_eq!(config.cd_key, "ABCD-EFGH-IJKL-MNOP");
         assert_eq!(config.log_level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn reads_the_peer_address() {
+        let config = Config::parse("peer_address = \"192.168.1.207\"").unwrap();
+        assert_eq!(config.peer_address, Some(std::net::Ipv4Addr::new(192, 168, 1, 207)));
+        assert!(Config::parse("peer_address = \"not an address\"").is_err());
+        assert_eq!(Config::default().peer_address, None);
     }
 
     #[test]

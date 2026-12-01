@@ -12,6 +12,8 @@ mod crash;
 #[cfg(windows)]
 mod dll;
 #[cfg(any(test, windows))]
+mod host_address;
+#[cfg(any(test, windows))]
 mod host_header;
 #[cfg(any(test, windows))]
 mod late_signin;
@@ -177,6 +179,10 @@ fn start() {
     #[cfg(target_arch = "x86")]
     crash::install();
     net::install();
+    host_address::install(
+        CONFIG.get().and_then(|c| c.server.as_deref()).filter(|s| !s.trim().is_empty()),
+        CONFIG.get().and_then(|c| c.peer_address),
+    );
     #[cfg(target_arch = "x86")]
     if let Some(server) = CONFIG.get().and_then(|c| c.server.as_deref()).filter(|s| !s.trim().is_empty()) {
         host_header::install(server);
