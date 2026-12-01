@@ -68,6 +68,8 @@ const BYTES_PER_SECOND: u32 = 4 * 1024 * 1024;
 const MAX_PACKET: usize = 65_507;
 /// How often a port tells what it didn't forward.
 const DROPS_EVERY: Duration = Duration::from_secs(10);
+/// How often the relay says players went without a port because every one was taken.
+const FULL_EVERY: Duration = Duration::from_secs(60);
 /// The most players one port takes packets from.
 const MAX_PEERS: usize = 32;
 
@@ -178,6 +180,10 @@ struct State {
     port_of: HashMap<u32, usize>,
     /// The player each address said hello from, and when.
     hellos: HashMap<SocketAddr, (u32, Instant)>,
+    /// Players who needed a port while every one was taken and in use, since the relay last
+    /// said so, and when it did.
+    turned_away: u32,
+    told_full: Option<Instant>,
 }
 
 impl State {
@@ -206,13 +212,17 @@ impl State {
         let i = match self.owners.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
-                let (i, _) = self
+                let i = self
                     .owners
                     .iter()
                     .enumerate()
                     .filter_map(|(i, o)| o.as_ref().map(|o| (i, o.used)))
                     .filter(|(_, used)| used.elapsed() > OWNER_IDLE)
-                    .min_by_key(|(_, used)| *used)?;
+                    .min_by_key(|(_, used)| *used);
+                let Some((i, _)) = i else {
+                    self.turned_away = self.turned_away.saturating_add(1);
+                    return None;
+                };
                 if let Some(old) = self.owners[i].take() {
                     self.port_of.remove(&old.pid);
                 }
@@ -335,6 +345,7 @@ pub struct Relay {
     state: Mutex<State>,
     /// The server's address when it isn't serving with a public one yet (tests).
     fallback: IpAddr,
+    logger: Logger,
 }
 
 impl Relay {
@@ -349,7 +360,11 @@ impl Relay {
             return None;
         }
         let mut state = self.lock();
-        let i = state.port_for(owner)?;
+        let Some(i) = state.port_for(owner) else {
+            drop(state);
+            self.tell_if_full();
+            return None;
+        };
         let entry = state.owners[i].as_mut()?;
         entry.used = Instant::now();
         entry.peers.retain(|_, p| p.heard.elapsed() < PEER_HOLDS);
@@ -383,6 +398,26 @@ impl Relay {
 
     fn gone(&self, pid: u32) {
         self.lock().gone(pid);
+    }
+
+    /// Says, at most every [`FULL_EVERY`], how many players needed a port while every one was
+    /// taken and in use: they weren't relayed, and their joins may fail. More ports
+    /// (`relay_ports`) are the answer.
+    fn tell_if_full(&self) {
+        let turned_away = {
+            let mut state = self.lock();
+            let due = state.told_full.is_none_or(|at| at.elapsed() >= FULL_EVERY);
+            if state.turned_away == 0 || !due {
+                return;
+            }
+            state.told_full = Some(Instant::now());
+            std::mem::take(&mut state.turned_away)
+        };
+        warn!(
+            self.logger,
+            "Relay full: {turned_away} player(s) needed a relay port while all {} were in use, and weren't relayed (more ports: relay_ports)",
+            self.ports.len()
+        );
     }
 
     /// `a` and `b` need the relay (see [`Relay::echo`]): told once, with `why`.
@@ -426,7 +461,11 @@ impl Relay {
         }
         let port = {
             let mut state = self.lock();
-            let i = state.port_for(pid)?;
+            let Some(i) = state.port_for(pid) else {
+                drop(state);
+                self.tell_if_full();
+                return None;
+            };
             if let Some(owner) = state.owners[i].as_mut() {
                 owner.used = Instant::now();
                 owner.seen = Some(seen);
@@ -512,10 +551,13 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
             port_of: HashMap::new(),
             failed: HashMap::new(),
             hellos: HashMap::new(),
+            turned_away: 0,
+            told_full: None,
         }),
         ports: opened.clone(),
         sockets,
         fallback: public,
+        logger: logger.new(slog::o!("service" => "relay")),
     });
     if RELAY.set(Arc::clone(&relay)).is_err() {
         return;
@@ -616,6 +658,8 @@ mod tests {
             port_of: HashMap::new(),
             failed: HashMap::new(),
             hellos: HashMap::new(),
+            turned_away: 0,
+            told_full: None,
         }
     }
 
@@ -773,7 +817,9 @@ mod tests {
         let b = s.port_for(2).unwrap();
         assert_ne!(a, b);
         assert_eq!(s.port_for(1), Some(a), "kept");
+        assert_eq!(s.turned_away, 0);
         assert_eq!(s.port_for(3), None, "all taken, none quiet long enough");
+        assert_eq!(s.turned_away, 1, "counted, for the warning");
         s.owners[b].as_mut().unwrap().used = Instant::now().checked_sub(OWNER_IDLE * 2).unwrap();
         assert_eq!(s.port_for(3), Some(b), "the quiet player's");
         assert!(!s.port_of.contains_key(&2));
