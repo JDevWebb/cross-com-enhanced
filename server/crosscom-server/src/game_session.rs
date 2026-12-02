@@ -51,8 +51,9 @@ fn gone(pid: u32) -> bool {
 /// new is sent to it.
 const OFFERED_WHILE_HEARD: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Whether `pid`'s game was heard from lately enough for its lobby to be offered.
-fn heard_lately(pid: u32) -> bool {
+/// Whether `pid`'s game was heard from lately enough for its lobby to be offered (to a search,
+/// and in `/api/info`'s waiting lobbies).
+pub(crate) fn heard_lately(pid: u32) -> bool {
     quazal::last_heard(pid).is_some_and(|t| t.elapsed() < OFFERED_WHILE_HEARD)
 }
 

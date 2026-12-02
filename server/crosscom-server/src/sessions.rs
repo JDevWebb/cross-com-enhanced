@@ -334,9 +334,16 @@ impl Sessions {
     }
 
     /// The lobbies other players can join from a search, oldest first (at most [`MAX_WAITING`]).
-    pub fn waiting(&self) -> Vec<Waiting> {
+    /// Only those whose host's game is still `heard` from: a host that closed its game without
+    /// a goodbye keeps its listing (for host migration), and a search isn't sent to it either.
+    pub fn waiting(&self, heard: impl Fn(u32) -> bool) -> Vec<Waiting> {
         let inner = self.lock();
-        let mut open: Vec<(u64, Waiting)> = inner.sessions.values().filter_map(|s| s.waiting().map(|w| (s.created, w))).collect();
+        let mut open: Vec<(u64, Waiting)> = inner
+            .sessions
+            .values()
+            .filter(|s| heard(s.host))
+            .filter_map(|s| s.waiting().map(|w| (s.created, w)))
+            .collect();
         open.sort_by_key(|(created, _)| *created);
         open.into_iter().take(MAX_WAITING).map(|(_, w)| w).collect()
     }
@@ -1511,12 +1518,12 @@ mod tests {
     #[test]
     fn waiting_lists_only_lobbies_a_search_can_join() {
         let sessions = Sessions::default();
-        assert!(sessions.waiting().is_empty());
+        assert!(sessions.waiting(|_| true).is_empty());
         sessions.create(11, 1, &[(7, 1), (3, 6), (4, 0), (102, 0), (100, 1)]).unwrap(); // a party
         let quick = sessions.create(10, 1, &QUICK_MATCH).unwrap();
         sessions.join(10, quick).unwrap();
         assert_eq!(
-            sessions.waiting(),
+            sessions.waiting(|_| true),
             vec![Waiting {
                 kind: "Quick Match",
                 mode: Some("Conflict"),
@@ -1527,9 +1534,11 @@ mod tests {
         let mut custom = QUICK_MATCH;
         custom[0] = (7, 1);
         sessions.create(12, 1, &custom).unwrap();
-        assert_eq!(sessions.waiting().len(), 1, "a custom match isn't offered to searches");
-        let json = serde_json::to_string(&sessions.waiting()).unwrap();
+        assert_eq!(sessions.waiting(|_| true).len(), 1, "a custom match isn't offered to searches");
+        let json = serde_json::to_string(&sessions.waiting(|_| true)).unwrap();
         assert_eq!(json, r#"[{"kind":"Quick Match","mode":"Conflict","players":1}]"#, "no names");
+        assert!(sessions.waiting(|host| host != 10).is_empty(), "its host's game is gone: not listed");
+        assert_eq!(sessions.waiting(|host| host == 10).len(), 1);
     }
 
     #[test]
@@ -1553,7 +1562,7 @@ mod tests {
         assert_eq!(lobby(22, 3, 2), vec![1, 3]);
         assert_eq!(lobby(23, 2, 6), vec![3], "Takeover is Khyber Strike's");
         assert_eq!(lobby(24, 1, 1), vec![1], "Stockade is Arctic Strike's");
-        let json = serde_json::to_string(&sessions.waiting()).unwrap();
+        let json = serde_json::to_string(&sessions.waiting(|_| true)).unwrap();
         assert!(json.contains(r#""players":1,"packs":[1,3]}"#), "{json}");
     }
 

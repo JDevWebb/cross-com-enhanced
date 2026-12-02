@@ -199,7 +199,7 @@ impl Api {
             version: env!("CROSSCOM_RELEASE"),
             players_online: self.online.count(),
             players_today: self.online.today(),
-            waiting: self.sessions.as_ref().map(|s| s.waiting()).unwrap_or_default(),
+            waiting: self.sessions.as_ref().map(|s| s.waiting(crate::game_session::heard_lately)).unwrap_or_default(),
             news: news::shown(&news::load(&self.news, logger), now),
             udp_ports: self.udp_ports.clone(),
             public_address: crate::here::public().map(|ip| ip.to_string()),

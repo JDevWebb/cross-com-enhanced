@@ -321,8 +321,8 @@ first 14 items, cut the same way; the date is today's for an item without one):
 when an address reaches another game's server (on a machine that hosts both, see above).
 `shows` is `null`, `"multiplayer"`, `"campaign"` or `"guerrilla"`. A player counts from their
 sign-in until their game disconnects, or a minute after it stops answering. `waiting` lists the
-lobbies a Quick Match or squad match search would find (matchmade, with a public slot free),
-oldest first and at most 20: what kind, the mode when the lobby says it, and how many are in it,
+lobbies a Quick Match or squad match search would find (matchmade, with a public slot free, and
+its host's game heard from in the last minute), oldest first and at most 20: what kind, the mode when the lobby says it, and how many are in it,
 never who. A lobby a player needs DLC packs to join also has `packs`, their numbers (`[1, 3]`:
 Arctic Strike and Khyber Strike): its host's packs, since the game refuses a lobby whose host
 has a pack it hasn't, and its mode's (Stockade, Takeover). The overlay tells players in the
