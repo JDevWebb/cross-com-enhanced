@@ -4,8 +4,10 @@
 # It carries the release key from scripts/verify-release.sh into the updater, so run it from a
 # checkout of the release you trust.
 #
-#   sudo deploy/linux/install-updater.sh [--release 0.1.9]
+#   sudo deploy/linux/install-updater.sh --config /etc/cross-com.toml [--release 0.1.9]
 #
+# The updater asks the server's /api/info to learn that the new release came up: --config names the
+# server's settings (for its http_port and listen_ip), or give the address with --health-url.
 # --release says which release runs now (it's read from `crosscom-server --version` if omitted);
 # the updater does nothing while it doesn't know. The other options are for tests: --root DIR puts
 # everything under DIR, --key FILE and --download-base URL point it at a test release,
@@ -13,15 +15,23 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root=""; key=""; base="https://github.com/JDevWebb/cross-com-enhanced/releases/download"
-health="http://127.0.0.1:8091/api/info"; wait=90; systemctl_bin="$(command -v systemctl || echo /bin/systemctl)"; systemd=1; release=""
+health=""; config=""; wait=90; systemctl_bin="$(command -v systemctl || echo /bin/systemctl)"; systemd=1; release=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) root="$2"; shift 2;; --key) key="$2"; shift 2;; --download-base) base="$2"; shift 2;;
-    --health-url) health="$2"; shift 2;; --health-wait) wait="$2"; shift 2;;
+    --health-url) health="$2"; shift 2;; --config) config="$2"; shift 2;; --health-wait) wait="$2"; shift 2;;
     --systemctl) systemctl_bin="$2"; shift 2;; --no-systemd) systemd=0; shift;; --release) release="$2"; shift 2;;
     *) echo "install-updater: unknown option $1" >&2; exit 2;;
   esac
 done
+if [ -z "$health" ]; then
+  [ -n "$config" ] && [ -r "$config" ] || { echo "install-updater: say how to ask the server it came up: --config FILE (its settings) or --health-url ADDRESS" >&2; exit 2; }
+  port="$(sed -n 's/^[[:space:]]*http_port[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*$/\1/p' "$config" | head -1)"
+  host="$(sed -n 's/^[[:space:]]*listen_ip[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' "$config" | head -1)"
+  case "$host" in ""|0.0.0.0) host=127.0.0.1;; esac
+  health="http://$host:${port:-80}/api/info"
+  echo "install-updater: the server is asked at $health"
+fi
 [ "$(id -u)" -eq 0 ] || [ -n "$root" ] || { echo "install-updater: run it as root" >&2; exit 1; }
 
 if [ -n "$key" ]; then pem="$(cat "$key")"

@@ -659,7 +659,7 @@ can't have it run anything but a release the key signed.
 1. Install the updater, from a checkout of the release you run (as root; the server is
    `/opt/cross-com/crosscom-server`, run by `cross-com.service`):
    ```sh
-   sudo deploy/linux/install-updater.sh
+   sudo deploy/linux/install-updater.sh --config /etc/cross-com.toml
    ```
 2. Set `auto_update = true` (`CROSSCOM_AUTO_UPDATE`), and `update_dir` to the server's own folder
    if that isn't where it runs from (`/var/lib/cross-com` there).

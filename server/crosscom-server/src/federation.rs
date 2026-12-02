@@ -66,8 +66,13 @@ pub fn url_ok(url: &str) -> bool {
         return !rest.is_empty() && !rest.contains('@');
     }
     let Some(rest) = url.strip_prefix("http://") else { return false };
-    let host = rest.split(['/', ':']).next().unwrap_or_default();
-    (!rest.contains('@') && matches!(host, "127.0.0.1" | "localhost")) || rest.starts_with("[::1]")
+    // The host is the whole authority up to its port: nothing before it (no user@) or after it.
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').map(|(h, port)| (if port.is_empty() || port.starts_with(':') { h } else { "" }, port)),
+        None => Some(authority.split_once(':').map_or((authority, ""), |(h, p)| (h, p))),
+    };
+    host.is_some_and(|(h, port)| matches!(h, "127.0.0.1" | "localhost" | "::1") && port.strip_prefix(':').unwrap_or(port).bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn agent() -> ureq::Agent {
@@ -213,7 +218,7 @@ impl Member {
             200 => {
                 self.trouble = None;
                 if let Some((version, rollback)) = told(&body) {
-                    self.told_to_update(logger, &version, rollback);
+                    self.told_to_update(logger, &version, rollback, players);
                 }
             }
             // It doesn't know this server (removed, or a new database): join again, if there's a token.
@@ -227,9 +232,14 @@ impl Member {
         }
     }
 
-    fn told_to_update(&mut self, logger: &Logger, version: &str, rollback: bool) {
+    fn told_to_update(&mut self, logger: &Logger, version: &str, rollback: bool, players: u32) {
         if !self.settings.auto_update {
             return self.problem(logger, format!("told to move to {version}, but auto_update is off"));
+        }
+        // The coordinator's count is up to 30 s old: a rollback goes at once, an update waits for
+        // nobody to be on the server now (the next report asks again).
+        if players > 0 && !rollback {
+            return;
         }
         if self.asked.as_ref().is_some_and(|(v, at)| v == version && at.elapsed() < ASK_AGAIN_AFTER) {
             return;
@@ -454,6 +464,8 @@ mod tests {
             "https://coordinator.example:8443",
             "http://127.0.0.1:8700",
             "http://localhost:8700",
+            "http://[::1]:8700",
+            "http://[::1]",
         ] {
             assert!(url_ok(ok), "{ok}");
         }
@@ -465,6 +477,9 @@ mod tests {
             "https://x.example/",
             "http://127.0.0.1.evil.example",
             "http://127.0.0.1@evil.example",
+            "http://[::1]@evil.example",
+            "http://[::1].evil.example",
+            "http://127.0.0.1:80@evil.example",
             "",
         ] {
             assert!(!url_ok(bad), "{bad}");

@@ -69,7 +69,7 @@ release 0.3.0 "$t/other.pem"; ask 0.3.0
 check "another key's signature is refused" '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.2.0 ]'
 
 release 0.3.1; echo tampered >>"$t/dl/v0.3.1/crosscom-server-linux-x86_64"; ask 0.3.1
-check "a download not matching SHA256SUMS is refused" '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.2.0 ]'
+check "a download not matching SHA256SUMS is refused" '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.2.0 ] && grep -q "doesn.t match SHA256SUMS" "$t/out"'
 
 release 0.4.0 "$t/key.pem" down; ask 0.4.0
 check "a release that doesn't answer is rolled back" '[ "$(state)" = rolled-back ] && [ "$(now_runs)" = 0.2.0 ]'
@@ -77,13 +77,35 @@ check "and the old program answers again"           'curl -s "http://127.0.0.1:$
 ask 0.4.0
 check "a failed release isn't tried again at once"  'grep -q "not trying again" "$t/out"'
 
-release 0.1.0; ask 0.1.0
-check "an older release is refused"      '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.2.0 ]'
+# A validly signed bundle served under another release's tag (the version is part of what's signed).
+release 0.5.0; cp -r "$t/dl/v0.5.0" "$t/dl/v0.5.1"; ask 0.5.1
+check "a signed release replayed under another version is refused" '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.2.0 ] && grep -q "isn.t signed by the release key for 0.5.1" "$t/out"'
 
-ask 0.1.9
-check "the kept copy can be put back"    '[ "$(state)" = ok ] && [ "$(now_runs)" = 0.1.9 ]'
+# Requests that aren't a plain release number are thrown away.
+for bad in "0.2.0-dev" "../../etc/x" "0.2" "0.5.0 && true" ""; do
+  printf '%s\n' "$bad" >"$req"; "$up" >/dev/null 2>&1
+  check "a malformed request ($bad) is dropped and changes nothing" '[ ! -e "$req" ] && [ "$(now_runs)" = 0.2.0 ]'
+done
+
+# Going back to a kept copy that doesn't answer: the newer program must be put back, and the
+# updater must say it failed (not that it rolled back).
+release 0.6.0; ask 0.6.0
+check "0.6.0 installs (the kept copy is 0.2.0)" '[ "$(state)" = ok ] && [ "$(now_runs)" = 0.6.0 ] && [ "$(cat "$t/root/opt/cross-com/previous/release")" = 0.2.0 ]'
+sed -i 's/SERVES=0.2.0/SERVES=down/' "$t/root/opt/cross-com/previous/crosscom-server"
+ask 0.2.0
+check "a rollback to a copy that doesn't answer is reported as failed" '[ "$(state)" = failed ]'
+check "and the newer program is back and answering" '[ "$(now_runs)" = 0.6.0 ] && curl -s "http://127.0.0.1:$port/api/info" | grep -q "\"version\":\"0.6.0\""'
+check "and the release record says what runs" '[ "$(cat "$t/root/opt/cross-com/release")" = 0.6.0 ]'
+
+release 0.1.0; ask 0.1.0
+check "an older release is refused"      '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.6.0 ]'
+
+# A healthy kept copy can be put back.
+sed -i 's/SERVES=down/SERVES=0.2.0/' "$t/root/opt/cross-com/previous/crosscom-server"; rm -f "$t/root/var/lib/cross-com-update/failed-0.2.0"
+ask 0.2.0
+check "the kept copy can be put back"    '[ "$(state)" = ok ] && [ "$(now_runs)" = 0.2.0 ]'
 
 ln -s /etc/passwd "$req"; "$up" >/dev/null 2>&1
-check "a request that's a link is removed" '[ ! -e "$req" ] && [ ! -L "$req" ] && [ "$(now_runs)" = 0.1.9 ]'
+check "a request that's a link is removed" '[ ! -e "$req" ] && [ ! -L "$req" ] && [ "$(now_runs)" = 0.2.0 ]'
 
 [ "$fail" -eq 0 ] && echo "updater-test: all passed" || { echo "updater-test: FAILED"; cat "$t/out"; exit 1; }

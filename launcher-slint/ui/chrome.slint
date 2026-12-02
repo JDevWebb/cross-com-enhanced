@@ -313,7 +313,7 @@ export component UpdateBar inherits Rectangle {
                 : root.playing ? "Launcher " + root.version + " is available: update once the game has closed."
                 : "Launcher " + root.version + " is available, with the client to match.";
         }
-        if root.state == "confirm": Btn { text: "Update and restart the server"; kind: "primary"; clicked => { root.confirm(); } }
+        if root.state == "confirm": Btn { text: "Update and restart the server"; kind: "primary"; enabled: !root.playing; clicked => { root.confirm(); } }
         if root.state == "confirm": Btn { text: "Not now"; kind: "ghost"; clicked => { root.cancel(); } }
         if root.state != "updating" && root.state != "confirm": Btn { text: "What's new"; kind: "ghost"; clicked => { root.notes(); } }
         if root.state != "updating" && root.state != "confirm": Btn {

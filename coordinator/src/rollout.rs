@@ -136,7 +136,13 @@ pub fn release_found(r: &mut Rollout, version: &str, now: i64) -> bool {
 }
 
 fn begin(r: &mut Rollout, version: &str, now: i64) {
-    r.previous = r.target.take();
+    // What a rollback goes back to is a release the servers ran: the one before this, but only if
+    // it got everywhere (or was itself a rollback's target); one that never did stays unnamed.
+    let ran = r.stage == Stage::Done || r.rollback;
+    let before = r.target.take();
+    if ran {
+        r.previous = before;
+    }
     r.target = Some(version.to_owned());
     r.stage = Stage::Rolling;
     r.stage_since = now;
@@ -147,8 +153,13 @@ fn begin(r: &mut Rollout, version: &str, now: i64) {
 /// The admin sets the target by hand (the same as a release found, even when it's pinned).
 pub fn set_target(r: &mut Rollout, version: &str, now: i64) -> Result<(), String> {
     let new = parse(version).ok_or_else(|| format!("{version:?} isn't a release number (such as 0.2.0)"))?;
-    if r.target.as_deref().and_then(parse).is_some_and(|t| new == t) {
-        return Err(format!("{version} is the target already"));
+    if let Some(t) = r.target.as_deref().and_then(parse) {
+        if new == t {
+            return Err(format!("{version} is the target already"));
+        }
+        if new < t {
+            return Err(format!("{version} is older than the target: servers don't go back by `release`, use `rollback`"));
+        }
     }
     begin(r, version, now);
     Ok(())
@@ -157,6 +168,9 @@ pub fn set_target(r: &mut Rollout, version: &str, now: i64) -> Result<(), String
 /// Puts every server back to the release before the target, at once: they go back to the copy their
 /// last update kept (14 days).
 pub fn roll_back(r: &mut Rollout, now: i64) -> Result<(), String> {
+    if r.rollback {
+        return Err("it's rolled back already: set the release you want with `release`".into());
+    }
     let previous = r.previous.clone().ok_or("there's no release before this one to go back to")?;
     let was = r.target.take();
     r.target = Some(previous);
@@ -164,7 +178,9 @@ pub fn roll_back(r: &mut Rollout, now: i64) -> Result<(), String> {
     r.stage = Stage::Rolling;
     r.stage_since = now;
     r.rollback = true;
-    r.note = "rolling back".into();
+    // The release we left is still the newest on GitHub: it mustn't start again by itself.
+    r.pinned = true;
+    r.note = "rolled back; new releases are pinned until `unpin`".into();
     Ok(())
 }
 
@@ -248,7 +264,11 @@ mod tests {
         assert!(!release_found(&mut r, "0.2.0", T0), "the same");
         assert!(!release_found(&mut r, "0.1.9", T0), "older");
         assert!(!release_found(&mut r, "0.3.0-dev", T0), "not a release");
+        r.stage = Stage::Done;
         assert!(release_found(&mut r, "0.2.1", T0));
+        assert_eq!(r.previous.as_deref(), Some("0.2.0"));
+        // A release that never got everywhere isn't what a rollback goes back to.
+        assert!(release_found(&mut r, "0.2.2", T0));
         assert_eq!(r.previous.as_deref(), Some("0.2.0"));
         r.pinned = true;
         assert!(!release_found(&mut r, "0.3.0", T0), "pinned");
@@ -319,9 +339,14 @@ mod tests {
     fn a_rollback_goes_to_the_release_before_at_once() {
         let mut r = started("0.2.0");
         assert!(roll_back(&mut r, T0).is_err(), "nothing before the first");
+        r.stage = Stage::Done;
         assert!(release_found(&mut r, "0.2.1", T0));
         roll_back(&mut r, T0 + 1).unwrap();
         assert_eq!((r.target.as_deref(), r.stage, r.rollback), (Some("0.2.0"), Stage::Rolling, true));
+        assert!(r.pinned, "the release it left must not start again by itself");
+        assert!(!release_found(&mut r, "0.2.1", T0 + 2), "GitHub's latest is still the bad one");
+        assert!(roll_back(&mut r, T0 + 2).is_err(), "twice is an error");
+        assert!(set_target(&mut r, "0.1.0", T0 + 2).is_err(), "an older release isn't set by hand");
         let busy = member("a", "0.2.1", 7);
         assert_eq!(update_for(&r, &busy, T0 + 2), Some("0.2.0".into()), "players or not");
         let mut done = busy.clone();

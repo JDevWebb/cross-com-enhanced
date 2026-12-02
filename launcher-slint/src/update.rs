@@ -93,18 +93,21 @@ pub fn now(w: &AppWindow, l: &std::sync::Arc<crate::core::Launcher>) {
         std::thread::spawn(move || {
             let said = confirm_text(l.host.status().players);
             let _ = weak.upgrade_in_event_loop(move |w| {
-                w.set_update_said(said.into());
-                w.set_update_state("confirm".into());
+                // Only if the bar still offers it (not dismissed, not already updating).
+                if w.get_update_state() == "offer" {
+                    w.set_update_said(said.into());
+                    w.set_update_state("confirm".into());
+                }
             });
         });
         return;
     }
-    install(w);
+    install(w, l);
 }
 
 /// The bar's "Update and restart the server".
-pub fn confirmed(w: &AppWindow) {
-    install(w);
+pub fn confirmed(w: &AppWindow, l: &std::sync::Arc<crate::core::Launcher>) {
+    install(w, l);
 }
 
 /// The bar's "Not now" on that question: the offer again.
@@ -112,7 +115,7 @@ pub fn cancelled(w: &AppWindow) {
     w.set_update_state("offer".into());
 }
 
-fn install(w: &AppWindow) {
+fn install(w: &AppWindow, l: &std::sync::Arc<crate::core::Launcher>) {
     if w.get_playing() {
         return;
     }
@@ -129,12 +132,17 @@ fn install(w: &AppWindow) {
     };
     w.set_update_state("updating".into());
     let weak = w.as_weak();
+    let l = l.clone();
     std::thread::spawn(move || {
         let result = update::update_self(&latest, core::RELEASE);
         state().updating = false;
         match result {
-            // The new launcher has started: this one goes.
-            Ok(()) => std::process::exit(0),
+            // The new launcher has started: this one goes, and its server with it (stopped here so
+            // its ports and router forwards are let go; exiting alone would leave it running).
+            Ok(()) => {
+                l.host.stop();
+                std::process::exit(0)
+            }
             Err(e) => {
                 let _ = weak.upgrade_in_event_loop(move |w| {
                     w.set_update_state("failed".into());

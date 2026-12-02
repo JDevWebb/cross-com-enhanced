@@ -2,13 +2,16 @@
 Description=Cross-Com server updater (root: checks a release against the release key, installs it)
 Documentation=https://github.com/JDevWebb/cross-com-enhanced
 
+# The server's user may ask as often as it likes: that mustn't stop the updater being started.
+StartLimitIntervalSec=0
+
 [Service]
 Type=oneshot
 ExecStart=/opt/cross-com/update.sh
-TimeoutStartSec=600
+TimeoutStartSec=1200
 # It may only write the program's folder, its records and the server's request.
 ProtectSystem=strict
-ReadWritePaths=/opt/cross-com /var/lib/cross-com /var/lib/cross-com-update /etc/cross-com
+ReadWritePaths=/opt/cross-com -/var/lib/cross-com /var/lib/cross-com-update /etc/cross-com
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
