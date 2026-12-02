@@ -644,11 +644,11 @@ pub const SETUP_FIREWALL: &str = "When you press Set up, Windows asks whether to
      when Windows asks. With No, Setup still finishes, but Windows asks again the first time you play online, which can \
      minimise the game.";
 const TEST_NOTICE: (&str, &str) = (
-    "Windows will ask for permission",
-    "The connection test has the server send a packet to the port your router forwards, and Windows Firewall has \
-     to let the launcher receive it. Next, Windows asks whether to let Windows PowerShell make changes to your PC: \
-     that's the launcher adding a firewall rule for itself, for incoming UDP only.\n\nClick Yes when Windows asks. \
-     With No, the test still runs, but it can't check your port forwarding.",
+    "The test's packet didn't come in",
+    "The connection test has the server send a packet to the port your router forwards, and it didn't reach the \
+     launcher: Windows Firewall may be stopping it. To test again with a rule, Windows asks whether to let Windows \
+     PowerShell make changes to your PC: that's the launcher adding a firewall rule for itself, for incoming UDP \
+     only.\n\nClick Yes when Windows asks. With No, the result stays as it is.",
 );
 
 const FIREWALL_NOTICE: (&str, &str) = (
@@ -1062,7 +1062,7 @@ fn show_logs(w: &AppWindow, l: &Launcher) {
 }
 
 /// The connection test's result, in Settings.
-pub fn show_connection(w: &AppWindow, result: &Result<check::Report, String>) {
+pub fn show_connection(w: &AppWindow, result: &Result<check::Report, String>, last_game: &[String]) {
     let (summary, tone, details) = match result {
         Ok(report) => (
             report.summary(),
@@ -1071,7 +1071,7 @@ pub fn show_connection(w: &AppWindow, result: &Result<check::Report, String>) {
                 check::Verdict::Moderate => "warn",
                 check::Verdict::Strict | check::Verdict::Blocked => "bad",
             },
-            report.details(),
+            report.details().into_iter().chain(last_game.iter().cloned()).collect(),
         ),
         Err(e) => (e.clone(), "bad", Vec::new()),
     };
@@ -1080,22 +1080,16 @@ pub fn show_connection(w: &AppWindow, result: &Result<check::Report, String>) {
     w.set_conn_details(ModelRc::new(VecModel::from(details.into_iter().map(s).collect::<Vec<_>>())));
 }
 
-/// The connection test, after the notice when Windows will ask for permission.
+/// The connection test. It runs without a firewall rule for the launcher; when its packet didn't
+/// come in, Windows Firewall may be why, and the notice before Windows' prompt follows
+/// (`test_connection_now` again, with the rule).
 fn test_connection(w: &AppWindow, l: &Arc<Launcher>) {
-    w.set_conn_testing(true);
-    let l = l.clone();
-    background(w, core::launcher_firewall_would_ask, move |w, asks| {
-        if asks {
-            w.set_conn_testing(false);
-            notice(w, TEST_NOTICE, "test");
-        } else {
-            test_connection_now(w, &l);
-        }
-    });
+    test_connection_now(w, l, false);
 }
 
-/// Runs the connection test, off the window's thread.
-fn test_connection_now(w: &AppWindow, l: &Arc<Launcher>) {
+/// Runs the connection test, off the window's thread, with the launcher's firewall rule asked for
+/// when `allow_launcher`.
+fn test_connection_now(w: &AppWindow, l: &Arc<Launcher>, allow_launcher: bool) {
     w.set_conn_testing(true);
     w.set_conn_summary(s("Testing…"));
     w.set_conn_tone(s("warn"));
@@ -1103,10 +1097,20 @@ fn test_connection_now(w: &AppWindow, l: &Arc<Launcher>) {
     let worker = l.clone();
     background(
         w,
-        move || worker.test_connection(),
-        move |w, result| {
+        move || {
+            let result = worker.test_connection(allow_launcher);
+            let ask = !allow_launcher && result.as_ref().is_ok_and(|t| core::test_needs_firewall(&t.report));
+            (result, ask)
+        },
+        move |w, (result, ask)| {
             w.set_conn_testing(false);
-            show_connection(w, &result);
+            match result {
+                Ok(test) => show_connection(w, &Ok(test.report), test.last_game.as_slice()),
+                Err(e) => show_connection(w, &Err(e), &[]),
+            }
+            if ask {
+                notice(w, TEST_NOTICE, "test");
+            }
         },
     );
 }
@@ -1423,7 +1427,7 @@ fn wire(w: &AppWindow, l: &Arc<Launcher>) {
             let Some(w) = weak.upgrade() else { return };
             close_notice(&w);
             match then.as_str() {
-                "test" => test_connection_now(&w, &l),
+                "test" => test_connection_now(&w, &l, true),
                 "firewall" => allow_firewall_now(&w, &l),
                 "host" => host_start_now(&w, &l),
                 _ => {}

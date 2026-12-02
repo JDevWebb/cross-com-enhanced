@@ -5,9 +5,12 @@
 //! - **How the router maps ports:** both echoes from one socket. The same public port for both
 //!   is a router other players can punch through to (consistent); a port per destination is a
 //!   symmetric NAT, which they mostly can't.
-//! - **Port forwarding:** the router asked to forward a fresh socket's port (UPnP, PCP or
-//!   NAT-PMP, `portmap`), and the server asked to send a packet to it (`api::reach`). The socket
-//!   has sent nothing, so only the forward can let that packet in.
+//! - **Port forwarding:** the router asked to forward the port of a socket that's sent nothing
+//!   (UPnP, PCP or NAT-PMP, `portmap`), and the server asked to send a packet to it
+//!   (`api::reach`), so only the forward can let that packet in. The socket is on the game's own
+//!   peer-to-peer port when it's free (so the router and the network are tested on the port the
+//!   game uses), else on another. Windows Firewall's rules are for programs, not ports: this
+//!   says the launcher is let in, not the game (the game's own check says that, `keep`).
 //!
 //! The launcher runs it from Settings; the client runs its parts in the game (`keep`).
 
@@ -24,6 +27,7 @@ use crosscom_client_common::server_info;
 
 use crate::api;
 use crate::echo;
+use crate::keep::GAME_PEER_PORT;
 use crate::portmap;
 
 const ECHO_WAIT: Duration = Duration::from_secs(3);
@@ -60,6 +64,15 @@ pub struct Router {
     pub public: SocketAddrV4,
 }
 
+/// Which port the forward was tested on, when it was tested on one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Port {
+    /// The game's own peer-to-peer port.
+    Game(u16),
+    /// Something holds the game's port (the game itself, running), so another was used.
+    Busy,
+}
+
 /// What the test found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
@@ -75,6 +88,8 @@ pub struct Report {
     pub unchecked: Option<String>,
     /// Why the server couldn't be tested, if it couldn't.
     pub problem: Option<String>,
+    /// The port the forward was asked for, when it was asked.
+    pub port: Option<Port>,
 }
 
 /// The test's verdict, best first.
@@ -129,18 +144,27 @@ impl Report {
             Nat::Symmetric => "Your router: changes the port for each player (a strict NAT).".into(),
             Nat::Unknown => "Your router: couldn't tell how it handles ports.".into(),
         });
+        let on = match self.port {
+            Some(Port::Game(port)) => format!(", on the game's port {port}"),
+            _ => String::new(),
+        };
         match (&self.router, self.forward_works) {
-            (Ok(r), Some(true)) => lines.push(format!("Port forwarding: works ({}).", r.how)),
+            (Ok(r), Some(true)) => lines.push(format!("Port forwarding: works ({}{on}).", r.how)),
             (Ok(r), Some(false)) => lines.push(format!(
-                "Port forwarding: the router agreed ({}), but nothing came in through it. Windows Firewall may not be letting the launcher in, or another router may be in front of it.",
+                "Port forwarding: the router agreed ({}{on}), but nothing came in through it. Windows Firewall may not be letting the launcher in, or another router may be in front of it.",
                 r.how
             )),
             (Ok(r), None) => lines.push(format!(
-                "Port forwarding: the router agreed ({}), but it wasn't checked: {}.",
+                "Port forwarding: the router agreed ({}{on}), but it wasn't checked: {}.",
                 r.how,
                 self.unchecked.as_deref().unwrap_or("the server couldn't be asked to send to it")
             )),
             (Err(e), _) => lines.push(format!("Port forwarding: not available ({}).", short(e))),
+        }
+        if self.port == Some(Port::Busy) {
+            lines.push(format!(
+                "The game is running and holds its own port ({GAME_PEER_PORT}), so this test used another; the game checks its own port while it runs (Last game, on Play)."
+            ));
         }
         if let (Some(seen), Ok(r)) = (self.seen, &self.router) {
             if seen.ip() != r.public.ip() {
@@ -216,22 +240,33 @@ pub fn mapping(ports: &[SocketAddr]) -> (Option<SocketAddrV4>, Nat) {
 /// Asks the router to forward a fresh socket's port, and the server to send to it: the forward,
 /// and whether the server's packet came in through it. The forward is taken away after.
 pub fn forwarding(server: &str, local: Option<Ipv4Addr>) -> (Result<Router, String>, Option<bool>) {
-    forwarding_checked(server, local, true)
+    let (router, works, _) = forwarding_checked(server, local, true, false);
+    (router, works)
 }
 
 /// As [`forwarding`], asking the server to send to the forward only when `check` (this program
-/// can receive what it sends).
-fn forwarding_checked(server: &str, local: Option<Ipv4Addr>, check: bool) -> (Result<Router, String>, Option<bool>) {
-    let socket = match UdpSocket::bind((local.unwrap_or(Ipv4Addr::UNSPECIFIED), 0)) {
+/// can receive what it sends), on the game's port when `game_port` and it's free (else on
+/// another, which the third answer says: `None` when the game's port wasn't asked for).
+///
+/// Nothing is sent from the socket first (not even the address echo): a router that lets the
+/// server's address in once a packet has gone to it would let the test's packet in without any
+/// forward. So the router is asked for the game's own port as it is, not for the one it would give
+/// the socket: if another PC holds it, a router refuses (or gives another port, which the
+/// forward's answer names and the server is asked to send to).
+fn forwarding_checked(server: &str, local: Option<Ipv4Addr>, check: bool, game_port: bool) -> (Result<Router, String>, Option<bool>, Option<Port>) {
+    let ip = local.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let on_game_port = if game_port { UdpSocket::bind((ip, GAME_PEER_PORT)).ok() } else { None };
+    let port = game_port.then(|| if on_game_port.is_some() { Port::Game(GAME_PEER_PORT) } else { Port::Busy });
+    let socket = match on_game_port.map_or_else(|| UdpSocket::bind((ip, 0)), Ok) {
         Ok(s) => s,
-        Err(e) => return (Err(e.to_string()), None),
+        Err(e) => return (Err(e.to_string()), None, port),
     };
     let Ok(SocketAddr::V4(bound)) = socket.local_addr() else {
-        return (Err("no local port".into()), None);
+        return (Err("no local port".into()), None, port);
     };
     let mapping = match portmap::map(bound.port(), local, TEST_LEASE, "Cross-Com connection test") {
         Ok(m) => m,
-        Err(e) => return (Err(e), None),
+        Err(e) => return (Err(e), None, port),
     };
     let router = Router {
         how: mapping.how,
@@ -239,7 +274,7 @@ fn forwarding_checked(server: &str, local: Option<Ipv4Addr>, check: bool) -> (Re
     };
     if !check {
         mapping.remove();
-        return (Ok(router), None);
+        return (Ok(router), None, port);
     }
     let nonce = format!("{:016x}", u64::from_le_bytes(echo::nonce()));
     let works = match api::reach(server, router.public.port(), &nonce) {
@@ -250,7 +285,7 @@ fn forwarding_checked(server: &str, local: Option<Ipv4Addr>, check: bool) -> (Re
         }
     };
     mapping.remove();
-    (Ok(router), works)
+    (Ok(router), works, port)
 }
 
 /// Whether the server's packet for `nonce` arrives at `socket` within [`REACH_WAIT`].
@@ -304,6 +339,7 @@ pub fn run_with(server: &str, unchecked: Option<String>) -> Report {
                 forward_works: None,
                 unchecked: None,
                 problem: Some(e),
+                port: None,
             }
         }
     };
@@ -316,10 +352,11 @@ pub fn run_with(server: &str, unchecked: Option<String>) -> Report {
             forward_works: None,
             unchecked: None,
             problem: Some(why),
+            port: None,
         };
     }
     let (seen, nat) = mapping(&ports);
-    let (router, forward_works) = forwarding_checked(server, None, unchecked.is_none());
+    let (router, forward_works, port) = forwarding_checked(server, None, unchecked.is_none(), true);
     Report {
         seen,
         nat,
@@ -327,6 +364,7 @@ pub fn run_with(server: &str, unchecked: Option<String>) -> Report {
         forward_works,
         unchecked,
         problem: None,
+        port,
     }
 }
 
@@ -345,6 +383,7 @@ mod tests {
             forward_works,
             unchecked: None,
             problem: None,
+            port: None,
         }
     }
 
@@ -388,6 +427,58 @@ mod tests {
         assert!(r.details().iter().any(|l| l.contains("wasn't checked: Windows Firewall")), "{:?}", r.details());
         let r = report(Nat::Consistent, Some(false));
         assert!(r.details().iter().any(|l| l.contains("nothing came in")));
+    }
+
+    #[test]
+    fn says_which_port_the_forward_was_asked_for() {
+        let game = Report {
+            port: Some(Port::Game(GAME_PEER_PORT)),
+            ..report(Nat::Consistent, Some(true))
+        };
+        assert!(game.details().iter().any(|l| l.contains("works (UPnP, on the game's port 2346)")), "{:?}", game.details());
+        let busy = Report {
+            port: Some(Port::Busy),
+            ..report(Nat::Consistent, Some(true))
+        };
+        let details = busy.details();
+        assert!(details.iter().any(|l| l.contains("Port forwarding: works (UPnP).")), "{details:?}");
+        assert!(details.iter().any(|l| l.contains("holds its own port (2346)")), "{details:?}");
+        assert!(!report(Nat::Consistent, Some(true)).details().iter().any(|l| l.contains("game's port")));
+    }
+
+    /// The whole test over a real router and server, once with the game's port free and once with
+    /// it held: `CROSSCOM_LIVE_SERVER=play.example.org cargo test -p crosscom-client-net
+    /// live_connection -- --ignored --nocapture` (on a network with a router that forwards).
+    /// The router's forward is taken away again after each.
+    #[test]
+    #[ignore = "needs a router and a server on the internet"]
+    fn live_connection() {
+        let server = std::env::var("CROSSCOM_LIVE_SERVER").expect("CROSSCOM_LIVE_SERVER names the server");
+        let free = run(&server);
+        println!("game's port free: {free:#?}\n{}", free.details().join("\n"));
+        assert_eq!(free.port, Some(Port::Game(GAME_PEER_PORT)));
+        let held = UdpSocket::bind(("0.0.0.0", GAME_PEER_PORT)).expect("the game's port is free here");
+        let busy = run(&server);
+        println!("game's port held: {busy:#?}\n{}", busy.details().join("\n"));
+        assert_eq!(busy.port, Some(Port::Busy));
+        drop(held);
+    }
+
+    /// The receiving half of the test, with no router: this program's socket on the game's port,
+    /// the server asked to send to it, and the packet taken as the test takes it. Run it on a host
+    /// that's reached at its own public address (a VPS, with `CROSSCOM_LIVE_SERVER` naming the
+    /// server): `cargo test -p crosscom-client-net live_reach -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs a host with a public address, and a server on the internet"]
+    fn live_reach() {
+        let server = std::env::var("CROSSCOM_LIVE_SERVER").expect("CROSSCOM_LIVE_SERVER names the server");
+        let socket = UdpSocket::bind(("0.0.0.0", GAME_PEER_PORT)).expect("the game's port is free here");
+        let nonce = format!("{:016x}", u64::from_le_bytes(echo::nonce()));
+        let seen = api::reach(&server, GAME_PEER_PORT, &nonce).expect("the server sends to this host");
+        println!("the server sees this host at {seen:?}");
+        assert!(came_in(&socket, &nonce), "the server's packet didn't come in on the game's port");
+        let nonce = format!("{:016x}", u64::from_le_bytes(echo::nonce()));
+        assert!(!came_in(&socket, &nonce), "a packet for another nonce isn't this test's");
     }
 
     #[test]

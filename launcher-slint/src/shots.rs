@@ -190,8 +190,9 @@ fn settings(w: &AppWindow) {
         forward_works: Some(true),
         unchecked: None,
         problem: None,
+        port: Some(check::Port::Game(2346)),
     };
-    ui::show_connection(w, &Ok(report));
+    ui::show_connection(w, &Ok(report), &["Your last game: Open · 10 min ago. Any player can join the matches you host.".to_owned()]);
     let status = core::LogsStatus {
         last: Some(("20261115-123456-ab12cd".into(), 1_794_746_096)),
         said: None,

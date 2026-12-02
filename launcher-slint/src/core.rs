@@ -349,18 +349,31 @@ impl Launcher {
 
     /// The connection test against the server set up (`crosscom_client_net::check`): how well
     /// other players can reach this PC's game. Takes a few seconds.
-    pub fn test_connection(&self) -> Result<crosscom_client_net::check::Report, String> {
+    ///
+    /// The test's packet comes in to the launcher, and a launcher Windows Firewall blocks gets
+    /// none. It's first run without adding a rule: a packet that came in shows there's nothing
+    /// to add, and a rule is asked for only when it didn't (`test_needs_firewall`), with
+    /// `allow_launcher` for the run after. That says the launcher is let in, not the game (rules
+    /// are for programs): the game's own check, from its last game, is given beside it.
+    pub fn test_connection(&self, allow_launcher: bool) -> Result<ConnectionTest, String> {
         let dir = self.game_dir().ok_or("No game set up.")?;
         let server = settings::client(&dir).server.filter(|s| !s.is_empty()).ok_or("No server set up.")?;
-        // The test's packet comes in to the launcher: Windows Firewall has to let it (Setup adds
-        // the rule; a launcher that moved asks again).
         use crosscom_launcher::firewall::Outcome;
-        let unchecked = match crosscom_launcher::firewall::ensure_launcher() {
-            Outcome::Present | Outcome::Added | Outcome::Off(_) => None,
-            Outcome::Declined => Some("Windows Firewall wasn't allowed to let the test in (the game checks it itself when you play)".to_owned()),
-            Outcome::Failed(why) => Some(format!("the launcher couldn't be let through Windows Firewall ({why})")),
+        let unchecked = if allow_launcher {
+            match crosscom_launcher::firewall::ensure_launcher() {
+                Outcome::Present | Outcome::Added | Outcome::Off(_) => None,
+                Outcome::Declined => Some("Windows Firewall wasn't allowed to let the test in (the game checks it itself when you play)".to_owned()),
+                Outcome::Failed(why) => Some(format!("the launcher couldn't be let through Windows Firewall ({why})")),
+            }
+        } else {
+            None
         };
-        Ok(crosscom_client_net::check::run_with(&server, unchecked))
+        let report = crosscom_client_net::check::run_with(&server, unchecked);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Ok(ConnectionTest {
+            report,
+            last_game: last_game_line(last_connection(&dir).as_ref(), now),
+        })
     }
 
     /// Sends the game's pending logs (after moving the last run's aside, when no game has it
@@ -941,6 +954,7 @@ pub struct Check {
 /// line: Linux desktops don't block a game's incoming UDP unless their user set it up.
 #[must_use]
 pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
+    let last = last_connection(dir);
     let firewall = if !cfg!(windows) {
         None
     } else if let crosscom_launcher::firewall::Wall::Off(why) = crosscom_launcher::firewall::state() {
@@ -952,13 +966,7 @@ pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
             action: "",
         })
     } else if !crosscom_launcher::firewall::game_allowed(dir) {
-        Some(Check {
-            label: "Firewall",
-            value: "Rules missing".into(),
-            tone: "warn",
-            detail: "Windows may stop other players reaching your game. Allow adds the rules (Windows asks first).".into(),
-            action: "Allow",
-        })
+        Some(rules_missing(last.as_ref()))
     } else {
         Some(Check {
             label: "Firewall",
@@ -985,9 +993,31 @@ pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
             action: "",
         }
     };
-    let file = std::fs::read(dir.join(crosscom_client_net::keep::STATUS_FILE)).ok();
-    let last = file.and_then(|f| serde_json::from_slice::<crosscom_client_net::keep::Connection>(&f).ok());
     firewall.into_iter().chain([forwarding, connection_check(last.as_ref(), now)]).collect()
+}
+
+/// The Firewall line when the launcher's rules for the game aren't there. The rules are there so
+/// other players can reach the game, and the game's own check says whether they can: when the
+/// server reached it from the internet in the last game (not from this network: a server hosted
+/// here can't), Windows isn't stopping it (the player allowed it when Windows asked, or another
+/// rule does), and the rules aren't called for.
+fn rules_missing(last: Option<&crosscom_client_net::keep::Connection>) -> Check {
+    if last.is_some_and(|c| !c.beside && c.open == Some(true)) {
+        return Check {
+            label: "Firewall",
+            value: "Not needed".into(),
+            tone: "good",
+            detail: "The server reached your game from the internet in your last game, so Windows isn't stopping other players.".into(),
+            action: "",
+        };
+    }
+    Check {
+        label: "Firewall",
+        value: "Rules missing".into(),
+        tone: "warn",
+        detail: "Windows may stop other players reaching your game. Allow adds the rules (Windows asks first).".into(),
+        action: "Allow",
+    }
 }
 
 /// The checklist's line for the last game's connection.
@@ -1047,10 +1077,35 @@ pub fn firewall_would_ask(dir: &Path) -> bool {
     game::is_game_dir(dir) && crosscom_launcher::firewall::ensure_would_ask(dir)
 }
 
-/// Whether the connection test will ask Windows for permission (the launcher's rule isn't there).
+/// What the connection test found, and what the game's own check found in its last game.
+#[derive(Debug, Clone)]
+pub struct ConnectionTest {
+    pub report: crosscom_client_net::check::Report,
+    /// A line about the last game's connection, when there's one to give.
+    pub last_game: Option<String>,
+}
+
+/// What the client wrote of the last game's connection, in the game's folder `dir`.
+fn last_connection(dir: &Path) -> Option<crosscom_client_net::keep::Connection> {
+    let file = std::fs::read(dir.join(crosscom_client_net::keep::STATUS_FILE)).ok()?;
+    serde_json::from_slice(&file).ok()
+}
+
+/// The connection test's line about the last game: the game's own check, the one that says
+/// whether Windows lets other players in to the game. None before a game has been checked.
+fn last_game_line(last: Option<&crosscom_client_net::keep::Connection>, now: u64) -> Option<String> {
+    let c = last.filter(|c| c.reachable() != crosscom_client_net::keep::Reachable::Checking)?;
+    let check = connection_check(Some(c), now);
+    Some(format!("Your last game: {}. {}", check.value, check.detail))
+}
+
+/// Whether a connection test run without the launcher's firewall rule calls for it: the router
+/// agreed to forward, and the server's packet didn't come in through it, with Windows Firewall
+/// on and no rule for the launcher. A test that passed, or that found nothing to forward (the
+/// server on this network, or a router that doesn't answer), needs no rule.
 #[must_use]
-pub fn launcher_firewall_would_ask() -> bool {
-    crosscom_launcher::firewall::ensure_launcher_would_ask()
+pub fn test_needs_firewall(report: &crosscom_client_net::check::Report) -> bool {
+    report.forward_works == Some(false) && crosscom_launcher::firewall::ensure_launcher_would_ask()
 }
 
 /// What to add to setup's message about the firewall rules.
@@ -1173,6 +1228,60 @@ mod checklist_tests {
         let c = connection_check(Some(&hosting), 1000 + 60);
         assert_eq!((c.value.as_str(), c.tone), ("Forwarded · just now", "good"));
         assert!(c.detail.contains("a friend joining is the test"), "{}", c.detail);
+    }
+
+    #[test]
+    fn the_connection_test_gives_the_last_games_check_beside_its_own() {
+        let open = Connection {
+            nat: "consistent".into(),
+            forward: Some("UPnP 203.0.113.7:2346".into()),
+            open: Some(true),
+            at: 1000,
+            beside: false,
+        };
+        assert_eq!(
+            last_game_line(Some(&open), 1000 + 600).as_deref(),
+            Some("Your last game: Open · 10 min ago. Any player can join the matches you host.")
+        );
+        assert_eq!(last_game_line(None, 5), None, "no game checked yet");
+        assert_eq!(
+            last_game_line(
+                Some(&Connection {
+                    open: None,
+                    forward: None,
+                    ..open
+                }),
+                5
+            ),
+            None,
+            "still checking"
+        );
+    }
+
+    #[test]
+    fn missing_rules_are_not_called_for_once_the_server_reached_the_game() {
+        let reached = Connection {
+            nat: "consistent".into(),
+            forward: None,
+            open: Some(true),
+            at: 1000,
+            beside: false,
+        };
+        let c = rules_missing(Some(&reached));
+        assert_eq!((c.value.as_str(), c.tone, c.action), ("Not needed", "good", ""));
+        for last in [
+            None,
+            Some(Connection {
+                open: Some(false),
+                ..reached.clone()
+            }),
+            Some(Connection { open: None, ..reached.clone() }),
+            // A server hosted here can't check from outside: nothing says Windows lets players in.
+            Some(Connection { beside: true, ..reached.clone() }),
+        ] {
+            let c = rules_missing(last.as_ref());
+            assert_eq!((c.value.as_str(), c.tone, c.action), ("Rules missing", "warn", "Allow"), "{last:?}");
+        }
     }
 }
 
