@@ -315,9 +315,18 @@ pub fn open_checked(path: &Path, want: &[u8; 32]) -> Result<std::fs::File, Strin
     Ok(file)
 }
 
-/// Downloads `name` from the release, checked, to `to` (through a temporary file beside it, so
-/// a failed download leaves nothing behind); its SHA-256, as the signed checksums list it.
-pub fn download(latest: &Latest, name: &str, to: &Path) -> Result<[u8; 32], String> {
+/// Checks that `latest` is signed by the release key as its own version: its `SHA256SUMS` and
+/// the signature are downloaded and checked, nothing else. For a program that only needs to know
+/// a release is the project's (the coordinator), not to install it.
+///
+/// # Errors
+/// The files can't be had, or the signature isn't the release key's for this version.
+pub fn verify(latest: &Latest) -> Result<(), String> {
+    fetch_signed_sums(latest).map(|_| ())
+}
+
+/// `SHA256SUMS` and its signature, checked as `latest`'s own.
+fn fetch_signed_sums(latest: &Latest) -> Result<(String, String), String> {
     let sums = get(latest.url(SUMS_ASSET)?, Duration::from_secs(30), MAX_SMALL)?;
     let sums = String::from_utf8(sums).map_err(|_| format!("{SUMS_ASSET} isn't text"))?;
     let sig = latest.url(SIG_ASSET).map_err(|_| format!("release {} isn't signed yet; try again later", latest.version))?;
@@ -329,6 +338,13 @@ pub fn download(latest: &Latest, name: &str, to: &Path) -> Result<[u8; 32], Stri
             latest.version, latest.version
         ));
     }
+    Ok((sums, sig))
+}
+
+/// Downloads `name` from the release, checked, to `to` (through a temporary file beside it, so
+/// a failed download leaves nothing behind); its SHA-256, as the signed checksums list it.
+pub fn download(latest: &Latest, name: &str, to: &Path) -> Result<[u8; 32], String> {
+    let (sums, sig) = fetch_signed_sums(latest)?;
     let data = get(latest.url(name)?, Duration::from_secs(300), MAX_DOWNLOAD)?;
     let want = checked(RELEASE_KEY, &latest.version, &sums, &sig, name, &data)?;
     install(&data, to).map_err(|e| format!("couldn't write {}: {e}", to.display()))?;
