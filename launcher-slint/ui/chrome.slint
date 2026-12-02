@@ -288,6 +288,9 @@ export component UpdateBar inherits Rectangle {
     callback update();
     callback notes();
     callback later();
+    // The launcher hosts a running server, which an update restarts: asked first (state "confirm").
+    callback confirm();
+    callback cancel();
     background: root.state == "failed" ? Theme.bad.with-alpha(0.12) : Theme.accent-glow;
     border-width: 1px;
     border-color: root.state == "failed" ? Theme.bad.with-alpha(0.4) : Theme.accent-dim;
@@ -304,19 +307,22 @@ export component UpdateBar inherits Rectangle {
             vertical-alignment: center;
             wrap: word-wrap;
             color: root.state == "failed" ? Theme.bad : Theme.fg;
-            text: root.state == "updating" ? "Downloading launcher " + root.version + ": it restarts when it's ready."
+            text: root.state == "confirm" ? root.said
+                : root.state == "updating" ? "Downloading launcher " + root.version + ": it restarts when it's ready."
                 : root.state == "failed" ? "Couldn't update the launcher: " + root.said
                 : root.playing ? "Launcher " + root.version + " is available: update once the game has closed."
                 : "Launcher " + root.version + " is available, with the client to match.";
         }
-        if root.state != "updating": Btn { text: "What's new"; kind: "ghost"; clicked => { root.notes(); } }
-        if root.state != "updating": Btn {
+        if root.state == "confirm": Btn { text: "Update and restart the server"; kind: "primary"; clicked => { root.confirm(); } }
+        if root.state == "confirm": Btn { text: "Not now"; kind: "ghost"; clicked => { root.cancel(); } }
+        if root.state != "updating" && root.state != "confirm": Btn { text: "What's new"; kind: "ghost"; clicked => { root.notes(); } }
+        if root.state != "updating" && root.state != "confirm": Btn {
             text: root.state == "failed" ? "Try again" : "Update";
             kind: "primary";
             enabled: !root.playing;
             clicked => { root.update(); }
         }
-        if root.state != "updating": Btn { text: "Later"; kind: "ghost"; clicked => { root.later(); } }
+        if root.state != "updating" && root.state != "confirm": Btn { text: "Later"; kind: "ghost"; clicked => { root.later(); } }
     }
 }
 

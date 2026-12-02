@@ -202,6 +202,8 @@ export component AppWindow inherits Window {
     callback update-now();
     callback update-notes();
     callback update-later();
+    callback update-confirm();
+    callback update-cancel();
     callback check-update();
     // Host.
     callback host-start();
@@ -236,6 +238,8 @@ export component AppWindow inherits Window {
             update => { root.update-now(); }
             notes => { root.update-notes(); }
             later => { root.update-later(); }
+            confirm => { root.update-confirm(); }
+            cancel => { root.update-cancel(); }
         }
         HorizontalLayout {
             vertical-stretch: 1;
