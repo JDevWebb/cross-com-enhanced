@@ -579,6 +579,10 @@ impl<T> StreamHandler<T> for RVSecHandler<T> {
                 // declined on purpose is no failure.
                 if matches!(e, Error::Declined) {
                     debug!(logger, "declined on purpose");
+                } else if matches!(e, Error::AccessDenied) {
+                    // A refusal, not a failure (see `failures::is_failure`): the game asks for
+                    // things that have ended already, such as leaving a session twice.
+                    info!(logger, "request refused"; "error" => %e);
                 } else if ci.user_id.is_some() {
                     error!(logger, "handling request failed"; "error" => %e);
                 } else {

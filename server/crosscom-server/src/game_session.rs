@@ -199,7 +199,12 @@ impl GameSessions {
         if self.sessions.get(k).is_some_and(|s| s.has(pid)) {
             connections::ended(logger, pid, k, connections::End::Left);
         }
-        let left = self.sessions.remove(k, &[pid]).map_err(error);
+        // A session that's gone already (the game asks to leave one twice, or after its last
+        // player ended it) is what leaving is after: nothing to refuse.
+        let left = match self.sessions.remove(k, &[pid]) {
+            Err(sessions::Error::NotFound) => Ok(()),
+            other => other.map_err(error),
+        };
         let now = self
             .sessions
             .get(k)
