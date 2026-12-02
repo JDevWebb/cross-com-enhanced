@@ -991,6 +991,7 @@ dependencies = [
  "base64 0.22.1",
  "crosscom-client-common",
  "crosscom-identity",
+ "crosscom-release",
  "memchr",
  "ring",
  "serde",
@@ -1014,6 +1015,17 @@ dependencies = [
  "slint",
  "slint-build",
  "winres",
+]
+
+[[package]]
+name = "crosscom-release"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

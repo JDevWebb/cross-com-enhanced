@@ -414,6 +414,7 @@ dependencies = [
  "base64 0.22.1",
  "crosscom-client-common",
  "crosscom-identity",
+ "crosscom-release",
  "memchr",
  "ring",
  "serde",
@@ -437,6 +438,18 @@ dependencies = [
  "retour",
  "windows",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "crosscom-release"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]

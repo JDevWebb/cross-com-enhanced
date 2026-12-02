@@ -1,0 +1,18 @@
+[package]
+name = "crosscom-release"
+version = "0.1.0"
+edition = "2021"
+description = "Finding, downloading and checking a Cross-Com release against the release key, and swapping a new program in for the running one: shared by the launcher and the server"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# HTTPS for GitHub: rustls with ring and the Mozilla roots built in, nothing from the system.
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+# The release key's Ed25519 signature and SHA-256 (ring, which rustls brings anyway), and the
+# signature's base64.
+ring = "0.17"
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"

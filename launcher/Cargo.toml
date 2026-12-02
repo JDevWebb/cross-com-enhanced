@@ -17,6 +17,8 @@ embed-server = []
 
 [dependencies]
 crosscom-client-common = { path = "../client/common" }
+# Checking a release against the release key, and swapping a new launcher in (shared with the server).
+crosscom-release = { path = "../release" }
 # The player's identity: the key that signs them in, in place of a password.
 crosscom-identity = { path = "../identity" }
 serde = { workspace = true }

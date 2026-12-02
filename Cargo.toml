@@ -6,6 +6,7 @@ members = [
   "client/uplay",
   "identity",
   "launcher",
+  "release",
   "quazal",
   "quazal/quazal-macros",
   "server/crosscom-server",
