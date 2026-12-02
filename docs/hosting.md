@@ -641,6 +641,35 @@ docker compose -f docker/compose.yaml up -d --build
 
 Accounts and statistics stay in the volume.
 
+## Updating itself
+
+A server on Linux can move itself to each new release, checked against the release key. It stays
+unprivileged: a small root service, the updater, does the installing, so a flaw in the server
+can't have it run anything but a release the key signed.
+
+1. Install the updater, from a checkout of the release you run (as root; the server is
+   `/opt/cross-com/crosscom-server`, run by `cross-com.service`):
+   ```sh
+   sudo deploy/linux/install-updater.sh
+   ```
+2. Set `auto_update = true` (`CROSSCOM_AUTO_UPDATE`), and `update_dir` to the server's own folder
+   if that isn't where it runs from (`/var/lib/cross-com` there).
+3. Ask for a release, or see how the last one went:
+   ```sh
+   sudo -u crosscom crosscom-server --config /etc/cross-com.toml update 0.2.0
+   sudo -u crosscom crosscom-server --config /etc/cross-com.toml update
+   ```
+
+The server writes the release to `update-request`; the updater takes it, downloads that release
+from GitHub, and checks `SHA256SUMS.sig` against the release key (the signature names the
+version) and the program against `SHA256SUMS`. It keeps the running program in
+`/opt/cross-com/previous/`, swaps in the new one, restarts the service and waits 90 seconds for
+`/api/info` to say the new release. If it doesn't, the old program goes back and the release isn't
+tried again for an hour. It never installs an older release than the one running, except the kept
+copy for 14 days (`update 0.1.9 --rollback`), and never one below `/etc/cross-com/min-release`
+(the release before the last update). `/api/info` shows `updates` with how the last one went.
+`scripts/updater-test.sh` checks all of this against fake releases.
+
 ### Older clients
 
 A server refuses launchers and game clients older than its own release (from 0.1.4: they say

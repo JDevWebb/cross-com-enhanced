@@ -67,6 +67,8 @@ pub struct Api {
     leaderboards: leaderboard::Cache,
     udp_ports: Vec<u16>,
     sessions: Option<Arc<crate::sessions::Sessions>>,
+    /// Where the updater leaves its status, for a server that updates itself.
+    updates: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -90,6 +92,9 @@ struct Info {
     /// (`clients`).
     #[serde(skip_serializing_if = "Option::is_none")]
     min_client: Option<String>,
+    /// That it updates itself, and how the last update went (`self_update`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updates: Option<crate::self_update::Shown>,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +134,7 @@ impl Api {
             leaderboards: leaderboard::Cache::default(),
             udp_ports: Vec::new(),
             sessions: None,
+            updates: None,
         }
     }
 
@@ -144,6 +150,14 @@ impl Api {
     #[must_use]
     pub fn with_udp_ports(mut self, ports: Vec<u16>) -> Self {
         self.udp_ports = ports;
+        self
+    }
+
+    /// Says in `/api/info` that this server updates itself, and how the last update went (the
+    /// updater's status file).
+    #[must_use]
+    pub fn with_updates(mut self, status: Option<PathBuf>) -> Self {
+        self.updates = status;
         self
     }
 
@@ -204,6 +218,7 @@ impl Api {
             udp_ports: self.udp_ports.clone(),
             public_address: crate::here::public().map(|ip| ip.to_string()),
             min_client: crate::clients::minimum(),
+            updates: self.updates.as_deref().and_then(|path| crate::self_update::shown(true, path)),
         };
         serde_json::to_string(&info).unwrap_or_default()
     }
@@ -335,6 +350,21 @@ pub(crate) mod tests {
     /// The identity whose account "Ghost" is, in [`api`].
     pub(crate) fn ghost() -> crosscom_identity::Identity {
         crosscom_identity::Identity::from_secret(&[7; 32])
+    }
+
+    #[test]
+    fn info_says_a_server_updates_itself_only_when_it_does() {
+        let (api, _online) = api();
+        let none: serde_json::Value = serde_json::from_str(&api.info(&slog::Logger::root(slog::Discard, slog::o!()))).unwrap();
+        assert!(none.get("updates").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("update-status.json");
+        std::fs::write(&status, r#"{"state":"rolled-back","version":"0.2.0","from":"0.1.9","at":5,"message":"private reason"}"#).unwrap();
+        let text = api.with_updates(Some(status)).info(&slog::Logger::root(slog::Discard, slog::o!()));
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["updates"]["enabled"], true);
+        assert_eq!(json["updates"]["last"]["state"], "rolled-back");
+        assert!(!text.contains("private reason"));
     }
 
     #[test]

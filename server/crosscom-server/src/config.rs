@@ -68,6 +68,14 @@ pub struct Config {
     /// players whose direct connections mostly fail. Off by default. Each player in Multiplayer
     /// then takes a relay port, and the server carries all their match traffic.
     pub relay_all: bool,
+    /// Whether this server may ask its root updater to move it to a newer release (see
+    /// `self_update.rs`). Off by default: it needs the updater installed (`deploy/linux`).
+    pub auto_update: bool,
+    /// The folder the update request is written in (the updater watches it); the server's own
+    /// folder by default.
+    pub update_dir: PathBuf,
+    /// Where the updater leaves how an update went.
+    pub update_status: PathBuf,
 }
 
 impl Default for Config {
@@ -93,6 +101,9 @@ impl Default for Config {
             min_client_version: None,
             relay_ports: None,
             relay_all: false,
+            auto_update: false,
+            update_dir: ".".into(),
+            update_status: crate::self_update::STATUS.into(),
         }
     }
 }
@@ -111,7 +122,7 @@ impl Config {
     /// `CROSSCOM_PUBLIC_ADDRESS`, `CROSSCOM_LOG_LEVEL`, `CROSSCOM_SIGNUP` (`true` or `false`) and
     /// `CROSSCOM_SIGNUP_CODE` and `CROSSCOM_TRUSTED_PROXIES` (separated by commas or spaces),
     /// `CROSSCOM_ACCEPT_LOGS` (`true` or `false`), `CROSSCOM_LOGS_MAX_MB` and
-    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`. `var`
+    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`, `CROSSCOM_AUTO_UPDATE`. `var`
     /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
@@ -144,6 +155,9 @@ impl Config {
         }
         if let Some(ports) = var("CROSSCOM_RELAY_PORTS") {
             self.relay_ports = Some(ports.trim().into());
+        }
+        if let Some(auto) = var("CROSSCOM_AUTO_UPDATE") {
+            self.auto_update = flag("CROSSCOM_AUTO_UPDATE", &auto)?;
         }
         if let Some(all) = var("CROSSCOM_RELAY_ALL") {
             self.relay_all = flag("CROSSCOM_RELAY_ALL", &all)?;
