@@ -131,8 +131,24 @@ fn quote(text: &str) -> String {
 /// for exactly these programs), each allowing UDP in. Refused when a path or name holds a
 /// character that isn't safe in it (a typographic single quote, a backtick or a control
 /// character).
-pub fn script(rules: &[Rule]) -> Result<String, String> {
-    let mut lines = vec!["$ErrorActionPreference = 'Stop'".to_owned()];
+///
+/// The script runs elevated and hidden, so its output can't be read: its exit code is all the
+/// launcher gets, and `1` says nothing. So it tells why in the file `report`: when the firewall
+/// cmdlets fail (Windows' WMI broken or stripped, a rule Group Policy owns, a restricted
+/// PowerShell), it adds the rules with `netsh` (at `netsh`) instead, which needs none of them;
+/// only when that fails too does it write both reasons to `report` and end with 1. `netsh` can't
+/// pick out Windows' blocking rules by their action, so that fallback leaves those be.
+pub fn script(rules: &[Rule], netsh: &Path, report: &Path) -> Result<String, String> {
+    let (netsh, report) = (netsh.to_string_lossy(), report.to_string_lossy());
+    quotable(&netsh)?;
+    quotable(&report)?;
+    let mut lines = vec![
+        "$ErrorActionPreference = 'Stop'".to_owned(),
+        format!("$netsh = {}", quote(&netsh)),
+        format!("$report = {}", quote(&report)),
+        "try {".to_owned(),
+    ];
+    let mut fallback = Vec::new();
     for rule in rules {
         let program = rule.program.to_string_lossy();
         quotable(&program)?;
@@ -146,8 +162,50 @@ pub fn script(rules: &[Rule]) -> Result<String, String> {
             "New-NetFirewallRule -DisplayName {name} -Direction Inbound -Program {path} -Protocol {} -Action Allow -Profile Any | Out-Null",
             rule.protocol
         ));
+        // `netsh` ends with 1 when there's no rule to delete: only the add counts.
+        fallback.push(format!("& $netsh advfirewall firewall delete rule ('name=' + {name}) | Out-Null"));
+        fallback.push(format!(
+            "& $netsh advfirewall firewall add rule ('name=' + {name}) dir=in action=allow ('program=' + {path}) protocol={} profile=any | Out-Null",
+            rule.protocol
+        ));
+        fallback.push("if ($LASTEXITCODE -ne 0) { throw ('netsh ended with ' + $LASTEXITCODE) }".to_owned());
     }
+    lines.push("} catch {".to_owned());
+    lines.push("$why = $_.Exception.Message".to_owned());
+    lines.push("try {".to_owned());
+    lines.extend(fallback);
+    lines.push("} catch {".to_owned());
+    lines.push("[IO.File]::WriteAllText($report, $why + ' | netsh: ' + $_.Exception.Message)".to_owned());
+    lines.push("exit 1".to_owned());
+    lines.push("}".to_owned());
+    lines.push("}".to_owned());
     Ok(lines.join("\n"))
+}
+
+/// What the script wrote to its report, on one line and no longer than a message can be.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn condense(report: &str) -> String {
+    const MAX: usize = 300;
+    let one_line = report.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one_line.chars().count() > MAX {
+        let mut cut: String = one_line.chars().take(MAX).collect();
+        cut.push('…');
+        cut
+    } else {
+        one_line
+    }
+}
+
+/// A new, empty file in the temp folder for the script to report in (it's elevated, and can't
+/// hand its output back). `None` when none can be made: the script's reasons are then lost, as
+/// they were.
+#[cfg(windows)]
+fn report_file() -> Option<PathBuf> {
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!("crosscom-firewall-{}-{nanos}.txt", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok().map(|_| path)
 }
 
 /// Whether `netsh`'s verbose listing of a rule (`shown`) is a rule for `program`, for
@@ -311,19 +369,39 @@ fn ensure_rules(rules: &[Rule]) -> Outcome {
     if missing.is_empty() {
         return Outcome::Present;
     }
-    // Refused before Windows is asked: a path that isn't safe in the script.
-    let script = match script(&missing) {
-        Ok(script) => script,
-        Err(e) => return Outcome::Failed(e),
-    };
-    let powershell = match crate::windows_dirs::system_program(r"WindowsPowerShell\v1.0\powershell.exe") {
+    let netsh = match crate::windows_dirs::system_program("netsh.exe") {
         Ok(path) => path,
         Err(e) => return Outcome::Failed(e),
     };
+    let report = report_file();
+    // Refused before Windows is asked: a path that isn't safe in the script.
+    let script = match script(&missing, &netsh, &report.clone().unwrap_or_else(|| std::env::temp_dir().join("crosscom-firewall.txt"))) {
+        Ok(script) => script,
+        Err(e) => {
+            report.iter().for_each(|r| drop(std::fs::remove_file(r)));
+            return Outcome::Failed(e);
+        }
+    };
+    let powershell = match crate::windows_dirs::system_program(r"WindowsPowerShell\v1.0\powershell.exe") {
+        Ok(path) => path,
+        Err(e) => {
+            report.iter().for_each(|r| drop(std::fs::remove_file(r)));
+            return Outcome::Failed(e);
+        }
+    };
     let args = format!("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", encoded(&script));
-    match elevated(&powershell, &args) {
+    let ran = elevated(&powershell, &args);
+    let why = report
+        .as_deref()
+        .and_then(|r| std::fs::read_to_string(r).ok())
+        .map(|text| condense(&text))
+        .unwrap_or_default();
+    report.iter().for_each(|r| drop(std::fs::remove_file(r)));
+    match ran {
         Ok(0) if present(&missing) => Outcome::Added,
-        Ok(code) => Outcome::Failed(format!("PowerShell ended with {code}")),
+        Ok(0) => Outcome::Failed("PowerShell finished, but Windows doesn't list the rule".into()),
+        Ok(code) if why.is_empty() => Outcome::Failed(format!("PowerShell ended with {code}, and left no reason")),
+        Ok(code) => Outcome::Failed(format!("PowerShell ended with {code}: {why}")),
         Err(e) if e == "declined" => Outcome::Declined,
         Err(e) => Outcome::Failed(e),
     }
@@ -497,6 +575,62 @@ mod tests {
 
     use super::*;
 
+    const NETSH: &str = r"C:\Windows\System32\netsh.exe";
+    const REPORT: &str = r"C:\Users\Kozak\AppData\Local\Temp\crosscom-firewall-1.txt";
+
+    #[test]
+    fn when_the_cmdlets_fail_netsh_adds_the_rules_and_only_then_the_script_says_why() {
+        let program = PathBuf::from(r"C:\Games\Tom Clancy's Ghost Recon Future Soldier\Future Soldier DX11.exe");
+        let rule = Rule {
+            name: rule_name(&program),
+            program,
+            protocol: "UDP",
+        };
+        let script = script(std::slice::from_ref(&rule), Path::new(NETSH), Path::new(REPORT)).unwrap();
+        let (cmdlets, rest) = script.split_once("} catch {").expect("a catch");
+        assert!(cmdlets.contains("try {") && cmdlets.contains("New-NetFirewallRule"));
+        assert!(!rest.contains("New-NetFirewallRule"), "the fallback doesn't use the cmdlets");
+        assert!(script.contains(r"$netsh = 'C:\Windows\System32\netsh.exe'"), "{script}");
+        assert!(
+            script.contains("delete rule ('name=' + 'Ghost Recon Future Soldier (Cross-Com) (Future Soldier DX11.exe)')"),
+            "{script}"
+        );
+        assert!(
+            script.contains(r"add rule ('name=' + 'Ghost Recon Future Soldier (Cross-Com) (Future Soldier DX11.exe)') dir=in action=allow ('program=' + 'C:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe') protocol=UDP profile=any"),
+            "{script}"
+        );
+        // Both failing: why, in the report, and the exit code 1 the launcher sees.
+        assert!(script.contains("WriteAllText($report, $why + ' | netsh: ' + $_.Exception.Message)"), "{script}");
+        assert!(script.trim_end().ends_with("exit 1\n}\n}"), "{script}");
+        assert!(script.contains(r"$report = 'C:\Users\Kozak\AppData\Local\Temp\crosscom-firewall-1.txt'"));
+        // Braces balance, so the script parses.
+        assert_eq!(script.matches('{').count(), script.matches('}').count(), "{script}");
+    }
+
+    #[test]
+    fn the_scripts_report_goes_in_the_message_on_one_line_and_short() {
+        assert_eq!(
+            condense("Invalid namespace \r\n  ROOT/StandardCimv2 | netsh: netsh ended with 1\r\n"),
+            "Invalid namespace ROOT/StandardCimv2 | netsh: netsh ended with 1"
+        );
+        assert_eq!(condense(""), "");
+        let long = "é".repeat(500);
+        let short = condense(&long);
+        assert_eq!(short.chars().count(), 301);
+        assert!(short.ends_with('…'));
+    }
+
+    #[test]
+    fn a_report_or_netsh_path_that_isnt_safe_is_refused_too() {
+        let rule = Rule {
+            name: RULE.into(),
+            program: PathBuf::from(r"C:\Games\a.exe"),
+            protocol: "UDP",
+        };
+        assert!(script(std::slice::from_ref(&rule), Path::new(NETSH), Path::new("C:\\Temp\\x\u{2019}.txt")).is_err());
+        assert!(script(std::slice::from_ref(&rule), Path::new("C:\\Win`dows\\netsh.exe"), Path::new(REPORT)).is_err());
+    }
+
     #[test]
     fn the_script_quotes_the_games_folder() {
         let program = PathBuf::from(r"C:\Games\Tom Clancy's Ghost Recon Future Soldier\Future Soldier DX11.exe");
@@ -505,7 +639,7 @@ mod tests {
             program,
             protocol: "UDP",
         };
-        let script = script(std::slice::from_ref(&rule)).unwrap();
+        let script = script(std::slice::from_ref(&rule), Path::new(NETSH), Path::new(REPORT)).unwrap();
         assert!(script.contains(r"-Program 'C:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe'"));
         assert!(script.contains("-DisplayName 'Ghost Recon Future Soldier (Cross-Com) (Future Soldier DX11.exe)'"));
         assert!(script.contains("-Direction Inbound"));
@@ -533,11 +667,13 @@ mod tests {
             "C:\\Games\\x\u{0}\\a.exe",
             "C:\\Games\\x\u{85}\\a.exe",
         ] {
-            let e = script(&[rule(bad)]).expect_err(bad);
+            let e = script(&[rule(bad)], Path::new(NETSH), Path::new(REPORT)).expect_err(bad);
             assert!(e.contains("can't be added"), "{e}");
         }
         // The plain ' is fine (the game's own folder has one): doubled.
-        assert!(script(&[rule(r"C:\Games\Tom Clancy's\a.exe")]).unwrap().contains(r"'C:\Games\Tom Clancy''s\a.exe'"));
+        assert!(script(&[rule(r"C:\Games\Tom Clancy's\a.exe")], Path::new(NETSH), Path::new(REPORT))
+            .unwrap()
+            .contains(r"'C:\Games\Tom Clancy''s\a.exe'"));
         // Should a typographic one ever get through, it's doubled as well.
         assert_eq!(
             quote("a\u{2018}b\u{2019}c'd\u{201A}e\u{201B}"),
@@ -565,7 +701,7 @@ mod tests {
             program: PathBuf::from(r"C:\Users\Kozak\Downloads\crosscom-launcher.exe"),
             protocol: "UDP",
         };
-        let script = script(std::slice::from_ref(&rule)).unwrap();
+        let script = script(std::slice::from_ref(&rule), Path::new(NETSH), Path::new(REPORT)).unwrap();
         assert!(
             script.contains("Get-NetFirewallRule -DisplayName 'Cross-Com launcher (connection test)' -ErrorAction SilentlyContinue | Remove-NetFirewallRule"),
             "{script}"
@@ -581,7 +717,7 @@ mod tests {
         let program = Path::new(r"C:\Users\Kozak\AppData\Roaming\Cross-Com\Server\crosscom-server.exe");
         let rules = server_rules(program);
         assert_eq!(rules.iter().map(|r| r.protocol).collect::<Vec<_>>(), ["TCP", "UDP"]);
-        let script = script(&rules).unwrap();
+        let script = script(&rules, Path::new(NETSH), Path::new(REPORT)).unwrap();
         assert!(script.contains("crosscom-server.exe' -Protocol TCP -Action Allow"), "{script}");
         assert!(script.contains("crosscom-server.exe' -Protocol UDP -Action Allow"), "{script}");
         assert!(shows_rule(
