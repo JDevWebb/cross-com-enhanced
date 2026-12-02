@@ -679,6 +679,27 @@ copy for 14 days (`update 0.1.9 --rollback`), and never one below `/etc/cross-co
 (the release before the last update). `/api/info` shows `updates` with how the last one went.
 `scripts/updater-test.sh` checks all of this against fake releases.
 
+### Being part of a network
+
+A Linux server can join a network's coordinator, which then rolls each new signed release out to
+the network's servers in stages: one server first (the quietest that takes updates, the canary),
+and the rest ten minutes after it has run the release healthily. A server is only told to move
+when nobody is playing on it (or two hours into its turn, whatever). This needs the updater above
+and `auto_update = true`; without them the server still reports in, and says it wasn't able to.
+
+```toml
+coordinator = "https://coordinator.example"   # https only (or this machine): the server's secret goes there
+coordinator_token = "…"                       # the network's join token, from its admin; needed once
+server_id = "eu1"                             # 1-64 letters, digits, hyphens; from public_address if unset
+```
+
+(`CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`.) The server joins as
+it starts and keeps the secret it's given in `coordinator-credentials` beside its database, so the
+token can come out of the settings afterwards. It reports its release, whether it takes updates,
+how many players are on it and how its updater did, every 30 seconds. The coordinator only names
+the release and when: the updater checks it against the release key, so a coordinator can't have
+a server run anything unsigned. A Windows server isn't a member: it updates itself as it starts.
+
 ### Older clients
 
 A server refuses launchers and game clients older than its own release (from 0.1.4: they say

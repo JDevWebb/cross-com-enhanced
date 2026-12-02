@@ -23,6 +23,7 @@ mod clients;
 mod config;
 mod connections;
 mod dares;
+mod federation;
 mod fixed;
 mod friends;
 mod game_session;
@@ -68,6 +69,7 @@ use quazal::secretbox;
 use quazal::Context;
 use slog::error;
 use slog::info;
+use slog::warn;
 use slog::Logger;
 use sloggers::terminal::Destination;
 use sloggers::terminal::TerminalLoggerBuilder;
@@ -486,6 +488,19 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     if let Some((port, front)) = config.https_port.zip(front.clone()).filter(|(port, _)| *port != config.http_port) {
         let listen = SocketAddr::new(config.listen_ip, port);
         spawn("https", logger.clone(), move |logger| tls::serve(&logger, listen, front).map_err(std::io::Error::other));
+    }
+    // A member of a network: reports to its coordinator, which says when to update (Linux).
+    match federation::settings(config) {
+        Ok(Some(_)) if cfg!(windows) => warn!(
+            logger,
+            "A Windows server isn't a member of a network (it updates itself as it starts): coordinator is ignored"
+        ),
+        Ok(Some(settings)) => {
+            let (online, logger) = (Arc::clone(&online), logger.clone());
+            std::thread::spawn(move || federation::run(&logger, settings, move || u32::try_from(online.count()).unwrap_or(u32::MAX)));
+        }
+        Ok(None) => {}
+        Err(e) => error!(logger, "{e}"),
     }
     let threads = [
         spawn("online config", logger.clone(), move |logger| online_config::serve(&logger, http_listen, http)),

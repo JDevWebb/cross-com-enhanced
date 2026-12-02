@@ -18,6 +18,8 @@ rand = { workspace = true }
 crosscom-identity = { path = "../../identity" }
 # Updating itself on Windows (self_update.rs): the release lookup, its signature checks and the swap.
 crosscom-release = { path = "../../release" }
+# Reporting to the network's coordinator (federation.rs): HTTPS with rustls, as the launcher does.
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 # Game tokens are kept as SHA-256 hashes (accounts.rs).
 sha2 = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
