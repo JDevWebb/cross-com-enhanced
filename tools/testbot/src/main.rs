@@ -504,26 +504,36 @@ async fn host(conn: &mut Conn, pid: u32, registered: &secure::RegisterExResponse
             std::time::Duration::from_secs(secs),
         )
         .await?;
-    match probe {
+    match &probe {
         Some(request) => {
             let probe: nat::InitiateProbeRequest = decode(&request.parameters)?;
             println!("ok   asked to probe {}: a player is on the way in", probe.url_station_to_probe);
         }
         None => println!("--   no player came in {secs} s"),
     }
-    let count: gs::GetParticipantCountResponse = decode(
-        &conn
-            .call(
-                gs::GAME_SESSION_PROTOCOL_ID,
-                gs::GameSessionProtocolMethod::GetParticipantCount as u32,
-                gs::GetParticipantCountRequest {
-                    game_session_key: GameSessionKey { ..key },
-                }
-                .to_bytes(),
-            )
-            .await?,
-    )?;
-    println!("ok   {} players in the match", count.count);
+    // The joining bot leaves right after asking for the probe. The match ends once it has (or
+    // after a few seconds): ended sooner, its leaving would be refused, the match being gone.
+    let mut most = 0;
+    for _ in 0..50 {
+        let count: gs::GetParticipantCountResponse = decode(
+            &conn
+                .call(
+                    gs::GAME_SESSION_PROTOCOL_ID,
+                    gs::GameSessionProtocolMethod::GetParticipantCount as u32,
+                    gs::GetParticipantCountRequest {
+                        game_session_key: GameSessionKey { ..key },
+                    }
+                    .to_bytes(),
+                )
+                .await?,
+        )?;
+        most = most.max(count.count);
+        if probe.is_none() || count.count <= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    println!("ok   {most} players in the match");
     conn.call(
         gs::GAME_SESSION_PROTOCOL_ID,
         gs::GameSessionProtocolMethod::DeleteSession as u32,
