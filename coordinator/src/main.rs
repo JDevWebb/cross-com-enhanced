@@ -16,9 +16,8 @@ const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
   status                                   the rollout and the member servers
   join-token [--new]                       make the join token (shown once), replacing any
   release VERSION                          roll a release out (the same as one GitHub shows; for when it's pinned or GitHub lags)
-  pause | resume                           tell no server anything / go on
+  pause | resume                           tell no server anything / go on (resume also lifts a halt)
   pin | unpin                              new releases don't (do) start a rollout on their own
-  promote                                  let the rest go without waiting for the canary's ten minutes
   halt [WHY]                               stop where it is
   rollback                                 every server back to the release before, at once
   remove-server ID                         a server leaves";
@@ -82,10 +81,9 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
         // Not recorded as a signed release: nobody checked it here. The server's updater will.
         ["release", version] => store.with_rollout(|r| rollout::set_target(r, version, t))?,
         ["pause"] => store.with_rollout(|r| r.paused = true),
-        ["resume"] => store.with_rollout(|r| r.paused = false),
+        ["resume"] => store.with_rollout(|r| rollout::resume(r, t)),
         ["pin"] => store.with_rollout(|r| r.pinned = true),
         ["unpin"] => store.with_rollout(|r| r.pinned = false),
-        ["promote"] => store.with_rollout(|r| rollout::promote(r, t))?,
         ["halt"] => store.with_rollout(|r| rollout::halt(r, "stopped by an admin")),
         ["halt", why] => store.with_rollout(|r| rollout::halt(r, why)),
         ["rollback"] => store.with_rollout(|r| rollout::roll_back(r, t))?,
@@ -120,9 +118,6 @@ fn status(store: &Store, now: i64) -> Result<String, String> {
         if r.pinned { ", pinned" } else { "" },
         if r.rollback { ", rolling back" } else { "" }
     );
-    if let Some(c) = &r.canary {
-        let _ = writeln!(out, "Canary: {c}");
-    }
     if !r.note.is_empty() {
         let _ = writeln!(out, "Note: {}", r.note);
     }

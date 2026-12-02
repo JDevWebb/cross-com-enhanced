@@ -1,6 +1,6 @@
 //! The Cross-Com network's coordinator. Member servers join it with a token and report in every
 //! so often (`api`); it looks for new signed releases on GitHub (`github`) and rolls them out to
-//! the members in stages (`rollout`), telling each server in its heartbeat answer. What it keeps
+//! the members (`rollout`), telling each server in its heartbeat answer. What it keeps
 //! is in one SQLite file (`store`) that the admin's commands (`main`) share with the service.
 //!
 //! It never supplies code: a server's own root updater downloads the release and checks it against

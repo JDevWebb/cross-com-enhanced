@@ -82,7 +82,7 @@ impl Store {
              CREATE TABLE IF NOT EXISTS releases (version TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS rollout (
                id INTEGER PRIMARY KEY CHECK (id = 1), target TEXT, previous TEXT, stage TEXT NOT NULL,
-               canary TEXT, stage_since INTEGER NOT NULL, paused INTEGER NOT NULL, pinned INTEGER NOT NULL,
+               stage_since INTEGER NOT NULL, paused INTEGER NOT NULL, pinned INTEGER NOT NULL,
                note TEXT NOT NULL, rollback INTEGER NOT NULL);",
         )
         .map_err(|e| e.to_string())?;
@@ -239,19 +239,18 @@ impl Store {
 fn read_rollout(conn: &Connection) -> Result<Rollout, String> {
     let found = conn
         .query_row(
-            "SELECT target, previous, stage, canary, stage_since, paused, pinned, note, rollback FROM rollout WHERE id = 1",
+            "SELECT target, previous, stage, stage_since, paused, pinned, note, rollback FROM rollout WHERE id = 1",
             [],
             |r| {
                 Ok(Rollout {
                     target: r.get(0)?,
                     previous: r.get(1)?,
                     stage: Stage::parse(&r.get::<_, String>(2)?).unwrap_or(Stage::Idle),
-                    canary: r.get(3)?,
-                    stage_since: r.get(4)?,
-                    paused: r.get(5)?,
-                    pinned: r.get(6)?,
-                    note: r.get(7)?,
-                    rollback: r.get(8)?,
+                    stage_since: r.get(3)?,
+                    paused: r.get(4)?,
+                    pinned: r.get(5)?,
+                    note: r.get(6)?,
+                    rollback: r.get(7)?,
                 })
             },
         )
@@ -262,9 +261,9 @@ fn read_rollout(conn: &Connection) -> Result<Rollout, String> {
 
 fn write_rollout(conn: &Connection, r: &Rollout) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO rollout (id, target, previous, stage, canary, stage_since, paused, pinned, note, rollback) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(id) DO UPDATE SET target = ?1, previous = ?2, stage = ?3, canary = ?4, stage_since = ?5, paused = ?6, pinned = ?7, note = ?8, rollback = ?9",
-        params![r.target, r.previous, r.stage.name(), r.canary, r.stage_since, r.paused, r.pinned, r.note, r.rollback],
+        "INSERT INTO rollout (id, target, previous, stage, stage_since, paused, pinned, note, rollback) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET target = ?1, previous = ?2, stage = ?3, stage_since = ?4, paused = ?5, pinned = ?6, note = ?7, rollback = ?8",
+        params![r.target, r.previous, r.stage.name(), r.stage_since, r.paused, r.pinned, r.note, r.rollback],
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
@@ -348,8 +347,7 @@ mod tests {
         assert_eq!(s.rollout().unwrap(), Rollout::default());
         let r = Rollout {
             target: Some("0.2.0".into()),
-            stage: Stage::Verifying,
-            canary: Some("eu1".into()),
+            stage: Stage::Halted,
             paused: true,
             note: "n".into(),
             ..Rollout::default()

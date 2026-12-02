@@ -313,11 +313,8 @@ mod tests {
         let secret = joined(&app, &token, "eu1").await;
         // Nothing to roll out yet.
         assert_eq!(call(&app, "/v1/heartbeat", Some(&secret), &beat("0.1.9", 0)).await.1, json!({}));
-        // A release: the canary is chosen at the tick, and told at its next heartbeat.
+        // A release: told at the next heartbeat.
         app.store.with_rollout(|r| rollout::release_found(r, "0.2.0", 1_000_000)).unwrap();
-        let members = app.store.members().unwrap();
-        app.store.with_rollout(|r| rollout::tick(r, &members, 1_000_000)).unwrap();
-        assert_eq!(app.store.rollout().unwrap().canary.as_deref(), Some("eu1"));
         app.last_beat.lock().unwrap().clear();
         let (_, v) = call(&app, "/v1/heartbeat", Some(&secret), &beat("0.1.9", 0)).await;
         assert_eq!(v, json!({"update": {"version": "0.2.0", "rollback": false}}));
@@ -328,6 +325,6 @@ mod tests {
         app.store.with_rollout(|r| r.paused = true).unwrap();
         app.last_beat.lock().unwrap().clear();
         assert_eq!(call(&app, "/v1/heartbeat", Some(&secret), &beat("0.1.9", 0)).await.1, json!({}));
-        assert_eq!(app.store.rollout().unwrap().stage, Stage::Canary);
+        assert_eq!(app.store.rollout().unwrap().stage, Stage::Rolling);
     }
 }

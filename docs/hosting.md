@@ -682,10 +682,11 @@ copy for 14 days (`update 0.1.9 --rollback`), and never one below `/etc/cross-co
 ### Being part of a network
 
 A Linux server can join a network's coordinator, which then rolls each new signed release out to
-the network's servers in stages: one server first (the quietest that takes updates, the canary),
-and the rest ten minutes after it has run the release healthily. A server is only told to move
-when nobody is playing on it (or two hours into its turn, whatever). This needs the updater above
-and `auto_update = true`; without them the server still reports in, and says it wasn't able to.
+the network's servers. A server is told to move when nobody is playing on it (or two hours into
+the rollout, whatever); one whose updater failed or went back isn't told the same release again.
+An admin can pause, halt or roll back (every server back to the release before). This needs the
+updater above and `auto_update = true`; without them the server still reports in, and says it
+wasn't able to.
 
 ```toml
 coordinator = "https://coordinator.example"   # https only (or this machine): the server's secret goes there
