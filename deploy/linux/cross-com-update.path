@@ -1,0 +1,8 @@
+[Unit]
+Description=Starts the Cross-Com server's updater when the server asks for a release
+
+[Path]
+PathExists=/var/lib/cross-com/update-request
+
+[Install]
+WantedBy=multi-user.target

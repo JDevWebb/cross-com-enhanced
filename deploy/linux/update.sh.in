@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# The Cross-Com server's root updater. The server (unprivileged) writes the release it should run to
+# update-request; this checks that release against the release key, swaps it in, restarts the
+# service and waits for it to answer with the new version, or puts the old one back. It is
+# started by cross-com-update.path when the request appears. Written by install-updater.sh
+# (@VALUES@ are filled in there); docs/auto-update.md says how it works.
+set -uo pipefail
+umask 022
+
+PROGRAM_DIR='@PROGRAM_DIR@'     # crosscom-server and release, and previous/
+STATE_DIR='@STATE_DIR@'         # the server's folder: update-request is written here
+STATUS_DIR='@STATUS_DIR@'       # root's: update-status.json and what failed
+ETC_DIR='@ETC_DIR@'             # root's: min-release
+SERVICE='@SERVICE@'
+HEALTH_URL='@HEALTH_URL@'
+DOWNLOAD_BASE='@DOWNLOAD_BASE@'
+ASSET='@ASSET@'
+SYSTEMCTL='@SYSTEMCTL@'
+HEALTH_WAIT=@HEALTH_WAIT@
+ROLLBACK_DAYS=14
+RETRY_AFTER=3600
+VERSION_RE='^[0-9]+\.[0-9]+\.[0-9]+$'
+RELEASE_KEY_PEM='@RELEASE_KEY_PEM@'
+
+install -d -m 755 "$STATUS_DIR"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+now() { date +%s; }
+# status STATE VERSION MESSAGE: what the server reports, and the log says.
+status() {
+  local msg="${3//\\/}"; msg="${msg//\"/\'}"
+  printf '{"state":"%s","version":"%s","from":"%s","at":%s,"message":"%s"}\n' "$1" "$2" "${current:-}" "$(now)" "${msg:0:300}" >"$STATUS_DIR/update-status.json.tmp"
+  mv -f "$STATUS_DIR/update-status.json.tmp" "$STATUS_DIR/update-status.json"
+  echo "cross-com-update: $1 $2 ${3:-}"
+}
+first_line() { head -c 64 "$1" 2>/dev/null | head -1 | tr -d '[:space:]'; }
+newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
+
+# The request: a plain file, never a link, a pipe or a folder (those are just removed).
+req="$STATE_DIR/update-request"
+[ -e "$req" ] || [ -L "$req" ] || exit 0
+if [ -L "$req" ] || [ ! -f "$req" ]; then rm -rf -- "$req"; exit 0; fi
+wanted="$(first_line "$req")"
+rm -f -- "$req"
+current="$(first_line "$PROGRAM_DIR/release")"
+if ! [[ "$wanted" =~ $VERSION_RE ]]; then exit 0; fi
+if [ -z "$current" ]; then status failed "$wanted" "the installed release isn't known"; exit 0; fi
+[ "$wanted" = "$current" ] && exit 0
+
+# Going back is only to the copy kept by the last update, soon after it.
+rollback=0
+if newer "$current" "$wanted"; then
+  prev="$(first_line "$PROGRAM_DIR/previous/release")"
+  kept_at="$(stat -c %Y "$PROGRAM_DIR/previous/release" 2>/dev/null || echo 0)"
+  if [ "$prev" != "$wanted" ] || [ $(( $(now) - kept_at )) -gt $((ROLLBACK_DAYS * 86400)) ]; then
+    status failed "$wanted" "older than the running release $current, and not the one kept"; exit 0
+  fi
+  rollback=1
+fi
+min="$(first_line "$ETC_DIR/min-release")"
+if [ "$rollback" -eq 0 ] && [ -n "$min" ] && newer "$min" "$wanted"; then
+  status failed "$wanted" "below the lowest release this machine takes ($min)"; exit 0
+fi
+failed="$STATUS_DIR/failed-$wanted"
+if [ -e "$failed" ] && [ $(( $(now) - $(stat -c %Y "$failed") )) -lt $RETRY_AFTER ]; then
+  echo "cross-com-update: $wanted failed less than an hour ago: not trying again yet"; exit 0
+fi
+
+fail() { : >"$failed"; status failed "$wanted" "$1"; exit 0; }
+
+# The release: the checksums and their signature, then the program.
+if [ "$rollback" -eq 1 ]; then
+  new="$PROGRAM_DIR/previous/crosscom-server"
+  [ -x "$new" ] || fail "the kept copy has no program"
+else
+  base="$DOWNLOAD_BASE/v$wanted"
+  get() { curl -fsSL --proto '=https,file' --max-time 300 --max-filesize "$3" -o "$work/$2" "$base/$1" 2>/dev/null; }
+  get SHA256SUMS SHA256SUMS 1048576 && get SHA256SUMS.sig SHA256SUMS.sig 4096 || fail "couldn't download the release's checksums"
+  printf '%s\n' "$RELEASE_KEY_PEM" >"$work/release.pem"
+  { printf 'cross-com/release/v1\n%s\n' "$wanted"; cat "$work/SHA256SUMS"; } >"$work/signed"
+  tr -d '[:space:]' <"$work/SHA256SUMS.sig" | openssl base64 -d -A >"$work/signature" 2>/dev/null || fail "the release's signature isn't readable"
+  openssl pkeyutl -verify -pubin -inkey "$work/release.pem" -rawin -in "$work/signed" -sigfile "$work/signature" >/dev/null 2>&1 \
+    || fail "SHA256SUMS isn't signed by the release key for $wanted"
+  want_hash="$(awk -v n="$ASSET" '$2==n {print $1}' "$work/SHA256SUMS" | head -1)"
+  [[ "$want_hash" =~ ^[0-9a-f]{64}$ ]] || fail "the release lists no $ASSET"
+  get "$ASSET" program 134217728 || fail "couldn't download $ASSET"
+  [ "$(sha256sum "$work/program" | cut -d' ' -f1)" = "$want_hash" ] || fail "$ASSET doesn't match SHA256SUMS"
+  chmod 755 "$work/program"
+  new="$work/program"
+fi
+
+# Keep what runs now, swap the new one in, restart and wait for the new version.
+if [ "$rollback" -eq 0 ]; then
+  rm -rf "$PROGRAM_DIR/previous.new"; install -d -m 755 "$PROGRAM_DIR/previous.new"
+  cp -p "$PROGRAM_DIR/crosscom-server" "$PROGRAM_DIR/previous.new/crosscom-server"
+  echo "$current" >"$PROGRAM_DIR/previous.new/release"
+  rm -rf "$PROGRAM_DIR/previous.kept"
+  [ -d "$PROGRAM_DIR/previous" ] && mv "$PROGRAM_DIR/previous" "$PROGRAM_DIR/previous.kept"
+  mv "$PROGRAM_DIR/previous.new" "$PROGRAM_DIR/previous"
+fi
+install -m 755 "$new" "$PROGRAM_DIR/crosscom-server.new" && mv -f "$PROGRAM_DIR/crosscom-server.new" "$PROGRAM_DIR/crosscom-server"
+echo "$wanted" >"$PROGRAM_DIR/release"
+"$SYSTEMCTL" restart "$SERVICE"
+
+healthy=0
+for _ in $(seq 1 "$HEALTH_WAIT"); do
+  if curl -fsS --max-time 3 "$HEALTH_URL" 2>/dev/null | grep -q "\"version\":\"$wanted\""; then healthy=1; break; fi
+  sleep 1
+done
+
+if [ "$healthy" -eq 1 ]; then
+  if [ "$rollback" -eq 1 ]; then
+    : >"$STATUS_DIR/failed-$current"
+    rm -rf "$PROGRAM_DIR/previous"
+  else
+    rm -rf "$PROGRAM_DIR/previous.kept"
+    # Nothing older than the release this one replaced from now on.
+    install -d -m 755 "$ETC_DIR"
+    if [ -z "$min" ] || newer "$current" "$min"; then echo "$current" >"$ETC_DIR/min-release"; fi
+  fi
+  if [ "$rollback" -eq 1 ]; then status ok "$wanted" "rolled back"; else status ok "$wanted" "installed"; fi
+  exit 0
+fi
+
+# It didn't come back: the old one goes back.
+if [ "$rollback" -eq 0 ]; then
+  install -m 755 "$PROGRAM_DIR/previous/crosscom-server" "$PROGRAM_DIR/crosscom-server.new" && mv -f "$PROGRAM_DIR/crosscom-server.new" "$PROGRAM_DIR/crosscom-server"
+  echo "$current" >"$PROGRAM_DIR/release"
+  rm -rf "$PROGRAM_DIR/previous"
+  [ -d "$PROGRAM_DIR/previous.kept" ] && mv "$PROGRAM_DIR/previous.kept" "$PROGRAM_DIR/previous"
+fi
+"$SYSTEMCTL" restart "$SERVICE"
+: >"$failed"
+status rolled-back "$wanted" "didn't answer with $wanted in ${HEALTH_WAIT}s; $current is back"
+exit 0
