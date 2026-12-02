@@ -627,6 +627,15 @@ cargo run -p crosscom-testbot -- SERVER_ADDRESS NAME PASSWORD             # an a
 cargo run -p crosscom-testbot -- SERVER_ADDRESS NEWNAME x --signup CODE    # a new identity's account
 ```
 
+**Updates:** the Windows server looks for a newer release each time it starts, checks it against
+the release key as the launcher does (the signature names the version, the file matches
+`SHA256SUMS`), puts it in its own place (the old exe stays beside it as `.old` until the next
+start) and starts it with the same arguments. It's on by default; `auto_update = false`
+(`CROSSCOM_AUTO_UPDATE=false`) turns it off, and so does a build between releases. It never
+updates while it runs, so nobody is dropped: restart it when you want the new release. The
+server the launcher hosts is the launcher's own copy and doesn't look: it moves with the
+launcher.
+
 Two bots, or a bot and the game, test matchmaking: one runs with `--host 60`, the other with
 `--join`. `--reach` checks what the client does about players' routers: the address echo on both
 UDP ports, the router report and the reach packet (run it on the server's own machine, at

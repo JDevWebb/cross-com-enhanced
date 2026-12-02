@@ -68,8 +68,10 @@ pub struct Config {
     /// players whose direct connections mostly fail. Off by default. Each player in Multiplayer
     /// then takes a relay port, and the server carries all their match traffic.
     pub relay_all: bool,
-    /// Whether this server may ask its root updater to move it to a newer release (see
-    /// `self_update.rs`). Off by default: it needs the updater installed (`deploy/linux`).
+    /// Whether this server updates itself (see `self_update.rs`). On Linux, whether it may ask its
+    /// root updater to move it to a newer release: off by default, it needs the updater installed
+    /// (`deploy/linux`). On Windows, whether it looks for a newer release as it starts and
+    /// installs it: on by default.
     pub auto_update: bool,
     /// The folder the update request is written in (the updater watches it); the server's own
     /// folder by default.
@@ -101,7 +103,9 @@ impl Default for Config {
             min_client_version: None,
             relay_ports: None,
             relay_all: false,
-            auto_update: false,
+            // On Windows the server looks for a newer release as it starts (no root updater to
+            // ask there); on Linux it needs the updater installed.
+            auto_update: cfg!(windows),
             update_dir: ".".into(),
             update_status: crate::self_update::STATUS.into(),
         }

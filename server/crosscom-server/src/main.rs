@@ -179,6 +179,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if cfg!(windows) && config.auto_update && matches!(command, Command::Serve) && self_update::update_on_start(&logger(&config.log_level)) {
+        return ExitCode::SUCCESS;
+    }
+    if cfg!(windows) {
+        std::thread::spawn(crosscom_release::clean_up);
+    }
     match &command {
         Command::ListLogs => {
             print!("{}", logs::listing(&logs::list(&config.logs_dir)));

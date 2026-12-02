@@ -16,6 +16,8 @@ quazal = { path = "../../quazal" }
 rand = { workspace = true }
 # Players' identities: their accounts are theirs by key, with no password (accounts.rs).
 crosscom-identity = { path = "../../identity" }
+# Updating itself on Windows (self_update.rs): the release lookup, its signature checks and the swap.
+crosscom-release = { path = "../../release" }
 # Game tokens are kept as SHA-256 hashes (accounts.rs).
 sha2 = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }

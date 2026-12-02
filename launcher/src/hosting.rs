@@ -104,6 +104,8 @@ struct Settings {
     news: PathBuf,
     signup: bool,
     log_level: &'static str,
+    /// The launcher's own copy moves with the launcher: it doesn't look for releases itself.
+    auto_update: bool,
 }
 
 /// Writes the server's settings in `dir`, for players to connect to `public` (its public
@@ -126,6 +128,7 @@ pub fn write_settings(dir: &Path, public: IpAddr, as_reached: bool) -> Result<Pa
         // Friends make their accounts with their join code: whoever has it may play.
         signup: true,
         log_level: "info",
+        auto_update: false,
     };
     let text = toml::to_string(&settings).map_err(|e| e.to_string())?;
     let path = dir.join(CONFIG);

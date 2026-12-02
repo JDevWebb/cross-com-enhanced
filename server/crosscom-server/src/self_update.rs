@@ -6,7 +6,13 @@
 //! old one back if the new one doesn't answer. It leaves its result in `update-status.json`, which
 //! this reads (and `/api/info` shows).
 //!
-//! Only with `auto_update = true`: a server that hasn't opted in doesn't ask. Asking is for the
+//! **On Windows** there's no root updater: the server checks GitHub itself as it starts
+//! ([`update_on_start`]) and, when a newer release is out, puts it in its own place and starts it
+//! (on by default; `auto_update = false` turns it off, and a server the launcher hosts is told
+//! not to: it's the launcher's own copy, which moves with the launcher). It never updates while
+//! running: only at a start, when nobody is playing on it.
+//!
+//! On Linux, only with `auto_update = true`: a server that hasn't opted in doesn't ask. Asking is for the
 //! admin (`crosscom-server update 0.2.0`) now, and for the network's coordinator later; neither
 //! can have the server run a release the release key hasn't signed, because the updater is what
 //! checks, not this.
@@ -18,8 +24,20 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
+use slog::info;
+use slog::warn;
+use slog::Logger;
 
 use crate::clients;
+
+/// The server in a release, for this platform.
+#[cfg(windows)]
+pub const ASSET: &str = "crosscom-server-windows-x86_64.exe";
+#[cfg(not(windows))]
+pub const ASSET: &str = "crosscom-server-linux-x86_64";
+/// Set for the server an update starts, which doesn't look again: a release that doesn't say
+/// what its tag says can't have it update in circles.
+pub const JUST_UPDATED: &str = "CROSSCOM_JUST_UPDATED";
 
 /// The request's file name, in the server's folder; `cross-com-update.path` starts the updater when
 /// it appears.
@@ -65,6 +83,65 @@ pub fn status(path: &Path) -> Option<Status> {
     file.take(MAX_STATUS).read_to_string(&mut text).ok()?;
     let status: Status = serde_json::from_str(&text).ok()?;
     (clients::parse(&status.version).is_some() && matches!(status.state.as_str(), "ok" | "failed" | "rolled-back")).then_some(status)
+}
+
+/// Looks for a newer release as the server starts (on Windows), and when there is one, puts it
+/// in this program's place and starts it with the same arguments. True when it's running: this
+/// one is to exit. Not finding out (no network, GitHub down) or not being able to install is
+/// logged and the server goes on as it is.
+#[must_use]
+pub fn update_on_start(logger: &Logger) -> bool {
+    update_on_start_with(logger, clients::RELEASE, crosscom_release::latest, |latest| {
+        let (me, held) = crosscom_release::install_over_running(latest, clients::RELEASE, ASSET)?;
+        let started = std::process::Command::new(&me)
+            .args(std::env::args_os().skip(1))
+            .env(JUST_UPDATED, "1")
+            .spawn()
+            .map_err(|e| format!("the new server is in place, but didn't start ({e}): start it again"));
+        drop(held);
+        started.map(|_| ())
+    })
+}
+
+fn update_on_start_with(
+    logger: &Logger,
+    running: &str,
+    latest: impl FnOnce() -> Result<crosscom_release::Latest, String>,
+    install: impl FnOnce(&crosscom_release::Latest) -> Result<(), String>,
+) -> bool {
+    if std::env::var_os(JUST_UPDATED).is_some() {
+        return false;
+    }
+    if let Some(why) = crosscom_release::why_not(running) {
+        info!(
+            logger,
+            "Not looking for a newer release: {}",
+            match why {
+                crosscom_release::Why::Development => "this is a development build",
+                crosscom_release::Why::NoKey => "this build has no release key",
+            }
+        );
+        return false;
+    }
+    let latest = match latest() {
+        Ok(latest) => latest,
+        Err(e) => {
+            warn!(logger, "Couldn't look for a newer release: {e}");
+            return false;
+        }
+    };
+    if !latest.newer_than(running) {
+        info!(logger, "This is the newest release ({running})");
+        return false;
+    }
+    info!(logger, "Cross-Com {} is out (this is {running}): updating", latest.version);
+    match install(&latest) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!(logger, "Couldn't update to {}: {e}", latest.version);
+            false
+        }
+    }
 }
 
 /// What the server says in `/api/info`, or nothing when it doesn't update itself.
@@ -122,6 +199,17 @@ pub fn request(dir: &Path, version: &str) -> Result<PathBuf, String> {
 /// What `crosscom-server update [VERSION] [--rollback]` prints, and whether it worked.
 #[must_use]
 pub fn command(auto_update: bool, dir: &Path, status_path: &Path, version: Option<&str>, rollback: bool) -> (String, bool) {
+    if cfg!(windows) {
+        let mut out = format!(
+            "This is Cross-Com {}. On Windows the server looks for a newer release when it starts{}.\n",
+            clients::RELEASE,
+            if auto_update { "" } else { ", but updating itself is off (auto_update = false)" }
+        );
+        if version.is_some() {
+            out += "It doesn't update while it runs: stop it and start it again (or start the launcher, which hosts its own copy).\n";
+        }
+        return (out, version.is_none());
+    }
     let Some(version) = version else {
         let mut out = format!(
             "This is Cross-Com {}; updating itself is {}.\n",
@@ -158,6 +246,32 @@ pub fn command(auto_update: bool, dir: &Path, status_path: &Path, version: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quiet() -> Logger {
+        Logger::root(slog::Discard, slog::o!())
+    }
+
+    #[test]
+    fn a_newer_release_is_installed_at_a_start_and_nothing_else_is() {
+        use crosscom_release::Latest;
+        let installed = std::cell::Cell::new(0);
+        let install = |_: &Latest| {
+            installed.set(installed.get() + 1);
+            Ok(())
+        };
+        // Newer: installed, and this one is to exit.
+        assert!(update_on_start_with(&quiet(), "0.1.9", || Ok(Latest::announced("0.2.0")), install));
+        assert_eq!(installed.get(), 1);
+        // The same release, or an older one on GitHub: left alone.
+        assert!(!update_on_start_with(&quiet(), "0.1.9", || Ok(Latest::announced("0.1.9")), install));
+        assert!(!update_on_start_with(&quiet(), "0.1.9", || Ok(Latest::announced("0.1.8")), install));
+        // A development build doesn't look at all.
+        assert!(!update_on_start_with(&quiet(), "0.2.0-dev", || panic!("looked"), install));
+        // GitHub unreachable, or the install refused: the server runs as it is.
+        assert!(!update_on_start_with(&quiet(), "0.1.9", || Err("offline".into()), install));
+        assert!(!update_on_start_with(&quiet(), "0.1.9", || Ok(Latest::announced("0.2.0")), |_| Err("not signed".into())));
+        assert_eq!(installed.get(), 1);
+    }
 
     #[test]
     fn only_a_release_number_newer_than_this_one_is_asked_for() {

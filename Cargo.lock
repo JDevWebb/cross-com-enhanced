@@ -460,6 +460,7 @@ dependencies = [
  "byteorder",
  "crosscom-client-net",
  "crosscom-identity",
+ "crosscom-release",
  "grfs_protocols",
  "quazal",
  "rand",

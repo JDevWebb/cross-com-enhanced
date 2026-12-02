@@ -147,6 +147,17 @@ impl Latest {
         }
     }
 
+    /// A release as announced, with no files: for tests of what's done about a newer release.
+    #[must_use]
+    pub fn announced(version: &str) -> Self {
+        Self {
+            version: version.to_owned(),
+            page: RELEASES_PAGE.to_owned(),
+            notes: String::new(),
+            assets: Vec::new(),
+        }
+    }
+
     fn url(&self, name: &str) -> Result<&str, String> {
         let url = self
             .assets
