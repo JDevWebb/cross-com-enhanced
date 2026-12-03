@@ -313,7 +313,8 @@ fn tie_to_launcher(child: &Child) {
 }
 
 /// This machine's addresses players on its networks reach it at: the one towards the internet
-/// (the LAN's), and a VPN's such as Tailscale's (100.64.0.0/10), when it's on one.
+/// (the LAN's), and a VPN's when it's on one: Tailscale's (100.64.0.0/10) and Radmin VPN's
+/// (26.0.0.0/8).
 #[must_use]
 pub fn local_addresses() -> Vec<Ipv4Addr> {
     let mut found = Vec::new();
@@ -331,12 +332,37 @@ pub fn local_addresses() -> Vec<Ipv4Addr> {
             found.push(ip);
         }
     }
+    // Radmin VPN's (26.0.0.1 is its gateway): only an address in its range is its adapter's.
+    if let Some(ip) = towards(Ipv4Addr::new(26, 0, 0, 1)).filter(|ip| vpn_name(*ip) == Some("Radmin VPN") && !found.contains(ip)) {
+        found.push(ip);
+    }
     found
+}
+
+/// The VPN an address of this machine's is on, by its range: Tailscale's or Radmin VPN's.
+#[must_use]
+pub fn vpn_name(ip: Ipv4Addr) -> Option<&'static str> {
+    let [a, b, ..] = ip.octets();
+    if a == 100 && (64..128).contains(&b) {
+        Some("Tailscale")
+    } else if a == 26 {
+        Some("Radmin VPN")
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vpns_by_their_ranges() {
+        assert_eq!(vpn_name("100.92.170.101".parse().unwrap()), Some("Tailscale"));
+        assert_eq!(vpn_name("26.137.172.62".parse().unwrap()), Some("Radmin VPN"));
+        assert_eq!(vpn_name("192.168.1.7".parse().unwrap()), None);
+        assert_eq!(vpn_name("100.20.1.1".parse().unwrap()), None);
+    }
 
     #[test]
     fn writes_settings_a_server_reads() {

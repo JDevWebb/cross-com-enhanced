@@ -150,12 +150,47 @@ fn error(e: sessions::Error) -> Error {
     }
 }
 
+/// Whether `url` is at a loopback address (127.x, ::1).
+fn loopback(url: &StationURL) -> bool {
+    url.address.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
 impl GameSessions {
     /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
     /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay
     /// carries has it first: its game announces it.)
     fn urls_for(&self, pid: u32, viewer: Viewer) -> Vec<StationURL> {
         let mut urls = self.sessions.urls_seen_from(pid, viewer.seen);
+        // Its relay URL as its game announced it names the server as that game was told to;
+        // this viewer is given the server's address as it reaches it. A viewer on this machine
+        // reaches every one of its addresses, and keeps the URL as announced: it's where the
+        // other game says it is when a match starts, and one address for both keeps it one peer.
+        let viewer_here = crate::here::on_this_machine(viewer.client);
+        if let Some(relay) = crate::relay::get().filter(|_| !viewer_here) {
+            for url in urls.iter_mut().filter(|u| crate::relay::owns(pid, u)) {
+                url.address = relay.server_for(viewer.client).to_string();
+            }
+        }
+        // A game on the server's own machine (the hosting player's): first at the server's
+        // address as the viewer reaches it, on its LAN or the VPN it came by. The game announces
+        // one adapter's address only, which a friend on another of its networks can't reach.
+        if let Some(at) = crate::here::host_game_for(pid, viewer.client) {
+            let at = at.to_string();
+            let own = urls.iter().find(|u| u.scheme == "udp" && !crate::relay::owns(pid, u)).cloned();
+            if let Some(mut url) = own.filter(|_| urls.first().is_none_or(|u| u.address != at)) {
+                // The port of its socket on this machine, not one a router forwards.
+                url.port = self.sessions.local_port(pid).unwrap_or(url.port);
+                url.address = at;
+                urls.retain(|u| !(u.address == url.address && u.port == url.port));
+                urls.insert(0, url);
+                urls.truncate(crate::sessions::MAX_URLS);
+            }
+        }
+        // This machine's own address reaches only a game on this machine: for any other viewer
+        // it names the viewer's own PC, whose game would answer its own probes.
+        if !viewer.client.to_canonical().is_loopback() && urls.iter().any(|u| !loopback(u)) {
+            urls.retain(|u| !loopback(u));
+        }
         if let (Some(relay), Some(asking)) = (crate::relay::get(), viewer.pid) {
             let template = urls.iter().find(|u| u.scheme == "udp").or(urls.first()).cloned();
             if let Some(url) = template.and_then(|t| relay.url(pid, asking, viewer.seen, viewer.client, &t)) {

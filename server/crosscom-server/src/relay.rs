@@ -134,6 +134,8 @@ struct Owner {
     pid: u32,
     /// Where the server sees its game, once the address echo gave it its relay URL.
     seen: Option<IpAddr>,
+    /// The server's address in the relay URL its game announces (see [`Relay::echo`]).
+    announced: Option<IpAddr>,
     peers: HashMap<u32, Peer>,
     used: Instant,
     /// This second's packets and bytes.
@@ -148,6 +150,7 @@ impl Owner {
         Self {
             pid,
             seen: None,
+            announced: None,
             peers: HashMap::new(),
             used: now,
             second: now,
@@ -359,6 +362,7 @@ impl Relay {
         if owner == peer {
             return None;
         }
+        let seen = crate::here::same_machine_as_one(seen);
         let mut state = self.lock();
         let Some(i) = state.port_for(owner) else {
             drop(state);
@@ -391,9 +395,24 @@ impl Relay {
     pub fn url(&self, owner: u32, peer: u32, seen: IpAddr, client: IpAddr, template: &StationURL) -> Option<StationURL> {
         let port = self.introduce(owner, peer, seen)?;
         let mut url = template.clone();
-        url.address = crate::here::server_as_reached(client, self.fallback).to_string();
+        // A game on this machine reaches the server at every one of its addresses: it's given
+        // the one `owner`'s game announces, the address its game looks for `owner` at when a
+        // match starts. Two addresses for one port would be two peers to it, and the relay
+        // answers a game where it last sent from.
+        let announced = if crate::here::on_this_machine(client) {
+            let state = self.lock();
+            state.port_of.get(&owner).and_then(|&i| state.owners[i].as_ref()).and_then(|o| o.announced)
+        } else {
+            None
+        };
+        url.address = announced.unwrap_or_else(|| crate::here::server_as_reached(client, self.fallback)).to_string();
         url.port = port;
         Some(url)
+    }
+
+    /// The server's address as a game reaching it from `client` does.
+    pub fn server_for(&self, client: IpAddr) -> IpAddr {
+        crate::here::server_as_reached(client, self.fallback)
     }
 
     fn gone(&self, pid: u32) {
@@ -459,6 +478,9 @@ impl Relay {
         if !(self.all || failed || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
             return None;
         }
+        // For other players to reach, not this game: a game on the server's own machine names
+        // the address they reach the machine at.
+        let address = crate::here::server_to_announce(client.ip(), self.fallback);
         let port = {
             let mut state = self.lock();
             let Some(i) = state.port_for(pid) else {
@@ -468,11 +490,12 @@ impl Relay {
             };
             if let Some(owner) = state.owners[i].as_mut() {
                 owner.used = Instant::now();
-                owner.seen = Some(seen);
+                owner.seen = Some(crate::here::same_machine_as_one(seen));
+                owner.announced = Some(address);
             }
             self.ports[i]
         };
-        Some(SocketAddr::new(crate::here::server_as_reached(client.ip(), self.fallback), port))
+        Some(SocketAddr::new(address, port))
     }
 
     fn serve(&self, logger: &Logger, i: usize) {
@@ -493,7 +516,7 @@ impl Relay {
                 self.hello(from, tag);
                 continue;
             }
-            let seen = crate::here::seen(from).ip();
+            let seen = crate::here::same_machine_as_one(crate::here::seen(from).ip());
             let route = self.lock().route(i, from, seen, n);
             match route {
                 Route::Forward { from_port, to, first } => {
@@ -587,12 +610,14 @@ pub fn get() -> Option<&'static Arc<Relay>> {
 }
 
 /// Whether `url` is `pid`'s relay URL: at its relay port, and not at an address of the player's
-/// own.
+/// own. (A game on the server's own machine is seen at the server's address, and can't have the
+/// relay's port itself: there, the port alone tells.)
 #[must_use]
 pub fn owns(pid: u32, url: &StationURL) -> bool {
-    RELAY
-        .get()
-        .is_some_and(|relay| relay.port_of(pid) == Some(url.port) && url.address.parse::<IpAddr>().is_ok_and(|ip| !relay.sessions.players_seen_at(ip).contains(&pid)))
+    RELAY.get().is_some_and(|relay| {
+        relay.port_of(pid) == Some(url.port)
+            && (crate::here::player_on_machine(pid) || url.address.parse::<IpAddr>().is_ok_and(|ip| !relay.sessions.players_seen_at(ip).contains(&pid)))
+    })
 }
 
 /// The networks whose players are relayed from their first lobby, whatever their client says:

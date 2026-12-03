@@ -322,9 +322,12 @@ impl Host {
             });
         }
         for local in hosting::local_addresses() {
-            let place = if is_vpn(local) { "Friends on your VPN (Tailscale)" } else { "Friends on your network" };
+            let place = match hosting::vpn_name(local) {
+                Some(vpn) => format!("Friends on your VPN ({vpn})"),
+                None => "Friends on your network".to_owned(),
+            };
             codes.push(Code {
-                place: place.into(),
+                place,
                 code: server::make_join_code(&local.to_string(), hosting::HTTP_PORT, &fingerprint),
             });
         }
@@ -508,8 +511,7 @@ fn outside_lines(o: Outside, v: &serde_json::Value) -> Vec<Line> {
 
 /// Whether `ip` is a VPN's (Tailscale's and others' 100.64.0.0/10).
 fn is_vpn(ip: Ipv4Addr) -> bool {
-    let [a, b, ..] = ip.octets();
-    a == 100 && (64..128).contains(&b)
+    hosting::vpn_name(ip).is_some()
 }
 
 /// Host's line for the server's Windows Firewall rules, asking for them first.

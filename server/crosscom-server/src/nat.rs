@@ -176,7 +176,15 @@ impl NatTraversal {
                 relay.introduce(other, caller, seen);
                 relay.url(caller, other, target_seen, address.ip(), template?)
             });
-            for station in stations.iter().filter(|s| may_probe(s, seen, target_seen)).chain(relayed.iter()) {
+            // The hosting player's own game: at the server's address as the target reaches it
+            // (its LAN's or VPN's), which the game doesn't name itself.
+            let hosted = crate::here::host_game_for(caller, address.ip()).and_then(|at| {
+                let mut url = template?.clone();
+                url.address = at.to_string();
+                url.port = self.sessions.local_port(caller).unwrap_or(url.port);
+                (!stations.iter().any(|s| s.address == url.address && s.port == url.port)).then_some(url)
+            });
+            for station in hosted.iter().chain(stations.iter().filter(|s| may_probe(s, seen, target_seen))).chain(relayed.iter()) {
                 let parameters = InitiateProbeRequest {
                     url_station_to_probe: station.clone(),
                 }

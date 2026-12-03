@@ -576,7 +576,7 @@ fn address_echo(logger: &Logger, packet: QPacket, client: SocketAddr, socket: &s
     let mut reply = packet.payload;
     // Where players elsewhere see it (on the server's own network: at its public address), or
     // its relay URL's address when the relay carries its games (see `relay`).
-    let seen = relay::echo(client).unwrap_or_else(|| here::seen(client));
+    let seen = relay::echo(client).unwrap_or_else(|| here::echoed(client));
     reply.extend_from_slice(format!("udp:/address={};port={}\0", seen.ip(), seen.port()).as_bytes());
     if let Err(e) = socket.send_to(&reply, client) {
         slog::warn!(logger, "address echo to {client} failed: {e}");

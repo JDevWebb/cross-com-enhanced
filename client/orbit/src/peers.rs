@@ -262,7 +262,8 @@ impl Tracker {
 
     /// The game received `packet` from `peer`.
     pub(crate) fn heard(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize) {
-        if Some(*peer.ip()) == self.server && !self.peers.contains_key(&peer) {
+        // (A game's own port at the server's address is the hosting player's game, on its PC.)
+        if Some(*peer.ip()) == self.server && peer.port() != crosscom_client_net::keep::GAME_PEER_PORT && !self.peers.contains_key(&peer) {
             if self.checks.len() < MAX_PEERS {
                 self.checks.insert(peer);
             }
@@ -637,7 +638,8 @@ mod hooks {
             return;
         };
         let server = TRACKER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().and_then(|t| t.server);
-        if server != Some(*dest.ip()) || !is_peer_socket(s) {
+        // Not to a game's own port there: the hosting player's game, on the server's machine.
+        if server != Some(*dest.ip()) || dest.port() == crosscom_client_net::keep::GAME_PEER_PORT || !is_peer_socket(s) {
             return;
         }
         let due = {
@@ -956,7 +958,9 @@ mod hooks {
         }
 
         fn who(&self, peer: SocketAddrV4) -> String {
-            if Some(*peer.ip()) == self.ip {
+            if Some(*peer.ip()) == self.ip && peer.port() == crosscom_client_net::keep::GAME_PEER_PORT {
+                format!("{peer} (the player hosting the server, on its PC)")
+            } else if Some(*peer.ip()) == self.ip {
                 format!("{peer} (a player, through the server's relay)")
             } else {
                 peer.to_string()

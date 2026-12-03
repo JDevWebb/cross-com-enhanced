@@ -306,14 +306,15 @@ fn came_in(socket: &UdpSocket, nonce: &str) -> bool {
     false
 }
 
-/// Whether `ip` is on a private network (a LAN, or a VPN such as Tailscale's 100.64/10): a
-/// server there is reached without the router, so there's nothing to forward or test.
+/// Whether `ip` is on a private network (a LAN, or a VPN such as Tailscale's 100.64/10, or
+/// Radmin VPN's 26/8 when this PC is on it): a server there is reached without the router, so
+/// there's nothing to forward or test.
 #[must_use]
 pub fn private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, ..] = ip.octets();
-            ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+            ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && (64..128).contains(&b)) || crosscom_client_common::http::on_radmin_with(ip)
         }
         IpAddr::V6(ip) => ip.is_loopback(),
     }

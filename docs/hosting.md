@@ -78,6 +78,7 @@ The launcher and the client DLL use the server's API over HTTPS: players signing
 accounts (which hands back the game token the game signs in with), players' logs, the client's
 router reports, and the overlay's reads. They fall back to plain HTTP only for a server set up by
 a private IP address (`10.x`, `172.16-31.x`, `192.168.x`, `100.64-127.x` as Tailscale uses,
+`26.x` as Radmin VPN uses when this PC is on Radmin VPN too,
 `fc00::/7`, link-local, or this machine) where nothing answers on port 443 at all. A server set up by name or by a public address is only spoken to over HTTPS,
 whatever its name points at, and so is one whose HTTPS answers but fails (a certificate that
 isn't valid): they refuse and say the server needs HTTPS. So a server on the internet needs
@@ -242,6 +243,19 @@ issued to) would be refused. For everyone else, players on its network are at it
 address. `answer_as_reached = true` does the first for a server whose `public_address` is a
 private one too (one for its network and VPN alone); leave it off in Docker, where the server's
 own address is its container's.
+
+**A VPN whose addresses look public.** Radmin VPN gives its members addresses in `26.0.0.0/8`,
+which is public address space. The server takes a player at such an address for one on its VPN
+when its own address towards them is in that range too, and answers them as it does its own
+network.
+
+**A game on the server's own PC** (the host playing on the server the launcher runs) signs in
+from `127.0.0.1` or one of the PC's own addresses. The server gives other players that game at
+the server's address as each of them reaches it, on the game's own port (UDP 2346), and never at
+`127.0.0.1`. The address echo tells that game the PC's address on its VPN (or the public
+address, for a server on the internet) instead of where the server sees it, and the relay knows
+it by any of the PC's addresses. The client opens the game's socket for other players on every
+adapter (the game asks for one address alone), unless `peer_address` is set.
 
 ## News
 
@@ -556,9 +570,10 @@ theirs: the server then puts it first for players at the same house, and logs `.
 another adapter's address than the one reaching the server`. A report without a token (an older
 client) is kept only when it names the socket the game announced, so someone else behind the
 same public address can't point the player's joins elsewhere.
-In testing, the game picked its peer-to-peer address well: on a PC whose VPN adapter (Tailscale)
-had a lower interface metric than its Wi-Fi, it announced the Wi-Fi address for peer-to-peer and
-listed the VPN's only for its connection to the server, which isn't given to other players.
+The game announces one address and, left alone, also listens for other players on that address
+only, so players on the PC's other networks couldn't reach it whichever it picked. The client
+opens that socket on every adapter instead, and the server puts the address each player can
+reach first.
 
 **Where the router details come from.** While the game runs, the client reports the game's
 peer-to-peer socket on the player's network to `POST /api/forward`, with the port the router

@@ -21,7 +21,9 @@ struct SecureConnection {
 /// The connection ID and the address the server sees the player at. The game's tracking
 /// principal registers its own connection too, so any signed-in principal may.
 fn registered<CI>(ci: &ClientInfo<CI>, sid: u8, ty: u8) -> Result<(u32, StationURL), Error> {
-    ci.user_id.ok_or(Error::AccessDenied)?;
+    let pid = ci.user_id.ok_or(Error::AccessDenied)?;
+    // The hosting player's own game is given to others where they reach this machine.
+    crate::here::note_player(pid, ci.address().ip());
     let connection_id = ci.connection_id.ok_or(Error::InternalError)?.into();
     // As players elsewhere see it (on the server's own network: at its public address).
     let at = crate::here::seen(*ci.address());

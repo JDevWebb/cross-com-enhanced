@@ -246,7 +246,7 @@ Your group can have a server of its own: its own accounts, stats, leaderboards a
 
 1. Choose **who can join**: *My network and VPN* (nothing opened on your router), or *Anyone on the internet with a join code*.
 2. Press **Start server**. The launcher lets it through Windows Firewall (Windows asks once), and for the internet asks your router to forward its ports (UPnP, PCP or NAT-PMP), including UDP 21032 to 21035 for [the relay](#the-relay), then has the community test network check it can be reached from outside.
-3. **Copy** a join code and send it to your friends: one for the internet, one for your network, one for your VPN (Tailscale). They paste it in their launcher's server box.
+3. **Copy** a join code and send it to your friends: one for the internet, one for your network, one for your VPN (Tailscale or Radmin VPN). They paste it in their launcher's server box.
 4. **Play on my server** sets your own game up to play there too.
 
 <p align="center">

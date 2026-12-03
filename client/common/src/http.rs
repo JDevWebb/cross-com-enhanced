@@ -80,14 +80,40 @@ pub fn address(server: &str) -> (String, u16) {
     }
 }
 
+/// Whether `ip` is in Radmin VPN's range (26.0.0.0/8).
+#[must_use]
+pub fn in_radmin_range(ip: std::net::Ipv4Addr) -> bool {
+    ip.octets()[0] == 26
+}
+
+/// Whether `ip` is on Radmin VPN with this PC: in Radmin's range, which is a real one on the
+/// internet, and reached from an address of this PC's in that range too (its Radmin adapter's).
+/// No packet is sent.
+#[must_use]
+pub fn on_radmin_with(ip: std::net::Ipv4Addr) -> bool {
+    if !in_radmin_range(ip) {
+        return false;
+    }
+    let towards = || {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect((ip, 9)).ok()?;
+        match socket.local_addr().ok()?.ip() {
+            IpAddr::V4(local) => Some(local),
+            IpAddr::V6(_) => None,
+        }
+    };
+    towards().is_some_and(in_radmin_range)
+}
+
 /// Whether an address is this machine's or on a private network: a LAN (RFC 1918, IPv6 unique
-/// local), link-local, or the shared range VPNs such as Tailscale use (100.64.0.0/10).
+/// local), link-local, the shared range VPNs such as Tailscale use (100.64.0.0/10), or Radmin
+/// VPN's when this PC is on it (see [`on_radmin_with`]).
 #[must_use]
 pub fn is_private(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || (a == 100 && (64..128).contains(&b))
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || (a == 100 && (64..128).contains(&b)) || on_radmin_with(v4)
         }
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];

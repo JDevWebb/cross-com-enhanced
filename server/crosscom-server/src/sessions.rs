@@ -22,7 +22,7 @@ const MAX_PER_HOST: usize = 4;
 /// Players in one session, and properties on one.
 const MAX_PARTICIPANTS: usize = 64;
 const MAX_PROPERTIES: usize = 64;
-const MAX_URLS: usize = 8;
+pub(crate) const MAX_URLS: usize = 8;
 
 /// How long a player's report of its router (`/api/forward`) holds: the client renews it every
 /// 10 minutes while the game runs.
@@ -579,6 +579,17 @@ impl Sessions {
 
     /// The URLs `pid` registered that may be passed on, without the server's view.
     pub fn registered(&self, pid: u32) -> Vec<StationURL> {
+    /// The port of `pid`'s peer-to-peer socket on its own machine: its client's report, else the
+    /// one it registered at an address other than where the server sees it.
+    pub fn local_port(&self, pid: u32) -> Option<u16> {
+        if let Some(reachability) = self.reachability(pid) {
+            return Some(reachability.local.port());
+        }
+        let inner = self.lock();
+        let (observed, kept) = inner.urls.get(&pid)?;
+        kept.iter().find(|u| u.scheme == "udp" && u.address != observed.address).map(|u| u.port)
+    }
+
         self.lock().urls.get(&pid).map(|(_, kept)| kept.clone()).unwrap_or_default()
     }
 
