@@ -965,16 +965,8 @@ pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
             detail: format!("Windows Firewall is off ({why}): it doesn't stop other players reaching your game."),
             action: "",
         })
-    } else if !crosscom_launcher::firewall::game_allowed(dir) {
-        Some(rules_missing(last.as_ref()))
     } else {
-        Some(Check {
-            label: "Firewall",
-            value: "Game allowed".into(),
-            tone: "good",
-            detail: "Windows lets other players reach your game.".into(),
-            action: "",
-        })
+        Some(firewall_check(crosscom_launcher::firewall::game_allowed(dir), last.as_ref(), now))
     };
     let forwarding = if port_forwarding {
         Check {
@@ -996,27 +988,64 @@ pub fn checklist(dir: &Path, port_forwarding: bool, now: u64) -> Vec<Check> {
     firewall.into_iter().chain([forwarding, connection_check(last.as_ref(), now)]).collect()
 }
 
-/// The Firewall line when the launcher's rules for the game aren't there. The rules are there so
-/// other players can reach the game, and the game's own check says whether they can: when the
-/// server reached it from the internet in the last game (not from this network: a server hosted
-/// here can't), Windows isn't stopping it (the player allowed it when Windows asked, or another
-/// rule does), and the rules aren't called for.
-fn rules_missing(last: Option<&crosscom_client_net::keep::Connection>) -> Check {
-    if last.is_some_and(|c| !c.beside && c.open == Some(true)) {
-        return Check {
+/// How long the server's check of the last game counts for the Firewall line: Windows' rules or
+/// the router may have changed since.
+const CHECK_FRESH: u64 = 24 * 3600;
+
+/// The Firewall line: whether the launcher's rules for the game are there (`rules`), and what the
+/// server found in the last game, which says whether other players get in whatever the rules say.
+///
+/// - The server reached the game from the internet (not from this network: a server hosted here
+///   can't): Windows isn't stopping it, with the rules there or not (the player allowed it when
+///   Windows asked, or another rule does).
+/// - The router forwards the game's port and the server's packet still didn't come in: something
+///   is stopping it. Not said to be Windows: another firewall or a security program do it too.
+/// - Anything else says only whether the rules are there. A game's check older than a day, or
+///   one from a server on this network, says nothing about Windows.
+fn firewall_check(rules: bool, last: Option<&crosscom_client_net::keep::Connection>, now: u64) -> Check {
+    let fresh = last.filter(|c| !c.beside && now.saturating_sub(c.at) <= CHECK_FRESH);
+    let age = fresh.map(|c| ago(now.saturating_sub(c.at)));
+    let reached = fresh.is_some_and(|c| c.open == Some(true));
+    let refused = fresh.is_some_and(|c| c.open == Some(false) && c.forward.is_some());
+    let age = age.unwrap_or_default();
+    match (rules, reached, refused) {
+        (true, true, _) => Check {
             label: "Firewall",
-            value: "Not needed".into(),
+            value: "Open · confirmed".into(),
             tone: "good",
-            detail: "The server reached your game from the internet in your last game, so Windows isn't stopping other players.".into(),
+            detail: format!("The server reached your game from the internet in your last game ({age}), so Windows lets other players in."),
             action: "",
-        };
-    }
-    Check {
-        label: "Firewall",
-        value: "Rules missing".into(),
-        tone: "warn",
-        detail: "Windows may stop other players reaching your game. Allow adds the rules (Windows asks first).".into(),
-        action: "Allow",
+        },
+        (false, true, _) => Check {
+            label: "Firewall",
+            value: "Not needed · open anyway".into(),
+            tone: "good",
+            detail: format!("The server reached your game from the internet in your last game ({age}), so Windows isn't stopping other players."),
+            action: "",
+        },
+        (true, false, true) => Check {
+            label: "Firewall",
+            value: "Rules added · still blocked".into(),
+            tone: "warn",
+            detail: format!(
+                "Your router forwards the game's port, but the server couldn't reach your game in your last game ({age}). Something else may be stopping it: another firewall or a security program. Allow the game's two exes (UDP) in it."
+            ),
+            action: "",
+        },
+        (true, false, false) => Check {
+            label: "Firewall",
+            value: "Rules added".into(),
+            tone: "good",
+            detail: "The launcher's rules for your game are in Windows Firewall. The server's check after your next game says whether other players get in.".into(),
+            action: "",
+        },
+        (false, false, _) => Check {
+            label: "Firewall",
+            value: "Rules missing".into(),
+            tone: "warn",
+            detail: "Windows may stop other players reaching your game. Allow adds the rules (Windows asks first).".into(),
+            action: "Allow",
+        },
     }
 }
 
@@ -1259,28 +1288,59 @@ mod checklist_tests {
     }
 
     #[test]
-    fn missing_rules_are_not_called_for_once_the_server_reached_the_game() {
+    fn the_firewall_line_follows_what_the_server_found_in_the_last_game() {
+        use crosscom_client_net::keep::Connection;
+        let at = 100_000;
+        let now = at + 2 * 3600;
         let reached = Connection {
             nat: "consistent".into(),
             forward: None,
             open: Some(true),
-            at: 1000,
+            at,
             beside: false,
         };
-        let c = rules_missing(Some(&reached));
-        assert_eq!((c.value.as_str(), c.tone, c.action), ("Not needed", "good", ""));
-        for last in [
-            None,
-            Some(Connection {
-                open: Some(false),
-                ..reached.clone()
-            }),
-            Some(Connection { open: None, ..reached.clone() }),
+        let refused = Connection {
+            open: Some(false),
+            forward: Some("UPnP 203.0.113.7:2346".into()),
+            ..reached.clone()
+        };
+        let show = |rules: bool, last: Option<&Connection>, now: u64| {
+            let c = firewall_check(rules, last, now);
+            (c.value, c.tone, c.action)
+        };
+        let line = |v: &str, t: &'static str, a: &'static str| (v.to_owned(), t, a);
+
+        // The server got in: confirmed with the rules there, not needed without.
+        assert_eq!(show(true, Some(&reached), now), line("Open · confirmed", "good", ""));
+        assert_eq!(show(false, Some(&reached), now), line("Not needed · open anyway", "good", ""));
+        assert!(firewall_check(true, Some(&reached), now).detail.contains("2 h ago"));
+
+        // The router forwards and the server still didn't get in: something else stops it.
+        assert_eq!(show(true, Some(&refused), now), line("Rules added · still blocked", "warn", ""));
+        assert!(!firewall_check(true, Some(&refused), now).detail.contains("Windows is"));
+        assert_eq!(show(false, Some(&refused), now), line("Rules missing", "warn", "Allow"));
+
+        // Nothing tested: only whether the rules are there.
+        let not_forwarded = Connection { forward: None, ..refused.clone() };
+        let tests = [
+            ("none", None),
+            ("still checking", Some(Connection { open: None, ..reached.clone() })),
+            ("refused without a forward: the router, not Windows", Some(not_forwarded)),
             // A server hosted here can't check from outside: nothing says Windows lets players in.
-            Some(Connection { beside: true, ..reached.clone() }),
-        ] {
-            let c = rules_missing(last.as_ref());
-            assert_eq!((c.value.as_str(), c.tone, c.action), ("Rules missing", "warn", "Allow"), "{last:?}");
+            ("beside", Some(Connection { beside: true, ..reached.clone() })),
+            ("beside, refused", Some(Connection { beside: true, ..refused.clone() })),
+        ];
+        for (why, last) in tests {
+            assert_eq!(show(true, last.as_ref(), now), line("Rules added", "good", ""), "{why}");
+            assert_eq!(show(false, last.as_ref(), now), line("Rules missing", "warn", "Allow"), "{why}");
+        }
+
+        // A day old says nothing: the rules or the router may have changed.
+        for old in [&reached, &refused] {
+            let later = at + CHECK_FRESH + 1;
+            assert_eq!(show(true, Some(old), later), line("Rules added", "good", ""));
+            assert_eq!(show(false, Some(old), later), line("Rules missing", "warn", "Allow"));
+            assert_ne!(show(true, Some(old), at + CHECK_FRESH).0, "Rules added", "the day's last second still counts");
         }
     }
 }

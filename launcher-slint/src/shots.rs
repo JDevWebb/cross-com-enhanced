@@ -136,7 +136,7 @@ fn play_with(w: &AppWindow, info: core::Info) {
     ui::show_checks(
         w,
         &[
-            check("Firewall", "Game allowed", "good", "Windows lets other players reach your game."),
+            check("Firewall", "Open · confirmed", "good", "The server reached your game from the internet in your last game (2 h ago), so Windows lets other players in."),
             check("Port forwarding", "On", "good", "Asked of your router (UPnP, PCP or NAT-PMP) while the game runs."),
             check("Last game", "Open · 2 h ago", "good", "Any player can join the matches you host."),
         ],
