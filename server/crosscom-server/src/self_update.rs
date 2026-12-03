@@ -21,6 +21,8 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -92,15 +94,64 @@ pub fn status(path: &Path) -> Option<Status> {
 #[must_use]
 pub fn update_on_start(logger: &Logger) -> bool {
     update_on_start_with(logger, clients::RELEASE, crosscom_release::latest, |latest| {
+        let exe = std::env::current_exe().map_err(|e| format!("couldn't find this program: {e}"))?;
+        // A release that didn't stay up on this machine isn't tried at every start.
+        if std::fs::read_to_string(failed_marker(&exe)).is_ok_and(|v| v.trim() == latest.version) {
+            return Err(format!(
+                "{} didn't start on this machine before, so it isn't tried again; a newer release will be",
+                latest.version
+            ));
+        }
         let (me, held) = crosscom_release::install_over_running(latest, clients::RELEASE, ASSET)?;
-        let started = std::process::Command::new(&me)
-            .args(std::env::args_os().skip(1))
-            .env(JUST_UPDATED, "1")
-            .spawn()
-            .map_err(|e| format!("the new server is in place, but didn't start ({e}): start it again"));
+        let spawned = std::process::Command::new(&me).args(std::env::args_os().skip(1)).env(JUST_UPDATED, "1").spawn();
         drop(held);
-        started.map(|_| ())
+        let went = match spawned {
+            Ok(mut child) => match stays_up(&mut child, GRACE, Duration::from_millis(250)) {
+                None => return Ok(()),
+                Some(status) => format!("it stopped within {} s ({status})", GRACE.as_secs()),
+            },
+            Err(e) => format!("it didn't start ({e})"),
+        };
+        // The new one is no good here: this one, still running, goes back in its place and carries on.
+        let _ = std::fs::write(failed_marker(&me), &latest.version);
+        match crosscom_release::put_back(&me) {
+            Ok(()) => Err(format!(
+                "{} is in place but {went}: the old release is back, and this server goes on as it was",
+                latest.version
+            )),
+            Err(e) => Err(format!(
+                "{} is in place but {went}, and the old release couldn't be put back ({e}): put {}.old back by hand",
+                latest.version,
+                me.display()
+            )),
+        }
     })
+}
+
+/// How long the old server waits to see that the one it started stays up.
+const GRACE: Duration = Duration::from_secs(20);
+
+/// Where a release that didn't stay up is written down (next to the program).
+#[must_use]
+pub fn failed_marker(exe: &Path) -> PathBuf {
+    crosscom_release::with_suffix(exe, ".update-failed")
+}
+
+/// Watches `child` for `grace`: `None` if it's still running at the end, otherwise how it ended.
+fn stays_up(child: &mut std::process::Child, grace: Duration, poll: Duration) -> Option<std::process::ExitStatus> {
+    let end = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            // Can't tell: not something to undo an update over.
+            Err(_) => return None,
+        }
+        if Instant::now() >= end {
+            return None;
+        }
+        std::thread::sleep(poll);
+    }
 }
 
 fn update_on_start_with(
@@ -274,6 +325,59 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_stops_at_once_is_noticed_and_one_that_stays_isnt() {
+        // `sh` here, `cmd` and `ping` (a few seconds of waiting) on Windows.
+        let spawn = |dies: bool| {
+            let mut c = if cfg!(windows) {
+                let mut c = std::process::Command::new(if dies { "cmd" } else { "ping" });
+                c.args(if dies { vec!["/C", "exit 3"] } else { vec!["-n", "6", "127.0.0.1"] });
+                c
+            } else {
+                let mut c = std::process::Command::new("sh");
+                c.args(["-c", if dies { "exit 3" } else { "sleep 5" }]);
+                c
+            };
+            c.stdout(std::process::Stdio::null()).spawn().unwrap()
+        };
+        let mut dies = spawn(true);
+        let status = stays_up(&mut dies, Duration::from_secs(5), Duration::from_millis(10));
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
+        let mut stays = spawn(false);
+        assert!(stays_up(&mut stays, Duration::from_millis(300), Duration::from_millis(10)).is_none());
+        let _ = stays.kill();
+        let _ = stays.wait();
+    }
+
+    /// What an update that didn't take relies on: the program that was running when it was moved to
+    /// `.old` is still running, and goes back to its place while it runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_can_be_put_back_in_its_place() {
+        let dir = std::env::temp_dir().join(format!("crosscom-runback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("prog.exe");
+        std::fs::copy(r"C:\Windows\System32\ping.exe", &exe).unwrap();
+        let mut running = std::process::Command::new(&exe)
+            .args(["-n", "8", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // The update: the running exe moves aside and the new one takes its place.
+        let old = crosscom_release::with_suffix(&exe, ".old");
+        std::fs::rename(&exe, &old).unwrap();
+        std::fs::write(&exe, "new program").unwrap();
+        assert!(running.try_wait().unwrap().is_none(), "the old one is still running from .old");
+        // It didn't stay up: the old one goes back, while it runs.
+        crosscom_release::put_back(&exe).unwrap();
+        assert!(std::fs::metadata(&exe).unwrap().len() > 1000, "ping.exe is back");
+        assert!(!old.exists());
+        assert!(running.try_wait().unwrap().is_none(), "and keeps running");
+        let _ = running.kill();
+        let _ = running.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn only_a_release_number_newer_than_this_one_is_asked_for() {
         assert_eq!(check_version("0.2.0", "0.1.9", false).as_deref(), Ok("0.2.0"));
         assert!(check_version("0.2.0-dev", "0.1.9", false).is_err());
@@ -322,6 +426,7 @@ mod tests {
         assert!(!dir.path().join("update-request").exists());
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn the_command_asks_and_reports() {
         let dir = tempfile::tempdir().unwrap();

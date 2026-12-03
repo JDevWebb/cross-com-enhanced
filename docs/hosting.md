@@ -629,8 +629,11 @@ cargo run -p crosscom-testbot -- SERVER_ADDRESS NEWNAME x --signup CODE    # a n
 
 **Updates:** the Windows server looks for a newer release each time it starts, checks it against
 the release key as the launcher does (the signature names the version, the file matches
-`SHA256SUMS`), puts it in its own place (the old exe stays beside it as `.old` until the next
-start) and starts it with the same arguments. It's on by default; `auto_update = false`
+`SHA256SUMS`), puts it in its own place and starts it with the same arguments. The old server waits 20
+seconds to see that the new one stays up: if it stops (or doesn't start), the old exe is put
+back, the server goes on as it was, and that release isn't tried again (a `.update-failed` file
+beside the exe names it; a newer release is). The old exe stays beside the new one as `.old`
+until the next ordinary start. It's on by default; `auto_update = false`
 (`CROSSCOM_AUTO_UPDATE=false`) turns it off, and so does a build between releases. It never
 updates while it runs, so nobody is dropped: restart it when you want the new release. The
 server the launcher hosts is the launcher's own copy and doesn't look: it moves with the

@@ -4,7 +4,7 @@
 //!   its secret, `{"secret"}`, shown once. Joining again with an id that exists needs that server's
 //!   current secret as `Authorization: Bearer`, so the token alone can't take a member over.
 //! - `POST /v1/heartbeat` with `Authorization: Bearer <secret>` and `{"version", "auto_update",
-//!   "players_online", "updater": {"state", "version"}}`: every 30 seconds or so. The answer is
+//!   "players_online", "updater": {"state", "version", "at"}}`: every 30 seconds or so. The answer is
 //!   `{}`, or `{"update": {"version": "0.2.0", "rollback": false}}` when the server should move to
 //!   that release (it passes it to its root updater, which checks the release against the release
 //!   key: this only says which and when).
@@ -140,6 +140,8 @@ struct Beat {
 struct UpdaterIn {
     state: String,
     version: String,
+    #[serde(default)]
+    at: i64,
 }
 
 /// A release number or a development build's (`0.2.0`, `0.2.0-dev`): short, and nothing else.
@@ -168,12 +170,13 @@ async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
         return error(StatusCode::BAD_REQUEST, "send {\"version\", \"auto_update\", \"players_online\", \"updater\"}");
     };
     let updater = match beat.updater {
-        Some(u) if !(matches!(u.state.as_str(), "ok" | "failed" | "rolled-back") && version_ok(&u.version)) => {
+        Some(u) if !(matches!(u.state.as_str(), "ok" | "failed" | "rolled-back") && version_ok(&u.version) && u.at >= 0) => {
             return error(StatusCode::BAD_REQUEST, "the updater's state isn't one it reports");
         }
         Some(u) => Some(Updater {
             state: u.state,
             version: u.version,
+            at: u.at,
         }),
         None => None,
     };
@@ -326,5 +329,23 @@ mod tests {
         app.last_beat.lock().unwrap().clear();
         assert_eq!(call(&app, "/v1/heartbeat", Some(&secret), &beat("0.1.9", 0)).await.1, json!({}));
         assert_eq!(app.store.rollout().unwrap().stage, Stage::Rolling);
+    }
+
+    #[tokio::test]
+    async fn a_server_whose_updater_failed_is_told_again_after_a_retry() {
+        let (app, token) = app();
+        let secret = joined(&app, &token, "eu1").await;
+        app.store.with_rollout(|r| rollout::release_found(r, "0.2.0", 1_000_000)).unwrap();
+        let failed = |at: i64| json!({"version": "0.1.9", "auto_update": true, "players_online": 0, "updater": {"state": "failed", "version": "0.2.0", "at": at}});
+        let told = json!({"update": {"version": "0.2.0", "rollback": false}});
+        let beat_with = |body: serde_json::Value| {
+            app.last_beat.lock().unwrap().clear();
+            let (app, secret) = (&app, &secret);
+            async move { call(app, "/v1/heartbeat", Some(secret), &body.to_string()).await.1 }
+        };
+        assert_eq!(beat_with(failed(500)).await, json!({}), "its updater refused 0.2.0: not told again");
+        assert_eq!(app.store.retry(Some("eu1")).unwrap(), 1);
+        assert_eq!(beat_with(failed(500)).await, told, "that failure is set aside by the retry");
+        assert_eq!(beat_with(failed(900)).await, json!({}), "a new failure after it counts again");
     }
 }

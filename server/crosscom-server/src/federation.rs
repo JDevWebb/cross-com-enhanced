@@ -114,7 +114,7 @@ pub fn told(answer: &str) -> Option<(String, bool)> {
 pub fn beat(auto_update: bool, players: u32, status: Option<&self_update::Status>) -> Value {
     let mut beat = json!({ "version": clients::RELEASE, "auto_update": auto_update, "players_online": players });
     if let Some(s) = status {
-        beat["updater"] = json!({ "state": s.state, "version": s.version });
+        beat["updater"] = json!({ "state": s.state, "version": s.version, "at": s.at });
     }
     beat
 }

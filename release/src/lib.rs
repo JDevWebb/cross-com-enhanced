@@ -423,6 +423,24 @@ fn swap_in(exe: &Path, new: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Puts the program an update kept (`<exe>.old`) back in `exe`'s place, over whatever is there now.
+/// For an update whose new program didn't stay up: the old one, still running, carries on.
+///
+/// # Errors
+/// There's no `.old`, or the files can't be moved (the new program is still running, say).
+pub fn put_back(exe: &Path) -> std::io::Result<()> {
+    let old = with_suffix(exe, ".old");
+    if !old.exists() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "there's no previous program to put back"));
+    }
+    match std::fs::remove_file(exe) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::rename(old, exe)
+}
+
 /// Deletes the previous program an update left behind.
 pub fn clean_up() {
     let Ok(me) = std::env::current_exe() else { return };
@@ -461,6 +479,25 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn the_kept_program_goes_back_over_the_new_one() {
+        let dir = std::env::temp_dir().join(format!("crosscom-putback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("prog");
+        assert!(put_back(&exe).is_err(), "nothing kept");
+        std::fs::write(&exe, "new").unwrap();
+        std::fs::write(with_suffix(&exe, ".old"), "old").unwrap();
+        put_back(&exe).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        assert!(!with_suffix(&exe, ".old").exists());
+        // The new one already gone is fine too.
+        std::fs::write(with_suffix(&exe, ".old"), "older").unwrap();
+        std::fs::remove_file(&exe).unwrap();
+        put_back(&exe).unwrap();
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "older");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

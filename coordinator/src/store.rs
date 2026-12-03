@@ -78,7 +78,7 @@ impl Store {
                id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, joined_at INTEGER NOT NULL,
                version TEXT NOT NULL DEFAULT '', auto_update INTEGER NOT NULL DEFAULT 0,
                players INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0,
-               updater_state TEXT, updater_version TEXT);
+               updater_state TEXT, updater_version TEXT, updater_at INTEGER, cleared_at INTEGER);
              CREATE TABLE IF NOT EXISTS releases (version TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS rollout (
                id INTEGER PRIMARY KEY CHECK (id = 1), target TEXT, previous TEXT, stage TEXT NOT NULL,
@@ -156,7 +156,7 @@ impl Store {
     pub fn heartbeat(&self, id: &str, report: &Report<'_>, now: i64) -> Result<(), String> {
         self.db()
             .execute(
-                "UPDATE servers SET version = ?2, auto_update = ?3, players = ?4, last_seen = ?5, updater_state = ?6, updater_version = ?7 WHERE id = ?1",
+                "UPDATE servers SET version = ?2, auto_update = ?3, players = ?4, last_seen = ?5, updater_state = ?6, updater_version = ?7, updater_at = ?8 WHERE id = ?1",
                 params![
                     id,
                     report.version,
@@ -164,7 +164,8 @@ impl Store {
                     report.players,
                     now,
                     report.updater.map(|u| u.state.as_str()),
-                    report.updater.map(|u| u.version.as_str())
+                    report.updater.map(|u| u.version.as_str()),
+                    report.updater.map(|u| u.at)
                 ],
             )
             .map(|_| ())
@@ -176,7 +177,7 @@ impl Store {
     pub fn members(&self) -> Result<Vec<Member>, String> {
         let db = self.db();
         let mut stmt = db
-            .prepare("SELECT id, version, auto_update, players, last_seen, updater_state, updater_version FROM servers ORDER BY id")
+            .prepare("SELECT id, version, auto_update, players, last_seen, updater_state, updater_version, updater_at, cleared_at FROM servers ORDER BY id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -188,11 +189,27 @@ impl Store {
                     auto_update: r.get(2)?,
                     players: r.get(3)?,
                     last_seen: r.get(4)?,
-                    updater: state.zip(version).map(|(state, version)| Updater { state, version }),
+                    updater: state.zip(version).map(|(state, version)| Updater {
+                        state,
+                        version,
+                        at: r.get::<_, Option<i64>>(7).ok().flatten().unwrap_or(0),
+                    }),
+                    cleared: r.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// Lets servers (one, or all) whose updater failed be told again: the failure on file is set
+    /// aside, a new one counts. Gives how many had one.
+    pub fn retry(&self, id: Option<&str>) -> Result<usize, String> {
+        self.db()
+            .execute(
+                "UPDATE servers SET cleared_at = updater_at WHERE updater_state IN ('failed', 'rolled-back') AND (?1 IS NULL OR id = ?1)",
+                params![id],
+            )
+            .map_err(|e| e.to_string())
     }
 
     pub fn remove_server(&self, id: &str) -> Result<bool, String> {
@@ -324,6 +341,7 @@ mod tests {
         let updater = Updater {
             state: "ok".into(),
             version: "0.2.0".into(),
+            at: 77,
         };
         s.heartbeat(
             "eu1",
@@ -337,6 +355,26 @@ mod tests {
         let m = &s.members().unwrap()[0];
         assert_eq!((m.version.as_str(), m.auto_update, m.players, m.last_seen), ("0.2.0", true, 2, 50));
         assert_eq!(m.updater.as_ref(), Some(&updater));
+        // A failure on file is set aside by a retry, for that server or all.
+        let failed = Updater {
+            state: "failed".into(),
+            version: "0.2.1".into(),
+            at: 90,
+        };
+        s.heartbeat(
+            "eu1",
+            &Report {
+                updater: Some(&failed),
+                ..report("0.2.0")
+            },
+            60,
+        )
+        .unwrap();
+        assert_eq!(s.members().unwrap()[0].cleared, None);
+        assert_eq!(s.retry(Some("nobody")).unwrap(), 0);
+        assert_eq!(s.retry(Some("eu1")).unwrap(), 1);
+        assert_eq!(s.members().unwrap()[0].cleared, Some(90));
+        assert_eq!(s.retry(None).unwrap(), 1);
         assert!(s.remove_server("eu1").unwrap());
         assert!(!s.remove_server("eu1").unwrap());
     }

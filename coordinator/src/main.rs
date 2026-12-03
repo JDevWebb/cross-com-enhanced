@@ -20,6 +20,7 @@ const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
   pin | unpin                              new releases don't (do) start a rollout on their own
   halt [WHY]                               stop where it is
   rollback                                 every server back to the release before, at once
+  retry [ID]                               tell a server (or all) whose updater failed to move again (its updater still waits out its own hour)
   remove-server ID                         a server leaves";
 
 /// How often the rollout is moved along.
@@ -87,6 +88,11 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
         ["halt"] => store.with_rollout(|r| rollout::halt(r, "stopped by an admin")),
         ["halt", why] => store.with_rollout(|r| rollout::halt(r, why)),
         ["rollback"] => store.with_rollout(|r| rollout::roll_back(r, t))?,
+        ["retry"] | ["retry", _] => {
+            let n = store.retry(args.get(1).copied())?;
+            println!("{n} server(s) had a failed update set aside.");
+            Ok(())
+        }
         ["remove-server", id] => {
             if store.remove_server(id)? {
                 Ok(())

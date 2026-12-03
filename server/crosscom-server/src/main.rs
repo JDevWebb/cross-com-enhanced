@@ -184,7 +184,9 @@ fn main() -> ExitCode {
     if cfg!(windows) && config.auto_update && matches!(command, Command::Serve) && self_update::update_on_start(&logger(&config.log_level)) {
         return ExitCode::SUCCESS;
     }
-    if cfg!(windows) {
+    // The server an update started leaves the old program (`.old`) alone: the old one is still
+    // running, watching whether this one stays up, and is deleted at the next ordinary start.
+    if cfg!(windows) && std::env::var_os(self_update::JUST_UPDATED).is_none() {
         std::thread::spawn(crosscom_release::clean_up);
     }
     match &command {

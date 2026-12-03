@@ -86,11 +86,15 @@ pub struct Updater {
     pub state: String,
     /// The release it was about.
     pub version: String,
+    /// When it reported that (the server's own clock): tells one report from another.
+    pub at: i64,
 }
 
 impl Updater {
-    fn failed_for(&self, target: &str) -> bool {
-        self.version == target && matches!(self.state.as_str(), "failed" | "rolled-back")
+    /// It refused or went back from `target`, in a report an admin hasn't `retry`d (`cleared` is
+    /// the `at` of the report they let go).
+    fn failed_for(&self, target: &str, cleared: Option<i64>) -> bool {
+        self.version == target && matches!(self.state.as_str(), "failed" | "rolled-back") && cleared != Some(self.at)
     }
 }
 
@@ -104,6 +108,8 @@ pub struct Member {
     pub players: u32,
     pub last_seen: i64,
     pub updater: Option<Updater>,
+    /// The `at` of the failed report an admin said to retry past (see [`Updater::failed_for`]).
+    pub cleared: Option<i64>,
 }
 
 impl Member {
@@ -223,7 +229,7 @@ pub fn update_for(r: &Rollout, m: &Member, now: i64) -> Option<String> {
         return None;
     }
     // Not again and again at a server whose updater just said no to this release.
-    if m.updater.as_ref().is_some_and(|u| u.failed_for(target)) {
+    if m.updater.as_ref().is_some_and(|u| u.failed_for(target, m.cleared)) {
         return None;
     }
     // A server that comes in after the rollout was done is told as well.
@@ -247,6 +253,7 @@ mod tests {
             players,
             last_seen: T0,
             updater: None,
+            cleared: None,
         }
     }
 
@@ -362,16 +369,30 @@ mod tests {
         m.updater = Some(Updater {
             state: "failed".into(),
             version: "0.2.0".into(),
+            at: 100,
         });
         assert_eq!(update_for(&r, &m, T0), None, "its updater refused this release");
         m.updater = Some(Updater {
             state: "rolled-back".into(),
             version: "0.2.0".into(),
+            at: 100,
         });
         assert_eq!(update_for(&r, &m, T0), None, "or went back from it");
+        // An admin's retry lets that report go; the same one doesn't block again, a new one does.
+        m.updater = Some(Updater {
+            state: "failed".into(),
+            version: "0.2.0".into(),
+            at: 100,
+        });
+        m.cleared = Some(100);
+        assert_eq!(update_for(&r, &m, T0), Some("0.2.0".into()), "retried");
+        m.updater.as_mut().unwrap().at = 200;
+        assert_eq!(update_for(&r, &m, T0), None, "it failed again after the retry");
+        m.cleared = None;
         m.updater = Some(Updater {
             state: "failed".into(),
             version: "0.1.5".into(),
+            at: 100,
         });
         assert_eq!(update_for(&r, &m, T0), Some("0.2.0".into()), "an older failure doesn't count");
         m.auto_update = false;
