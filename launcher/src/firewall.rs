@@ -637,8 +637,14 @@ mod tests {
             protocol: "UDP",
         };
         let script = script(std::slice::from_ref(&rule), Path::new(NETSH), Path::new(REPORT)).unwrap();
-        assert!(script.contains(r"-Program 'E:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe'"), "{script}");
-        assert!(script.contains(r"('program=' + 'E:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe')"), "{script}");
+        assert!(
+            script.contains(r"-Program 'E:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe'"),
+            "{script}"
+        );
+        assert!(
+            script.contains(r"('program=' + 'E:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe')"),
+            "{script}"
+        );
         assert!(!script.contains("E:/"), "{script}");
         // The listing netsh gives back has backslashes, and counts as this rule's.
         let shown = "Rule Name: x\nProgram: E:\\Games\\Tom Clancy's Ghost Recon Future Soldier\\Future Soldier DX11.exe\nProtocol: UDP";
