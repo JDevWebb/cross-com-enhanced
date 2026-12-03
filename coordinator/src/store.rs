@@ -106,7 +106,7 @@ impl Store {
         Ok(token)
     }
 
-    fn is_join_token(&self, token: &str) -> bool {
+    pub fn is_join_token(&self, token: &str) -> bool {
         let stored: Option<String> = self
             .db()
             .query_row("SELECT value FROM meta WHERE key = 'join_token_hash'", [], |r| r.get(0))

@@ -37,7 +37,9 @@ use crate::store::Store;
 
 /// The biggest body taken: a join or a heartbeat is a few hundred bytes.
 const MAX_BODY: usize = 4096;
-/// Joins allowed a minute, all together: the token is a secret, but guessing it costs nothing else.
+/// Wrong-token joins answered a minute, all together. The token is 256 random bits, so guessing
+/// it can't work; this only keeps junk cheap. A join with the right token is never counted, so
+/// whoever sends junk can't stop a real server from joining.
 const JOINS_PER_MINUTE: usize = 10;
 /// A server's heartbeats come this far apart at least (seconds).
 const MIN_GAP: i64 = 5;
@@ -101,14 +103,6 @@ struct JoinAsk {
 
 async fn join(State(app): State<Arc<App>>, req: Request) -> Reply {
     let now = (app.clock)();
-    {
-        let mut joins = app.joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        joins.retain(|t| now - t < 60);
-        if joins.len() >= JOINS_PER_MINUTE {
-            return error(StatusCode::TOO_MANY_REQUESTS, "too many joins: try again in a minute");
-        }
-        joins.push(now);
-    }
     let current = bearer(req.headers()).map(str::to_owned);
     let bytes = match body(req.into_body()).await {
         Ok(b) => b,
@@ -117,6 +111,15 @@ async fn join(State(app): State<Arc<App>>, req: Request) -> Reply {
     let Ok(ask) = serde_json::from_slice::<JoinAsk>(&bytes) else {
         return error(StatusCode::BAD_REQUEST, "send {\"token\", \"server_id\"}");
     };
+    if !app.store.is_join_token(&ask.token) {
+        let mut joins = app.joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        joins.retain(|t| now - t < 60);
+        if joins.len() >= JOINS_PER_MINUTE {
+            return error(StatusCode::TOO_MANY_REQUESTS, "too many wrong tokens: try again in a minute");
+        }
+        joins.push(now);
+        return error(StatusCode::FORBIDDEN, "that isn't this network's join token");
+    }
     match app.store.join(&ask.token, &ask.server_id, current.as_deref(), now) {
         Ok(secret) => (StatusCode::OK, Json(json!({ "secret": secret }))),
         Err(JoinError::Token) => error(StatusCode::FORBIDDEN, "that isn't this network's join token"),
@@ -260,8 +263,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn joins_are_limited_whatever_the_token() {
-        let (app, _token) = app();
+    async fn wrong_tokens_are_limited_but_a_right_one_always_joins() {
+        let (app, token) = app();
         for _ in 0..JOINS_PER_MINUTE {
             assert_eq!(
                 call(&app, "/v1/join", None, &json!({"token": "x", "server_id": "a"}).to_string()).await.0,
@@ -272,6 +275,8 @@ mod tests {
             call(&app, "/v1/join", None, &json!({"token": "x", "server_id": "a"}).to_string()).await.0,
             StatusCode::TOO_MANY_REQUESTS
         );
+        let secret = joined(&app, &token, "eu1").await;
+        assert!(!secret.is_empty(), "junk from elsewhere doesn't keep a real server out");
     }
 
     #[tokio::test]
