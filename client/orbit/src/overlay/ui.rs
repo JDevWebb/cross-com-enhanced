@@ -405,15 +405,10 @@ impl Overlay {
         }
     }
 
-    /// The lobby this game is in, and the lobbies it makes: how many players a Quick Match or
-    /// squad room it hosts needs before its countdown starts, and the most players its lobbies
-    /// take.
+    /// The lobby this game is in: how many players a Quick Match or squad room it hosts needs
+    /// before its countdown starts.
     fn lobby_page(&self, ui: &Ui) {
         use crate::lobby::Kind;
-        self.most_players(ui);
-        ui.spacing();
-        ui.separator();
-        ui.spacing();
         let Some(lobby) = crate::lobby::current() else {
             ui.text_wrapped("Host a Quick Match or a squad room to set how many players it needs before its countdown starts. Change it before the match starts.");
             return;
@@ -448,22 +443,6 @@ impl Overlay {
     fn note(&self, ui: &Ui, text: &str) {
         let _t = ui.push_style_color(StyleColor::Text, MUTED);
         ui.text_wrapped(text);
-    }
-
-    /// The most players of the lobbies this game makes from now on.
-    fn most_players(&self, ui: &Ui) {
-        use crosscom_client_common::lobby_size::FEWEST;
-        use crosscom_client_common::lobby_size::MOST;
-        let most = crate::lobby::most().unwrap_or(MOST);
-        if let Some(chosen) = self.stepper(ui, "most", "Most players", most, FEWEST, MOST) {
-            crate::lobby::choose_most((chosen < MOST).then_some(chosen));
-        }
-        let note = if most < MOST {
-            format!("Lobbies you make from now on take at most {most} players (Guerrilla and co-op take 4 at most). A lobby's size is fixed when it's made: leave and make it again to change it.")
-        } else {
-            "Lobbies you make take as many players as the game's own sizes: 12 in a Quick Match, 4 in Guerrilla and co-op. A lobby's size is fixed when it's made.".to_owned()
-        };
-        self.note(ui, &note);
     }
 
     /// A label and a number with - and + beside it; the new number when one was pressed.

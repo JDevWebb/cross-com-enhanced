@@ -8,7 +8,6 @@ pub mod dlc;
 pub mod exe;
 pub mod http;
 pub mod lobby_join;
-pub mod lobby_size;
 pub mod logging;
 pub mod profiles;
 pub mod quick_match;

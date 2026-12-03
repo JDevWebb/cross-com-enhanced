@@ -123,7 +123,7 @@ Players have no password. The first time it runs, the launcher makes your **iden
 
 ### The in-game overlay
 
-<kbd>F5</kbd> opens a panel over the game: the server's status and how many players are online, its news, **leaderboards for every player on the server**, by mode, and the **Lobby** tab: how many players the Quick Match or squad room you host needs before its countdown starts, and the most players the lobbies you make take (2 to 12). While it's open the game gets no mouse or keyboard; <kbd>F5</kbd> or <kbd>Esc</kbd> closes it.
+<kbd>F5</kbd> opens a panel over the game: the server's status and how many players are online, its news, **leaderboards for every player on the server**, by mode, and the **Lobby** tab: how many players the Quick Match or squad room you host needs before its countdown starts. While it's open the game gets no mouse or keyboard; <kbd>F5</kbd> or <kbd>Esc</kbd> closes it.
 
 <table>
 <tr>
@@ -225,7 +225,6 @@ Tested end to end on real copies of the game, on Windows 11 and under Wine on Li
 **Known limitations:**
 
 - **The game runs fullscreen only.** It has no windowed setting, and writes `Fullscreen True` back to its settings each time it starts.
-- **A lobby's size is fixed when it's made.** The overlay's *Most players* applies to the lobbies you make next, so leave and make the lobby again to change it.
 
 ## Reporting a problem
 

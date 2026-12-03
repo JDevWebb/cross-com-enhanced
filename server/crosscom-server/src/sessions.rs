@@ -93,9 +93,11 @@ pub const PRIVATE_TAKEN: u32 = 6;
 /// own. A search may be offered a lobby whose packs it has: not only one with the same packs, or
 /// players with different packs would never meet.
 pub const PACKS: u32 = 115;
-/// A Quick Match's size, as the game made it (12, or 8 in the smaller size), and as a search asks
-/// for it. A host may make its lobbies smaller (the overlay's most players): such a lobby is offered
-/// to searches for its mode's size too.
+/// A Quick Match's size, as its host's game made it: 12 or 16 for the same mode (some games
+/// make one, some the other), and smaller from clients that let a host choose. A search sends
+/// its own game's, which says nothing about the lobbies it can join, so a search is offered
+/// lobbies of any size that have room (players whose games make different sizes would
+/// otherwise never meet).
 pub const SIZE: u32 = 114;
 /// The kind of match (2 Quick Match, 3 squad match), as a session has it and a search asks.
 pub const MATCH_TYPE: u32 = 101;
@@ -198,7 +200,7 @@ impl Session {
             _ if squad_search && SQUAD_SEARCH_RANGE.contains(&id) => true,
             PUBLIC_SLOTS => free >= value.max(1),
             PACKS => self.attribute(id).is_some_and(|lobby| lobby & !value == 0),
-            SIZE => self.attribute(id).is_some_and(|lobby| lobby <= value),
+            SIZE => true,
             _ => self.attribute(id) == Some(value),
         })
     }
@@ -577,8 +579,6 @@ impl Sessions {
         (reachability.seen == seen).then_some(reachability.forward?.0)
     }
 
-    /// The URLs `pid` registered that may be passed on, without the server's view.
-    pub fn registered(&self, pid: u32) -> Vec<StationURL> {
     /// The port of `pid`'s peer-to-peer socket on its own machine: its client's report, else the
     /// one it registered at an address other than where the server sees it.
     pub fn local_port(&self, pid: u32) -> Option<u16> {
@@ -590,6 +590,8 @@ impl Sessions {
         kept.iter().find(|u| u.scheme == "udp" && u.address != observed.address).map(|u| u.port)
     }
 
+    /// The URLs `pid` registered that may be passed on, without the server's view.
+    pub fn registered(&self, pid: u32) -> Vec<StationURL> {
         self.lock().urls.get(&pid).map(|(_, kept)| kept.clone()).unwrap_or_default()
     }
 
@@ -1380,13 +1382,17 @@ mod tests {
     }
 
     #[test]
-    fn a_smaller_lobby_is_offered_to_searches_for_its_size() {
+    fn a_lobby_is_offered_to_searches_whatever_size_they_ask_for() {
         let sessions = Sessions::default();
         let small = sessions.create(10, 1, &[(7, 0), (3, 4), (4, 0), (116, 2), (114, 4)]).unwrap();
         let search = [(3, 1), (116, 2), (114, 12)];
         assert!(sessions.get(small).unwrap().matches(&search));
-        // Not a bigger one to a smaller search, and not once its own slots are taken.
-        assert!(!sessions.get(small).unwrap().matches(&[(3, 1), (116, 2), (114, 2)]));
+        // A bigger one to a smaller search too: the size is the host's choice.
+        assert!(sessions.get(small).unwrap().matches(&[(3, 1), (116, 2), (114, 2)]));
+        let big = sessions.create(20, 1, &[(7, 0), (3, 16), (4, 0), (116, 2), (114, 16)]).unwrap();
+        assert!(sessions.get(big).unwrap().matches(&search));
+        // Another mode's isn't, and not once its own slots are taken.
+        assert!(!sessions.get(big).unwrap().matches(&[(3, 1), (116, 3), (114, 12)]));
         sessions.add(small, &[11, 12, 13], &[]).unwrap();
         assert!(!sessions.get(small).unwrap().matches(&search));
     }
