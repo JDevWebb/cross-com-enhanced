@@ -123,7 +123,10 @@ async fn join(State(app): State<Arc<App>>, req: Request) -> Reply {
     match app.store.join(&ask.token, &ask.server_id, current.as_deref(), now) {
         Ok(secret) => (StatusCode::OK, Json(json!({ "secret": secret }))),
         Err(JoinError::Token) => error(StatusCode::FORBIDDEN, "that isn't this network's join token"),
-        Err(JoinError::Taken) => error(StatusCode::CONFLICT, "that server id is taken: a server joins again with its own secret"),
+        Err(JoinError::Taken) => error(
+            StatusCode::CONFLICT,
+            "that server id is in use: a server joins again with its own secret, or with the token once it has been silent for 5 minutes",
+        ),
         Err(JoinError::Id) => error(StatusCode::BAD_REQUEST, "a server id is 1-64 letters, digits and hyphens"),
     }
 }
