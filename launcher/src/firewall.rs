@@ -98,6 +98,40 @@ fn rule_name(program: &Path) -> String {
     format!("{RULE} ({exe})")
 }
 
+/// `path` as Windows Firewall takes a program's path: backslashes only, no doubled ones, and no
+/// `\\?\` prefix. Ubisoft Connect records its install folders with forward slashes and a
+/// trailing one (`E:/Games/Tom Clancy's Ghost Recon Future Soldier/`); a rule for a path like
+/// that is refused ("The application contains invalid characters"), by `netsh` too.
+#[must_use]
+pub fn windows_path(path: &str) -> String {
+    let path = path.replace('/', "\\");
+    // `\\?\C:\x` is `C:\x`; `\\?\UNC\server\share` is `\\server\share`.
+    let path = match path.strip_prefix(r"\\?\") {
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(unc) => format!(r"\\{unc}"),
+            None => rest.to_owned(),
+        },
+        None => path,
+    };
+    // A network path keeps the two it starts with; no other doubles stay.
+    let (start, rest) = match path.strip_prefix(r"\\") {
+        Some(rest) => (r"\\", rest),
+        None => ("", path.as_str()),
+    };
+    let mut out = String::from(start);
+    for part in rest.split('\\').filter(|part| !part.is_empty()) {
+        if !out.is_empty() && !out.ends_with('\\') {
+            out.push('\\');
+        }
+        out.push_str(part);
+    }
+    if out.ends_with(':') {
+        // A drive on its own: `C:` is the folder the process is in on that drive; `C:\` is its root.
+        out.push('\\');
+    }
+    out
+}
+
 /// The characters PowerShell takes as a single quote: `'` and the typographic ones.
 const SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
 
@@ -150,7 +184,7 @@ pub fn script(rules: &[Rule], netsh: &Path, report: &Path) -> Result<String, Str
     ];
     let mut fallback = Vec::new();
     for rule in rules {
-        let program = rule.program.to_string_lossy();
+        let program = windows_path(&rule.program.to_string_lossy());
         quotable(&program)?;
         quotable(&rule.name)?;
         let (path, name) = (quote(&program), quote(&rule.name));
@@ -215,7 +249,7 @@ fn report_file() -> Option<PathBuf> {
 fn shows_rule(shown: &str, program: &Path, protocol: &str) -> bool {
     let shown = shown.to_lowercase();
     let protocol = protocol.to_lowercase();
-    shown.contains(&program.to_string_lossy().to_lowercase()) && shown.lines().any(|line| line.split_whitespace().last().is_some_and(|value| value == protocol))
+    shown.contains(&windows_path(&program.to_string_lossy()).to_lowercase()) && shown.lines().any(|line| line.split_whitespace().last().is_some_and(|value| value == protocol))
 }
 
 /// The script as PowerShell's `-EncodedCommand` takes it: UTF-16LE, base64.
@@ -577,6 +611,39 @@ mod tests {
 
     const NETSH: &str = r"C:\Windows\System32\netsh.exe";
     const REPORT: &str = r"C:\Users\Kozak\AppData\Local\Temp\crosscom-firewall-1.txt";
+
+    #[test]
+    fn a_path_ubisoft_connect_recorded_is_given_to_windows_with_backslashes() {
+        for (recorded, said) in [
+            ("E:/Games/Tom Clancy's Ghost Recon Future Soldier/", r"E:\Games\Tom Clancy's Ghost Recon Future Soldier"),
+            ("E:/Games//Future Soldier\\sub/", r"E:\Games\Future Soldier\sub"),
+            (r"\\?\E:\Games\Future Soldier", r"E:\Games\Future Soldier"),
+            (r"\\?\UNC\nas\games\Future Soldier", r"\\nas\games\Future Soldier"),
+            (r"\\nas\games\Future Soldier", r"\\nas\games\Future Soldier"),
+            (r"C:\Games\Future Soldier", r"C:\Games\Future Soldier"),
+            ("D:/", r"D:\"),
+        ] {
+            assert_eq!(windows_path(recorded), said, "{recorded}");
+            assert_eq!(windows_path(said), said, "already right: {said}");
+        }
+    }
+
+    #[test]
+    fn the_rule_for_a_game_in_a_folder_ubisoft_connect_recorded_names_the_exe_with_backslashes() {
+        let program = PathBuf::from("E:/Games/Tom Clancy's Ghost Recon Future Soldier/").join("Future Soldier DX11.exe");
+        let rule = Rule {
+            name: rule_name(&program),
+            program,
+            protocol: "UDP",
+        };
+        let script = script(std::slice::from_ref(&rule), Path::new(NETSH), Path::new(REPORT)).unwrap();
+        assert!(script.contains(r"-Program 'E:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe'"), "{script}");
+        assert!(script.contains(r"('program=' + 'E:\Games\Tom Clancy''s Ghost Recon Future Soldier\Future Soldier DX11.exe')"), "{script}");
+        assert!(!script.contains("E:/"), "{script}");
+        // The listing netsh gives back has backslashes, and counts as this rule's.
+        let shown = "Rule Name: x\nProgram: E:\\Games\\Tom Clancy's Ghost Recon Future Soldier\\Future Soldier DX11.exe\nProtocol: UDP";
+        assert!(shows_rule(shown, &rule.program, "UDP"));
+    }
 
     #[test]
     fn when_the_cmdlets_fail_netsh_adds_the_rules_and_only_then_the_script_says_why() {

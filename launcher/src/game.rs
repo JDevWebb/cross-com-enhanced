@@ -51,7 +51,7 @@ pub fn candidates() -> Vec<PathBuf> {
     if let Ok(installs) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs") {
         for id in installs.enum_keys().flatten() {
             if let Ok(dir) = installs.open_subkey(&id).and_then(|k| k.get_value::<String, _>("InstallDir")) {
-                found.push(PathBuf::from(dir));
+                found.push(PathBuf::from(crate::firewall::windows_path(&dir)));
             }
         }
     }
