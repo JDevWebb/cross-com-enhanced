@@ -118,14 +118,27 @@ pub(crate) fn install() {
             if first {
                 debug!("Watching the game's reasons for leaving a lobby");
             }
+            #[cfg(target_arch = "x86")]
+            let first_load = first;
             first = false;
             // Each load starts its menus afresh.
             let mut last: Option<(u32, u32)> = None;
             #[cfg(target_arch = "x86")]
-            let mut traced = if crate::CONFIG.get().is_none_or(crosscom_client_common::config::Config::traces_reasons) {
-                trace(base)
-            } else {
-                None
+            let mut traced = match crate::CONFIG.get() {
+                Some(config) if !config.traces_reasons() => {
+                    if first_load {
+                        info!(
+                            "The game's reason code isn't traced ({})",
+                            if config.reason_trace {
+                                "the server turned it off"
+                            } else {
+                                "reason_trace = false in crosscom.toml"
+                            }
+                        );
+                    }
+                    None
+                }
+                _ => trace(base),
             };
             while crate::memory::module(MODULE) == Some(base) {
                 if let Some(now) = state(menus) {
