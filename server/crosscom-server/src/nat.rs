@@ -172,7 +172,8 @@ impl NatTraversal {
             if !self.sessions.share(caller, other) && !self.sessions.hosts_public(other) && !self.hosts_squad_room_for(other, caller) {
                 warn!(
                     logger,
-                    "Not probing {other:#x} for {caller:#x}: not in a session together, nor hosting a public one or a room of its squad"
+                    "Not probing {other:#x} for {caller:#x}: not in a session together, nor hosting a public one or a room of its squad";
+                    "caller_in" => self.sessions.standing(caller), "target_in" => self.sessions.standing(other)
                 );
                 continue;
             }

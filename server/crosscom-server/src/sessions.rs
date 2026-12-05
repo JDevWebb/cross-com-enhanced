@@ -943,6 +943,39 @@ impl Sessions {
         })
     }
 
+    /// Where `pid` stands in each session it has to do with, for the log: `key:role/members`,
+    /// the role being host, joined (it joined itself), added (a host added it, and it hasn't
+    /// joined), wanting (it chose the session) or invited. `none` when it's in no session.
+    #[must_use]
+    pub fn standing(&self, pid: u32) -> String {
+        let inner = self.lock();
+        let parts: Vec<String> = inner
+            .sessions
+            .iter()
+            .filter_map(|(k, s)| {
+                let role = if s.host == pid {
+                    "host"
+                } else if s.joined(pid) {
+                    "joined"
+                } else if s.has(pid) {
+                    "added"
+                } else if s.wanting.contains(&pid) {
+                    "wanting"
+                } else if s.invited.iter().any(|i| i.pid == pid) {
+                    "invited"
+                } else {
+                    return None;
+                };
+                Some(format!("{}:{role}/{}", k.1, s.participants.len()))
+            })
+            .collect();
+        if parts.is_empty() {
+            "none".to_owned()
+        } else {
+            parts.join(" ")
+        }
+    }
+
     /// Whether `pid` hosts a session a search may offer: anyone may be on their way into it.
     pub fn hosts_public(&self, pid: u32) -> bool {
         self.lock().sessions.values().any(|s| s.host == pid && s.matches(&[]))
@@ -976,6 +1009,20 @@ mod tests {
         assert_eq!(sessions.get(key).unwrap().host, 11, "the next player hosts");
         sessions.remove(key, &[11]).unwrap();
         assert!(sessions.get(key).is_none(), "the last one out ends it");
+    }
+
+    #[test]
+    fn a_players_standing_says_which_sessions_it_is_in_and_how() {
+        let sessions = Sessions::default();
+        assert_eq!(sessions.standing(10), "none");
+        let key = sessions.create(10, 1, &[(3, 6), (7, 1)]).unwrap();
+        sessions.add(key, &[11], &[]).unwrap();
+        assert_eq!(sessions.standing(10), format!("{}:host/2", key.1));
+        // Added by the host, not joined by itself: not the same as being in.
+        assert_eq!(sessions.standing(11), format!("{}:added/2", key.1));
+        sessions.join(11, key).unwrap();
+        assert_eq!(sessions.standing(11), format!("{}:joined/2", key.1));
+        assert_eq!(sessions.standing(12), "none");
     }
 
     #[test]

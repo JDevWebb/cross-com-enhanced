@@ -293,7 +293,9 @@ impl Connections {
                 "{pid:#x}'s join of {key:?} ended after {} s: {outcome}", record.seconds;
                 "host" => format!("{:#x}", o.host), "probes" => o.probes, "same_network" => record.same_network,
                 "forwarded" => record.forwarded, "host_forwarded" => record.host_forwarded,
-                "nat" => &record.nat, "host_nat" => &record.host_nat
+                "nat" => &record.nat, "host_nat" => &record.host_nat,
+                "player_in" => sessions.standing(pid), "host_in" => sessions.standing(o.host),
+                "members" => sessions.get(key).map_or(0, |s| s.participants.len())
             );
         }
         // A join that failed at once, between two networks: their games can't reach each other.

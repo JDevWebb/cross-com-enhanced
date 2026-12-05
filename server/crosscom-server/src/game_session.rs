@@ -645,7 +645,8 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             return Err(error(e));
         }
         let now = self.sessions.get(k).map_or(0, |s| s.participants.len());
-        info!(logger, "{pid:#x} added {public:x?} (public) {private:x?} (private) to {k:?} ({now} in it)");
+        let elsewhere: Vec<String> = public.iter().chain(private).map(|p| format!("{p:x}={}", self.sessions.standing(*p))).collect();
+        info!(logger, "{pid:#x} added {public:x?} (public) {private:x?} (private) to {k:?} ({now} in it)"; "they_stand" => elsewhere.join(", "));
         let added = request.public_participant_ids.0.iter().chain(&request.private_participant_ids.0).copied();
         for joining in self.sessions.get(k).map(|s| joining(&s, added)).unwrap_or_default() {
             connections::joined(logger, joining, k, pid);
