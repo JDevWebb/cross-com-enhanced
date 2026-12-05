@@ -404,7 +404,8 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
         api: api::Api::new(Arc::clone(&accounts), Arc::clone(&failed_sign_ins), config.news.clone(), Arc::clone(&online))
             .with_stats(Arc::clone(&stats))
             .with_sessions(Arc::clone(&sessions))
-            .with_udp_ports(vec![config.auth_port, config.secure_port]),
+            .with_udp_ports(vec![config.auth_port, config.secure_port])
+            .with_reason_trace(config.reason_trace),
         // Checked as the settings were read.
         proxies: config.trusted_proxies().unwrap_or_default(),
         logs: logs::Logs::new(config.logs(), Arc::clone(&accounts), Arc::clone(&online)),

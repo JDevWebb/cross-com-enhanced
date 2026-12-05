@@ -56,6 +56,14 @@ pub struct Config {
     /// The address the game gives other players for itself, when this PC has several (a VPN's
     /// adapter beside the network's). Unset: the address of the adapter that reaches the server.
     pub peer_address: Option<std::net::Ipv4Addr>,
+    /// Trace which code of the game's AI library sets the reason a lobby is left for (on unless
+    /// set to false). It hooks two of the library's functions while the game runs; a PC where
+    /// that ever went wrong can turn it off here. The log then still says the reason's number.
+    pub reason_trace: bool,
+    /// Whether the server lets the trace run: the launcher writes what the server's
+    /// `/api/info` says at each Play (on for a server that doesn't say). The trace runs only
+    /// when this and `reason_trace` are both on.
+    pub server_reason_trace: bool,
 }
 
 impl Default for Config {
@@ -74,7 +82,17 @@ impl Default for Config {
             send_logs: true,
             port_forwarding: true,
             peer_address: None,
+            reason_trace: true,
+            server_reason_trace: true,
         }
+    }
+}
+
+impl Config {
+    /// Whether the reason trace may run: this PC's setting and the server's both allow it.
+    #[must_use]
+    pub fn traces_reasons(&self) -> bool {
+        self.reason_trace && self.server_reason_trace
     }
 }
 
@@ -254,6 +272,13 @@ mod tests {
         assert_eq!(config.username, "Kozak");
         assert_eq!(config.cd_key, "ABCD-EFGH-IJKL-MNOP");
         assert_eq!(config.log_level.as_deref(), Some("debug"));
+    }
+
+    #[test]
+    fn the_reason_trace_needs_this_pc_and_the_server_to_allow_it() {
+        assert!(Config::default().traces_reasons());
+        assert!(!Config::parse("reason_trace = false").unwrap().traces_reasons());
+        assert!(!Config::parse("server_reason_trace = false").unwrap().traces_reasons());
     }
 
     #[test]

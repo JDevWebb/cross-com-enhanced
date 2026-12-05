@@ -122,7 +122,11 @@ pub(crate) fn install() {
             // Each load starts its menus afresh.
             let mut last: Option<(u32, u32)> = None;
             #[cfg(target_arch = "x86")]
-            let mut traced = trace(base);
+            let mut traced = if crate::CONFIG.get().is_none_or(crosscom_client_common::config::Config::traces_reasons) {
+                trace(base)
+            } else {
+                None
+            };
             while crate::memory::module(MODULE) == Some(base) {
                 if let Some(now) = state(menus) {
                     match last {

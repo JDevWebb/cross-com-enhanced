@@ -122,6 +122,7 @@ fn play_with(w: &AppWindow, info: core::Info) {
             ),
         ],
         min_client: None,
+        reason_trace: None,
     };
     w.set_server_state(s("up"));
     w.set_server_detail(s(ui::server_detail(Some(&info))));

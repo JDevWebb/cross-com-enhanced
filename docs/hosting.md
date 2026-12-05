@@ -196,6 +196,7 @@ log_level = "info"
 # logs_max_mb = 2048
 # logs_keep_days = 30
 # min_client_version = "0.1.4"       # older launchers and clients refused (see below); "off" for any
+# reason_trace = true                # false: players' games don't trace the code that ends a lobby (the launcher passes it on)
 # relay_ports = "21032-21047"        # the relay (see below); "off" for none
 # relay_all = false                  # every player's matches through the relay
 ```

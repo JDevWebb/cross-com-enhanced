@@ -514,8 +514,20 @@ impl Launcher {
         // only shows as a failed connection: said here instead. (A server that doesn't answer
         // now is left to the game.)
         if let Some(host) = server {
-            if let Some(why) = server::info(&host).ok().flatten().and_then(|info| info.needs_newer()) {
+            let info = server::info(&host).ok().flatten();
+            if let Some(why) = info.as_ref().and_then(|info| info.needs_newer()) {
                 return Err(why);
+            }
+            // The server can turn the game's reason trace off: passed on in the game's settings.
+            if let Some(info) = info {
+                let config = settings::client(&dir);
+                if config.server_reason_trace != info.allows_reason_trace() {
+                    let config = Config {
+                        server_reason_trace: info.allows_reason_trace(),
+                        ..config
+                    };
+                    settings::save_client(&dir, &config, &settings::overlay(&dir))?;
+                }
             }
         }
         let mut updated = false;

@@ -60,6 +60,10 @@ pub struct Config {
     /// The oldest Cross-Com release whose launcher and game client may sign in (`0.1.4`), or
     /// `off` for any; unset, this server's own release (see `clients.rs`).
     pub min_client_version: Option<String>,
+    /// Whether players' games may trace which code of the game's AI library ends a lobby (the
+    /// launcher passes this on at each Play, from `/api/info`). On by default; set to false to
+    /// turn the trace off for every player of this server if it ever causes trouble.
+    pub reason_trace: bool,
     /// UDP ports the relay forwards match traffic on, for players whose games can't reach each
     /// other (`"21032-21047"`), or `off`; unset, the 16 ports after `secure_port` (see `relay.rs`).
     /// Each player relayed at once takes one.
@@ -91,6 +95,7 @@ impl Default for Config {
             https_port: None,
             answer_as_reached: false,
             min_client_version: None,
+            reason_trace: true,
             relay_ports: None,
             relay_all: false,
         }

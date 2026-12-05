@@ -1601,6 +1601,7 @@ mod tests {
             waiting: Vec::new(),
             news: Vec::new(),
             min_client: None,
+            reason_trace: None,
         };
         assert_eq!(server_detail(Some(&info)), "1 player online · server 0.1.0");
         assert!(server_detail(None).contains("older server"));

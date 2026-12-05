@@ -178,6 +178,10 @@ pub struct Info {
     /// say).
     #[serde(default)]
     pub min_client: Option<String>,
+    /// Whether the server lets the game trace which code ends a lobby (older servers don't say,
+    /// and mean yes).
+    #[serde(default)]
+    pub reason_trace: Option<bool>,
 }
 
 /// A lobby waiting for players: what kind and mode, and how many are in it (no names).
@@ -230,6 +234,13 @@ impl Info {
     #[must_use]
     pub fn needs_newer(&self) -> Option<String> {
         needs_newer(self.min_client.as_deref()?, RELEASE)
+    }
+
+    /// Whether the server lets the game trace which code ends a lobby: unless it says no (an
+    /// older server doesn't say, and means yes).
+    #[must_use]
+    pub fn allows_reason_trace(&self) -> bool {
+        self.reason_trace != Some(false)
     }
 }
 
@@ -649,6 +660,9 @@ mod tests {
         .unwrap();
         assert_eq!(info.players_online, 3);
         assert_eq!((info.players_today, info.waiting.len()), (None, 0), "an older server");
+        assert!(info.allows_reason_trace(), "an older server doesn't say, and means yes");
+        let off: Info = serde_json::from_str(r#"{"version":"0.1.11","players_online":1,"news":[],"reason_trace":false}"#).unwrap();
+        assert!(!off.allows_reason_trace());
         let newer: Info =
             serde_json::from_str(r#"{"version":"0.1.6","players_online":1,"players_today":4,"waiting":[{"kind":"Quick Match","mode":"Conflict","players":1}],"news":[]}"#).unwrap();
         assert_eq!(newer.players_today, Some(4));

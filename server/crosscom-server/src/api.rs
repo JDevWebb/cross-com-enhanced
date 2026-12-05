@@ -7,6 +7,8 @@
 //!   lobbies a search would find (see `Sessions::waiting`; no names), the news as
 //!   the game shows it (see `news.rs`), each `{"title", "body", "date": "YYYY-MM-DD", "shows"}`
 //!   with `shows` null or `"multiplayer"`, `"campaign"` or `"guerrilla"`.
+//!   The answer also has `"reason_trace": true` unless the server turned the game's trace off
+//!   (`reason_trace = false`), and the oldest release let in as `"min_client"`.
 //! - `POST /api/key-login` with `{"global_id": ..., "time": ..., "host": ..., "signature": ...}`:
 //!   the player's identity signing in (see `key_login`): `200 {"pid": ..., "name": ..., "token":
 //!   ...}` with a new game token the game signs in with (see `accounts.rs`), `404` when the
@@ -67,6 +69,7 @@ pub struct Api {
     leaderboards: leaderboard::Cache,
     udp_ports: Vec<u16>,
     sessions: Option<Arc<crate::sessions::Sessions>>,
+    reason_trace: bool,
 }
 
 #[derive(Serialize)]
@@ -90,6 +93,9 @@ struct Info {
     /// (`clients`).
     #[serde(skip_serializing_if = "Option::is_none")]
     min_client: Option<String>,
+    /// Whether players' games may trace which code of the game's library ends a lobby; the
+    /// launcher passes it on to the game's settings (`reason_trace`).
+    reason_trace: bool,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +135,16 @@ impl Api {
             leaderboards: leaderboard::Cache::default(),
             udp_ports: Vec::new(),
             sessions: None,
+            reason_trace: true,
         }
+    }
+
+    /// Whether players' games may trace the code that ends a lobby (`reason_trace`), as
+    /// `/api/info` says it.
+    #[must_use]
+    pub fn with_reason_trace(mut self, allowed: bool) -> Self {
+        self.reason_trace = allowed;
+        self
     }
 
     /// The sessions, whose waiting lobbies `/api/info` lists.
@@ -204,6 +219,7 @@ impl Api {
             udp_ports: self.udp_ports.clone(),
             public_address: crate::here::public().map(|ip| ip.to_string()),
             min_client: crate::clients::minimum(),
+            reason_trace: self.reason_trace,
         };
         serde_json::to_string(&info).unwrap_or_default()
     }
@@ -335,6 +351,15 @@ pub(crate) mod tests {
     /// The identity whose account "Ghost" is, in [`api`].
     pub(crate) fn ghost() -> crosscom_identity::Identity {
         crosscom_identity::Identity::from_secret(&[7; 32])
+    }
+
+    #[test]
+    fn info_says_whether_the_games_may_trace_reasons() {
+        let (api, _) = api();
+        let logger = Logger::root(slog::Discard, slog::o!());
+        let said = |api: &Api| serde_json::from_str::<serde_json::Value>(&api.info(&logger)).unwrap()["reason_trace"].clone();
+        assert_eq!(said(&api), true, "on by default");
+        assert_eq!(said(&api.with_reason_trace(false)), false);
     }
 
     #[test]
