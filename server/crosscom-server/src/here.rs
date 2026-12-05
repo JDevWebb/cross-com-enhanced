@@ -251,16 +251,19 @@ pub fn same_machine_as_one(ip: IpAddr) -> IpAddr {
 /// game elsewhere, for a viewer on this machine too, and before the server is serving.
 #[must_use]
 pub fn host_game_for(pid: u32, viewer: IpAddr) -> Option<IpAddr> {
+    host_game_for_with(player_on_machine(pid), PUBLIC.get().copied(), viewer, local_ip_towards)
+}
+
+/// [`host_game_for`], for a game on this machine or not (`on_machine`), the server's public
+/// address once it's serving, and this machine's address towards another given by `towards`.
+#[must_use]
+pub fn host_game_for_with(on_machine: bool, public: Option<IpAddr>, viewer: IpAddr, towards: impl Fn(IpAddr) -> Option<IpAddr>) -> Option<IpAddr> {
     let viewer = viewer.to_canonical();
-    if viewer.is_loopback() || viewer.is_unspecified() {
+    if viewer.is_loopback() || viewer.is_unspecified() || !on_machine {
         return None;
     }
-    if !player_on_machine(pid) {
-        return None;
-    }
-    let public = PUBLIC.get().copied()?;
     // Whatever the server is set up as: a game on this machine is reached where this machine is.
-    let at = server_for(public, viewer, true);
+    let at = server_for_with(public?, viewer, true, towards);
     (!at.is_loopback() && !at.is_unspecified()).then_some(at)
 }
 

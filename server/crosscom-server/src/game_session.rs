@@ -155,6 +155,27 @@ fn loopback(url: &StationURL) -> bool {
     url.address.parse::<IpAddr>().is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
+/// `urls`, a game's as `viewer` is given them, with a game on the server's own machine first at
+/// `at` (where the viewer reaches this machine; `local_port`: its socket's port on this machine,
+/// not one a router forwards), and no address of this machine itself for any other viewer.
+fn host_first(urls: &mut Vec<StationURL>, pid: u32, at: Option<IpAddr>, local_port: Option<u16>, viewer: IpAddr) {
+    if let Some(at) = at.map(|at| at.to_string()) {
+        let own = urls.iter().find(|u| u.scheme == "udp" && !crate::relay::owns(pid, u)).cloned();
+        if let Some(mut url) = own.filter(|_| urls.first().is_none_or(|u| u.address != at)) {
+            url.port = local_port.unwrap_or(url.port);
+            url.address = at;
+            urls.retain(|u| !(u.address == url.address && u.port == url.port));
+            urls.insert(0, url);
+            urls.truncate(crate::sessions::MAX_URLS);
+        }
+    }
+    // This machine's own address reaches only a game on this machine: for any other viewer
+    // it names the viewer's own PC, whose game would answer its own probes.
+    if !viewer.to_canonical().is_loopback() && urls.iter().any(|u| !loopback(u)) {
+        urls.retain(|u| !loopback(u));
+    }
+}
+
 impl GameSessions {
     /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
     /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay
@@ -174,23 +195,8 @@ impl GameSessions {
         // A game on the server's own machine (the hosting player's): first at the server's
         // address as the viewer reaches it, on its LAN or the VPN it came by. The game announces
         // one adapter's address only, which a friend on another of its networks can't reach.
-        if let Some(at) = crate::here::host_game_for(pid, viewer.client) {
-            let at = at.to_string();
-            let own = urls.iter().find(|u| u.scheme == "udp" && !crate::relay::owns(pid, u)).cloned();
-            if let Some(mut url) = own.filter(|_| urls.first().is_none_or(|u| u.address != at)) {
-                // The port of its socket on this machine, not one a router forwards.
-                url.port = self.sessions.local_port(pid).unwrap_or(url.port);
-                url.address = at;
-                urls.retain(|u| !(u.address == url.address && u.port == url.port));
-                urls.insert(0, url);
-                urls.truncate(crate::sessions::MAX_URLS);
-            }
-        }
-        // This machine's own address reaches only a game on this machine: for any other viewer
-        // it names the viewer's own PC, whose game would answer its own probes.
-        if !viewer.client.to_canonical().is_loopback() && urls.iter().any(|u| !loopback(u)) {
-            urls.retain(|u| !loopback(u));
-        }
+        let at = crate::here::host_game_for(pid, viewer.client);
+        host_first(&mut urls, pid, at, at.and_then(|_| self.sessions.local_port(pid)), viewer.client);
         if let (Some(relay), Some(asking)) = (crate::relay::get(), viewer.pid) {
             let template = urls.iter().find(|u| u.scheme == "udp").or(urls.first()).cloned();
             if let Some(url) = template.and_then(|t| relay.url(pid, asking, viewer.seen, viewer.client, &t)) {
@@ -970,5 +976,29 @@ mod tests {
         assert!(!offered_to_strict(Some(false)));
         assert!(offered_to_strict(Some(true)));
         assert!(offered_to_strict(None), "not checked: offered");
+    }
+
+    /// Starleech's setup (issue 2): the server on the host's own PC, which is on a home network
+    /// (192.168.8.100) and on Radmin VPN (26.142.163.136); the host's game announces its home
+    /// address only. A friend on Radmin (26.106.234.58) is to be given the PC's Radmin address
+    /// first, not the home network's, which only players on that network reach.
+    #[test]
+    fn a_friend_on_radmin_reaches_a_host_on_the_servers_pc_at_its_radmin_address_first() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (home, radmin_host, friend) = (ip("192.168.8.100"), ip("26.142.163.136"), ip("26.106.234.58"));
+        // This PC's address towards another: the Radmin adapter for Radmin's range, else home.
+        let towards = |to: IpAddr| Some(if crate::here::in_radmin_range(to) { radmin_host } else { home });
+        let game = |a: &str| format!("udp:/address={a};port=2346;PID=1048576;RVCID=984263342").parse::<StationURL>().unwrap();
+        for (seen, announced) in [("127.0.0.1", "192.168.8.100"), ("192.168.8.100", "192.168.8.100")] {
+            let sessions = Sessions::default();
+            sessions.set_urls(10, format!("prudp:/address={seen};port=2347").parse().unwrap(), vec![game(announced)]);
+            let mut urls = sessions.urls_seen_from(10, friend);
+            let at = crate::here::host_game_for_with(true, Some(home), friend, towards);
+            assert_eq!(at, Some(radmin_host), "the host's game seen at {seen}: where the friend reaches the PC");
+            host_first(&mut urls, 10, at, sessions.local_port(10), friend);
+            let list: Vec<String> = urls.iter().map(|u| format!("{}:{}", u.address, u.port)).collect();
+            assert_eq!(list.first().map(String::as_str), Some("26.142.163.136:2346"), "seen at {seen}: {list:?}");
+            assert!(!list.iter().any(|u| u.starts_with("127.")), "no loopback for another PC: {list:?}");
+        }
     }
 }

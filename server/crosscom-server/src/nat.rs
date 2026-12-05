@@ -100,10 +100,18 @@ fn stations_unnamed(registered: &[StationURL], observed: &StationURL, local: Opt
 }
 
 /// Whether a target seen at `target` may be asked to probe `station` for a caller seen at
-/// `caller`: the caller's public address, or a private one when both are behind it.
+/// `caller`: the caller's public address, or a private one when both are behind it; and for a
+/// game on the server's own PC, any of this PC's addresses (a VPN's too: Radmin's 26.x looks
+/// like the internet's, and the server sees that game at 127.0.0.1).
 fn may_probe(station: &StationURL, caller: IpAddr, target: IpAddr) -> bool {
+    may_probe_with(station, caller, target, crate::here::on_this_machine)
+}
+
+/// [`may_probe`], with whether an address is this PC's given by `on_machine`.
+fn may_probe_with(station: &StationURL, caller: IpAddr, target: IpAddr, on_machine: impl Fn(IpAddr) -> bool) -> bool {
     match station.address.parse::<IpAddr>() {
         Ok(ip) if ip == caller => true,
+        Ok(ip) if !ip.to_canonical().is_loopback() && on_machine(ip) && on_machine(caller) => true,
         Ok(IpAddr::V4(ip)) => {
             let [a, b, ..] = ip.octets();
             let private = ip.is_private() || (a == 100 && (64..128).contains(&b));
@@ -319,5 +327,29 @@ mod tests {
         assert!(!may_probe(&lan, caller, elsewhere), "not into another network");
         assert!(!may_probe(&url("udp:/address=198.51.100.200;port=1"), caller, elsewhere), "nor someone else's address");
         assert!(!may_probe(&url("udp:/address=127.0.0.1;port=1"), caller, caller));
+    }
+
+    /// Issue 2: a game on the server's own PC (seen at 127.0.0.1) asked for probes to its Radmin
+    /// address, 26.142.163.136, which the server refused as "not an address of its own", and the
+    /// join ended two seconds later.
+    #[test]
+    fn a_game_on_the_servers_pc_may_ask_for_probes_to_any_of_the_pcs_addresses() {
+        let pc = |ip: IpAddr| ["127.0.0.1", "192.168.8.100", "26.142.163.136", "172.16.0.2"].iter().any(|a| a.parse::<IpAddr>() == Ok(ip));
+        let ask = |station: &str, caller: &str| {
+            may_probe_with(
+                &url(&format!("udp:/address={station};port=2346;RVCID=984263338")),
+                caller.parse().unwrap(),
+                caller.parse().unwrap(),
+                pc,
+            )
+        };
+        assert!(ask("26.142.163.136", "127.0.0.1"), "its Radmin address");
+        assert!(ask("192.168.8.100", "127.0.0.1"), "its home address");
+        assert!(!ask("26.142.163.137", "127.0.0.1"), "not an address of this PC");
+        assert!(
+            !ask("127.0.0.1", "192.168.8.100"),
+            "this PC's own address names the prober's PC, for a caller seen at another"
+        );
+        assert!(!ask("26.142.163.136", "203.0.113.7"), "a player elsewhere can't name this PC's addresses");
     }
 }

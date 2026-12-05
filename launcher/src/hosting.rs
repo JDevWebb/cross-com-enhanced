@@ -312,23 +312,41 @@ fn tie_to_launcher(child: &Child) {
     }
 }
 
+/// Cloudflare WARP's address on the PC it runs on. WARP takes the internet's route, so that is
+/// the address towards the internet: not on any network a friend is on.
+const WARP_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 16, 0, 2);
+
 /// This machine's addresses players on its networks reach it at: the one towards the internet
 /// (the LAN's), and a VPN's when it's on one: Tailscale's (100.64.0.0/10) and Radmin VPN's
 /// (26.0.0.0/8).
 #[must_use]
 pub fn local_addresses() -> Vec<Ipv4Addr> {
-    let mut found = Vec::new();
-    let towards = |to: Ipv4Addr| {
+    local_addresses_with(|to| {
         let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         socket.connect((to, 9)).ok()?;
         match socket.local_addr().ok()?.ip() {
             IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
             _ => None,
         }
-    };
+    })
+}
+
+/// [`local_addresses`], with this machine's address towards another given by `towards`.
+fn local_addresses_with(towards: impl Fn(Ipv4Addr) -> Option<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let mut found = Vec::new();
     // The internet's way, then Tailscale's own (100.100.100.100 is its resolver).
     for to in [Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(100, 100, 100, 100)] {
-        if let Some(ip) = towards(to).filter(|ip| !found.contains(ip)) {
+        let Some(mut ip) = towards(to) else { continue };
+        // With WARP on, the internet's way is its tunnel, and the LAN is where the private
+        // ranges go (WARP leaves them out of its tunnel): the router's usual addresses.
+        if ip == WARP_ADDRESS {
+            let lan = [Ipv4Addr::new(192, 168, 0, 1), Ipv4Addr::new(10, 0, 0, 1)]
+                .into_iter()
+                .find_map(|to| towards(to).filter(|ip| ip.is_private() && *ip != WARP_ADDRESS));
+            let Some(lan) = lan else { continue };
+            ip = lan;
+        }
+        if !found.contains(&ip) {
             found.push(ip);
         }
     }
@@ -362,6 +380,26 @@ mod tests {
         assert_eq!(vpn_name("26.137.172.62".parse().unwrap()), Some("Radmin VPN"));
         assert_eq!(vpn_name("192.168.1.7".parse().unwrap()), None);
         assert_eq!(vpn_name("100.20.1.1".parse().unwrap()), None);
+    }
+
+    /// Issue 2: with Cloudflare WARP on, the way to the internet is its tunnel (172.16.0.2), and
+    /// the server's "network" code named that, which no friend on the network reaches.
+    #[test]
+    fn warps_tunnel_is_not_the_network() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        // WARP on a PC at 192.168.8.100 with Radmin at 26.142.163.136: private ranges leave by the LAN.
+        let towards = |to: Ipv4Addr| match to.octets() {
+            [26, ..] => Some(ip("26.142.163.136")),
+            [192, 168, ..] | [10, ..] => Some(ip("192.168.8.100")),
+            _ => Some(ip("172.16.0.2")),
+        };
+        assert_eq!(local_addresses_with(towards), vec![ip("192.168.8.100"), ip("26.142.163.136")]);
+        // Without WARP: as before.
+        let plain = |to: Ipv4Addr| (to.octets()[0] != 26).then(|| ip("192.168.1.7"));
+        assert_eq!(local_addresses_with(plain), vec![ip("192.168.1.7")]);
+        // WARP and no private route to be found: no network address, rather than WARP's.
+        let only_warp = |to: Ipv4Addr| (to.octets()[0] != 26).then(|| ip("172.16.0.2"));
+        assert!(local_addresses_with(only_warp).is_empty());
     }
 
     #[test]
