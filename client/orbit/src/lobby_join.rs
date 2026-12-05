@@ -38,12 +38,44 @@ fn menus(base: usize) -> Result<usize, String> {
             Ok(at) => {
                 return Some(at as usize)
                     .filter(|&a| a >= base && a + 4 <= base + image_size)
-                    .ok_or_else(|| "outside the library".into())
+                    .ok_or_else(|| "outside the library".into());
             }
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+/// Where the library's code that sets the reason starts, to trace its calls (offsets from the
+/// library's base), if this is a build it's known on.
+#[cfg(target_arch = "x86")]
+fn trace_points(base: usize) -> Result<(usize, usize), String> {
+    let (sections, _) = layout(base).ok_or("its headers can't be read")?;
+    for (start, size) in sections {
+        let code = read(base + start, size).ok_or("its code can't be read")?;
+        if let Ok((setter, handler)) = lobby_join::trace_points(&code) {
+            return Ok((start + setter, start + handler));
+        }
+    }
+    Err("reason code not found".into())
+}
+
+/// The calls of the library's reason code, traced while it's loaded.
+#[cfg(target_arch = "x86")]
+fn trace(base: usize) -> Option<crate::reason_trace::Trace> {
+    match trace_points(base) {
+        Ok((setter, handler)) => {
+            let hooks = crate::reason_trace::Trace::install(base, setter, handler);
+            if hooks.is_some() {
+                info!("Tracing the game's reasons for leaving a lobby to the code that sets them (library +{setter:#x}, +{handler:#x})");
+            }
+            hooks
+        }
+        Err(e) => {
+            warn!("The game's reasons for leaving a lobby aren't traced to their code (a game build not known: {e})");
+            None
+        }
+    }
 }
 
 /// The menus' screen and the reason for their last change, if the menus are there.
@@ -89,16 +121,39 @@ pub(crate) fn install() {
             first = false;
             // Each load starts its menus afresh.
             let mut last: Option<(u32, u32)> = None;
+            #[cfg(target_arch = "x86")]
+            let mut traced = trace(base);
             while crate::memory::module(MODULE) == Some(base) {
                 if let Some(now) = state(menus) {
                     match last {
-                        Some((screen, reason)) if reason != now.1 => info!("{}", line(screen, now.0, now.1)),
+                        Some((screen, reason)) if reason != now.1 => {
+                            #[cfg(target_arch = "x86")]
+                            let said = traced.as_mut().map(|t| t.since(6)).unwrap_or_default();
+                            #[cfg(not(target_arch = "x86"))]
+                            let said = String::new();
+                            info!("{}{said}", line(screen, now.0, now.1));
+                        }
                         Some((screen, _)) if screen != now.0 => debug!("The game's menus went from screen {screen} to {}", now.0),
                         _ => {}
                     }
                     last = Some(now);
                 }
+                // Calls of the reason code that changed nothing are told of too, a moment after.
+                #[cfg(target_arch = "x86")]
+                if let Some(t) = traced.as_mut().filter(|t| t.pending()) {
+                    std::thread::sleep(TICK * 4);
+                    let said = t.since(6);
+                    if !said.is_empty() {
+                        info!("The game's reason code ran{said}");
+                    }
+                }
                 std::thread::sleep(TICK);
+            }
+            // Its code is gone with it: the hooks are left as they are.
+            #[cfg(target_arch = "x86")]
+            if let Some(traced) = traced {
+                info!("The game's library was unloaded after {} call(s) of its reason code", traced.calls());
+                traced.forget();
             }
         }
     });

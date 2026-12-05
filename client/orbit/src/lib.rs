@@ -35,6 +35,8 @@ mod overlay;
 mod peers;
 #[cfg(windows)]
 mod quick_match;
+#[cfg(all(windows, target_arch = "x86"))]
+mod reason_trace;
 #[cfg(any(test, windows))]
 mod split;
 #[cfg(all(windows, target_arch = "x86"))]

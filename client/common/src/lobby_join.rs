@@ -19,6 +19,24 @@ use crate::quick_match::Pattern;
 const PARTY_CHECK: Pattern = "E8 ?? ?? ?? ?? 83 C4 04 84 C0 75 1D A1 ?? ?? ?? ?? 05 A0 01 00 00 50 B8 0B 00 00 00";
 const PARTY_MENUS: usize = 13;
 
+/// The code that sets the reason, for tracing which rule set it (`trace_points`). The setter takes
+/// the reason in EAX and the screen in ECX (`push ebx; push ebp; mov ebp, [esp+0xc]; push esi;
+/// push edi; mov edi, ecx; mov esi, eax; test edi, edi; jnz`, then a call through the table of
+/// the exe's functions), and keeps the reason only when it outranks the one set. The screen
+/// handler is the one place that writes a reason (9) itself, in one of its cases.
+const SETTER: Pattern = "53 55 8B 6C 24 0C 56 57 8B F9 8B F0 85 FF 75 59 A1 ?? ?? ?? ?? 51 8B 88 18 18 00 00 FF D1 83 C4 04 8B D0 83 FE 11 77 0B";
+const HANDLER: Pattern = "A1 ?? ?? ?? ?? 8B 88 18 18 00 00 53 57 33 DB 53 FF D1 BF 10 00 00 00 83 C4 04 3B C7 0F 87 AF 00 00 00";
+
+/// Where, in a section's `image`, the reason's setter and the screen handler start (offsets).
+///
+/// # Errors
+/// Either isn't found exactly once: a game build these patterns weren't made for.
+pub fn trace_points(image: &[u8]) -> Result<(usize, usize), String> {
+    let setter = find_once(image, SETTER).map_err(|e| format!("reason setter: {e}"))?;
+    let handler = find_once(image, HANDLER).map_err(|e| format!("screen handler: {e}"))?;
+    Ok((setter, handler))
+}
+
 /// From the address the library keeps for its menus (`menus`) to their state.
 pub const STATE_OBJECT: usize = 0x1a0;
 /// In the state: the screen the menus are on, and the reason for the last change.
@@ -61,6 +79,21 @@ mod tests {
     #[test]
     fn finds_the_menus() {
         assert_eq!(menus(&image(0x1077_12c0)).unwrap(), 0x1077_12c0);
+    }
+
+    #[test]
+    fn finds_the_setter_and_the_handler() {
+        let mut image = vec![0xCC; 16];
+        let at_setter = image.len();
+        image.extend(bytes(SETTER).iter().map(|b| b.unwrap_or(0x22)));
+        image.extend(vec![0xCC; 16]);
+        let at_handler = image.len();
+        image.extend(bytes(HANDLER).iter().map(|b| b.unwrap_or(0x33)));
+        assert_eq!(trace_points(&image), Ok((at_setter, at_handler)));
+        assert!(trace_points(&image[..at_handler]).is_err(), "the handler missing");
+        let mut twice = image.clone();
+        twice.extend(bytes(SETTER).iter().map(|b| b.unwrap_or(0)));
+        assert!(trace_points(&twice).is_err(), "the setter found twice");
     }
 
     #[test]
