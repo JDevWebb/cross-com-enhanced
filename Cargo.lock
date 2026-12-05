@@ -435,6 +435,7 @@ dependencies = [
  "imgui",
  "log",
  "retour",
+ "sha2",
  "windows",
  "windows-sys 0.60.2",
 ]

@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 crosscom-client-common = { path = "../common" }
 crosscom-client-net = { path = "../net" }
 log = { workspace = true }
+sha2 = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 retour = { version = "0.4.0-alpha.4", features = ["static-detour"] }

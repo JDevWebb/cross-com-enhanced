@@ -60,6 +60,16 @@ fn trace_points(base: usize) -> Result<(usize, usize), String> {
     Err("reason code not found".into())
 }
 
+/// The library's name, size and SHA-256 (first 16 hex digits), for a log to say which build of it
+/// the reasons' offsets are in.
+fn library_build(base: usize) -> Option<String> {
+    use sha2::Digest;
+    let (_, size) = layout(base)?;
+    let image = read(base, size)?;
+    let hash = sha2::Sha256::digest(&image);
+    Some(format!("{MODULE}: {size} bytes loaded, SHA-256 of its image {}", hash.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
 /// The calls of the library's reason code, traced while it's loaded.
 #[cfg(target_arch = "x86")]
 fn trace(base: usize) -> Option<crate::reason_trace::Trace> {
@@ -67,7 +77,10 @@ fn trace(base: usize) -> Option<crate::reason_trace::Trace> {
         Ok((setter, handler)) => {
             let hooks = crate::reason_trace::Trace::install(base, setter, handler);
             if hooks.is_some() {
-                info!("Tracing the game's reasons for leaving a lobby to the code that sets them (library +{setter:#x}, +{handler:#x})");
+                info!(
+                    "Tracing the game's reasons for leaving a lobby to the code that sets them (library +{setter:#x}, +{handler:#x}; {})",
+                    library_build(base).unwrap_or_default()
+                );
             }
             hooks
         }

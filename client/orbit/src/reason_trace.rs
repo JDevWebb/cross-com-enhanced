@@ -59,6 +59,8 @@ extern "C" fn record(tag: u32, frame: *const u32) {
     let n = CALLS.fetch_add(1, Ordering::Relaxed);
     let slot = &SLOTS[n % RING];
     slot.seq.store(0, Ordering::Release);
+    // The stores below mustn't be seen before the one above.
+    std::sync::atomic::fence(Ordering::Release);
     slot.tag.store(tag, Ordering::Relaxed);
     slot.esi.store(at(2), Ordering::Relaxed);
     slot.ecx.store(at(7), Ordering::Relaxed);
@@ -152,6 +154,7 @@ impl Trace {
                 slot.ret.load(Ordering::Relaxed),
                 slot.arg.load(Ordering::Relaxed),
             );
+            std::sync::atomic::fence(Ordering::Acquire);
             if seq as usize != n + 1 || slot.seq.load(Ordering::Acquire) != seq {
                 continue; // being written, or written over
             }
