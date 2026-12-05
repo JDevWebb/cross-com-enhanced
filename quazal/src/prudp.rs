@@ -32,6 +32,11 @@ use crate::Context;
 use crate::Signature;
 
 const MAX_PAYLOAD_SIZE: usize = 1000;
+/// The largest datagram the server reads: all a UDP datagram can hold. A game may send several
+/// packets in one (see `serve`), which come to more than a packet's 1000 bytes of payload; a
+/// smaller buffer cuts them short on Linux (the rest is lost without a word) and refuses them on
+/// Windows (`os error 10040`).
+const MAX_DATAGRAM: usize = 65535;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often unacknowledged packets are checked for resending.
 const RESEND_TICK: Duration = Duration::from_millis(200);
@@ -704,7 +709,7 @@ where
     pub fn serve(mut self) {
         let socket = self.socket.as_ref().expect("UDP socket required").try_clone().expect("Couldn't clone socket");
         socket.set_read_timeout(Some(RESEND_TICK)).expect("error setting read timeout");
-        let mut buf = vec![0u8; 1024];
+        let mut buf = vec![0u8; MAX_DATAGRAM];
         let mut last_sweep = Instant::now();
         let mut last_resend = Instant::now();
         'outer: loop {
