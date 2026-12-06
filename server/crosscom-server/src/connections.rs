@@ -453,6 +453,9 @@ fn pair(r: &Record) -> &'static str {
     }
 }
 
+/// The fewest joins a player needs to be in the summary's list of those whose joins end early.
+const MIN_JOINS: usize = 3;
+
 /// `crosscom-server connections`: the records of the last `days` days summed up, with players'
 /// names from `name`.
 #[must_use]
@@ -505,12 +508,14 @@ pub fn summary(records: &[Record], days: u64, name: impl Fn(u32) -> String) -> S
         entry.0 += 1;
         entry.1 += usize::from(r.early());
     }
-    let mut players: Vec<(u32, usize, usize)> = by_player.into_iter().filter(|(_, (_, e))| *e > 0).map(|(p, (n, e))| (p, n, e)).collect();
-    players.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+    // Players with at least MIN_JOINS joins, the ones whose joins end early most often first: a
+    // player who always fails is a different problem from one who failed once in two tries.
+    let mut players: Vec<(u32, usize, usize)> = by_player.into_iter().filter(|(_, (n, e))| *e > 0 && *n >= MIN_JOINS).map(|(p, (n, e))| (p, n, e)).collect();
+    players.sort_by(|a, b| (b.2 * a.1).cmp(&(a.2 * b.1)).then(b.1.cmp(&a.1)));
     if !players.is_empty() {
-        let _ = writeln!(out, "\nPlayers whose joins ended early most often:");
-        for (pid, n, e) in players.into_iter().take(10) {
-            let _ = writeln!(out, "  {:<24} {e} of {n}", name(pid));
+        let _ = writeln!(out, "\nPlayers whose joins ended early most often ({MIN_JOINS} joins or more):");
+        for (pid, n, e) in players.into_iter().take(20) {
+            let _ = writeln!(out, "  {:<24} {e:>3} of {n:<3} ({:>3.0}%)", name(pid), pct(e, n));
         }
     }
     out
@@ -654,5 +659,34 @@ mod tests {
         assert!(text.contains("both symmetric"), "{text}");
         assert!(text.contains("player2"), "{text}");
         assert!(text.contains("reachable from anywhere"), "{text}");
+    }
+
+    #[test]
+    fn the_players_list_puts_the_always_failing_first_and_skips_the_rarely_joining() {
+        let join = |player: u32, outcome: &'static str, seconds: u64| Record {
+            at: 0,
+            player,
+            host: 1,
+            seconds,
+            probes: 1,
+            outcome,
+            same_network: false,
+            forwarded: false,
+            host_forwarded: false,
+            nat: "consistent".into(),
+            host_nat: "consistent".into(),
+            open: None,
+            host_open: Some(true),
+        };
+        let mut records = Vec::new();
+        // Player 10: 4 joins, 1 early. Player 11: 3 joins, all early. Player 12: 2 joins, both early.
+        records.extend([join(10, "left", 5), join(10, "stayed", 900), join(10, "stayed", 900), join(10, "stayed", 900)]);
+        records.extend([join(11, "left", 5), join(11, "left", 6), join(11, "left", 7)]);
+        records.extend([join(12, "left", 5), join(12, "left", 6)]);
+        let text = summary(&records, 30, |p| format!("player{p}"));
+        let list = text.split("Players whose joins ended early most often").nth(1).expect("the list");
+        assert!(list.find("player11").unwrap() < list.find("player10").unwrap(), "{text}");
+        assert!(list.contains("3 of 3") && list.contains("(100%)"), "{text}");
+        assert!(!list.contains("player12"), "too few joins to say: {text}");
     }
 }

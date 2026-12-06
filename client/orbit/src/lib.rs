@@ -33,6 +33,8 @@ mod orbit;
 mod overlay;
 #[cfg(any(test, windows))]
 mod peers;
+#[cfg(all(windows, target_arch = "x86"))]
+mod punkbuster_state;
 #[cfg(windows)]
 mod quick_match;
 #[cfg(all(windows, target_arch = "x86"))]
@@ -212,9 +214,7 @@ fn start() {
     {
         let players = CONFIG.get().and_then(|c| c.quick_match_min_players);
         let punkbuster_off = CONFIG.get().is_some_and(|c| c.punkbuster_off);
-        if players.is_some() || punkbuster_off {
-            squad_minimum::install(players, punkbuster_off);
-        }
+        squad_minimum::install(players, punkbuster_off);
     }
     if let Some(players) = CONFIG.get().and_then(|c| c.quick_match_min_players) {
         quick_match::install(players);

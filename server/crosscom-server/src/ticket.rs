@@ -247,8 +247,9 @@ impl<CI> TicketGrantingProtocolServerTrait<CI> for TicketGranting {
             return Err(Error::AccessDenied);
         }
         // An outdated client is refused before its password is checked: one retrying costs nothing.
-        if let Err(why) = crate::clients::check(crate::clients::Kind::Game, crate::clients::from_online_key(&login.online_key)) {
-            warn!(logger, "sign-in as {:?} from {} refused: {why}", login.user_name, ci.address());
+        let said = crate::clients::from_online_key(&login.online_key);
+        if let Err(why) = crate::clients::check(crate::clients::Kind::Game, said) {
+            warn!(logger, "sign-in as {:?} from {} refused: {why}", login.user_name, ci.address(); "client" => said.unwrap_or("none"));
             return Err(Error::AccessDenied);
         }
         let Some(attempt) = self.failed.try_begin(from, &login.user_name, Instant::now()) else {

@@ -12,7 +12,9 @@
 //!
 //! The same hooks keep PunkBuster from loading when `punkbuster_off` is set: its two libraries
 //! (`pbcl.dll`, `pbsv.dll`) fail to load as if they weren't there, which the game takes as
-//! PunkBuster being off (it skips it where its load fails).
+//! PunkBuster being off (it skips it where its load fails). When it isn't off, its libraries
+//! loading is said in the log, and a little later how its services and Windows' memory integrity
+//! stand (`punkbuster_state`).
 
 use std::ffi::c_void;
 use std::sync::atomic::AtomicBool;
@@ -50,6 +52,9 @@ static PUNKBUSTER_OFF: AtomicBool = AtomicBool::new(false);
 
 /// The libraries refused so far, as they were named.
 static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The PunkBuster libraries that loaded, as they were named.
+static LOADED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// ERROR_MOD_NOT_FOUND: what a load of a library that isn't there says.
 const NOT_FOUND: u32 = 126;
@@ -111,10 +116,11 @@ pub(crate) fn install(players: Option<u8>, punkbuster_off: bool) {
             a.map(|t| {
                 LoadLibraryA
                     .initialize(t, |name| {
-                        if refused(&name_a(name)) {
+                        let said = name_a(name);
+                        if refused(&said) {
                             std::ptr::null_mut()
                         } else {
-                            changed(LoadLibraryA.call(name))
+                            after(&said, changed(LoadLibraryA.call(name)))
                         }
                     })
                     .and_then(|h| h.enable())
@@ -122,10 +128,11 @@ pub(crate) fn install(players: Option<u8>, punkbuster_off: bool) {
             w.map(|t| {
                 LoadLibraryW
                     .initialize(t, |name| {
-                        if refused(&name_w(name)) {
+                        let said = name_w(name);
+                        if refused(&said) {
                             std::ptr::null_mut()
                         } else {
-                            changed(LoadLibraryW.call(name))
+                            after(&said, changed(LoadLibraryW.call(name)))
                         }
                     })
                     .and_then(|h| h.enable())
@@ -133,10 +140,11 @@ pub(crate) fn install(players: Option<u8>, punkbuster_off: bool) {
             ex_a.map(|t| {
                 LoadLibraryExA
                     .initialize(t, |name, file, flags| {
-                        if refused(&name_a(name)) {
+                        let said = name_a(name);
+                        if refused(&said) {
                             std::ptr::null_mut()
                         } else {
-                            changed(LoadLibraryExA.call(name, file, flags))
+                            after(&said, changed(LoadLibraryExA.call(name, file, flags)))
                         }
                     })
                     .and_then(|h| h.enable())
@@ -144,10 +152,11 @@ pub(crate) fn install(players: Option<u8>, punkbuster_off: bool) {
             ex_w.map(|t| {
                 LoadLibraryExW
                     .initialize(t, |name, file, flags| {
-                        if refused(&name_w(name)) {
+                        let said = name_w(name);
+                        if refused(&said) {
                             std::ptr::null_mut()
                         } else {
-                            changed(LoadLibraryExW.call(name, file, flags))
+                            after(&said, changed(LoadLibraryExW.call(name, file, flags)))
                         }
                     })
                     .and_then(|h| h.enable())
@@ -171,6 +180,22 @@ pub(crate) fn install(players: Option<u8>, punkbuster_off: bool) {
             change(base);
         }
     }
+}
+
+/// After a load of `name` that gave `module`: PunkBuster's client library loading is said (once),
+/// and its services looked at a little later (`punkbuster_state`).
+fn after(name: &str, module: *mut c_void) -> *mut c_void {
+    if !module.is_null() && crosscom_client_common::config::is_punkbuster_library(name) {
+        let mut said = LOADED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !said.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            info!("PunkBuster loaded: {name}");
+            said.push(name.to_owned());
+            if name.to_ascii_lowercase().ends_with("pbcl.dll") {
+                crate::punkbuster_state::log_soon();
+            }
+        }
+    }
+    module
 }
 
 /// After a library is loaded: when it's the AI library, its reads of the minimum are changed.

@@ -475,8 +475,9 @@ fn respond(logger: &Logger, http: &Http, peer: SocketAddr, request: &[u8]) -> Op
     // A launcher older than this server lets in (or one that doesn't say: before 0.1.4) is told
     // to update; 426, so an old launcher shows the reason (it takes a 404 as "no account").
     if matches!(route, Route::KeyLogin | Route::SignUp | Route::ImportProgress) {
-        if let Err(why) = crate::clients::check(crate::clients::Kind::Launcher, header(&head, crate::clients::LAUNCHER_HEADER)) {
-            info!(logger, "{peer}: {line:?} from an outdated launcher, refused: {why}");
+        let said = header(&head, crate::clients::LAUNCHER_HEADER);
+        if let Err(why) = crate::clients::check(crate::clients::Kind::Launcher, said) {
+            info!(logger, "{peer}: {line:?} from an outdated launcher, refused: {why}"; "launcher" => said.unwrap_or("none"));
             return Some(crate::signup::error("426 Upgrade Required", &why));
         }
     }
