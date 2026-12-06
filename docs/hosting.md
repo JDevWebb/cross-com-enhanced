@@ -416,6 +416,13 @@ with (its game token, or an operator account's password), should either be in it
 knows it. A log over 2 MiB is cut to its first 256 KiB and its last 1.75 MiB. The copies on the
 player's PC aren't changed.
 
+**PunkBuster's logs.** If a PunkBuster log was written during the run, the last 64 KiB of the
+newest client log (`pbcl.log`) and of the newest file in `svlogs` (a host's server log) are added
+to the report, each under a heading naming the file. PunkBuster records there why it kicked a
+player. The client replaces every IPv4 address (and port) with `<ip>` and every 32-digit player ID
+with `<guid>`, and the CD key with `<cd key>`. Player names, slot numbers and times stay, so a
+kick can be matched to a player in the other logs.
+
 **Who may send.** `POST /api/logs` is only taken from an address the account it names
 (`X-Crosscom-Account`) signed in to the game from in the last 24 hours (IPv4 exactly, IPv6 by its
 /64; behind Caddy, the player's own address), otherwise `403`. Where the player plays from stands

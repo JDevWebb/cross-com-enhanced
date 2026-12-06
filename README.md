@@ -174,6 +174,8 @@ Antivirus programs, Microsoft Defender included, flag `crosscom-launcher.exe` or
 
 After each game you play online, the game's log from that run (`crosscom.log`, next to the game) is sent to the server you played on, so its host can see what went wrong. Before it's sent, your Windows user name and the game's sign-in token are taken out. The server takes logs only from players who have signed in to it from that PC, and keeps them for a limited time.
 
+If PunkBuster, the game's anti-cheat, wrote its own logs during that run, the end of them goes with it: its client log (`pbcl.log`) and, if you hosted, its newest server log. They say why it kicked someone. Other players' internet addresses and PunkBuster IDs in them are taken out, and so is your CD key.
+
 The launcher asks GitHub for the latest release when it starts and every few hours, to offer updates. That question carries only the launcher's version (GitHub sees your internet address, as with any download), and an update installs only when you press **Update**: the launcher checks the release's signature first.
 
 When you [host a server](#host-a-server) for **anyone on the internet**, the launcher asks the community test network to check your server from outside: it sends only your server's port numbers, and the network sees your internet address (as for any connection) and tries those ports at it, once. Hosting for your network and VPN alone asks nothing.
