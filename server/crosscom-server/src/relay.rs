@@ -470,10 +470,16 @@ impl Relay {
         // The one player seen there; of several (a house, a carrier's NAT), the one whose client
         // said hello from where the echo came.
         let players = self.sessions.players_seen_at(seen);
-        let pid = match players[..] {
-            [pid] => pid,
-            _ => self.lock().hello_from(client).filter(|pid| players.contains(pid))?,
+        // A WARP player's games leave by different addresses of its network (its sign-in by one,
+        // the game's own socket by another): where its game asks from may be an address nobody
+        // was seen at, and only its hello names it.
+        let in_network = if players.is_empty() {
+            self.sessions.players_seen_in_network_of(seen)
+        } else {
+            Vec::new()
         };
+        let hello = self.lock().hello_from(client);
+        let pid = echo_player(&players, &in_network, hello)?;
         let failed = self.lock().failed.get(&pid).is_some_and(|at| at.elapsed() < AFTER_FAILED_JOIN);
         if !(self.all || failed || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
             return None;
@@ -620,6 +626,17 @@ pub fn owns(pid: u32, url: &StationURL) -> bool {
     })
 }
 
+/// The player an address echo is for: the one seen at the address it came from; of several, the one
+/// whose client said hello from it; of none, the one that did, if it's seen elsewhere in the same
+/// relayed network (`in_network`).
+fn echo_player(seen_there: &[u32], in_network: &[u32], hello: Option<u32>) -> Option<u32> {
+    match seen_there {
+        [pid] => Some(*pid),
+        [] => hello.filter(|pid| in_network.contains(pid)),
+        _ => hello.filter(|pid| seen_there.contains(pid)),
+    }
+}
+
 /// The networks whose players are relayed from their first lobby, whatever their client says:
 /// their connections give each destination a port of their own (so two of them can't punch
 /// through to each other), and their clients can't tell, as their check asks only the server.
@@ -686,6 +703,19 @@ mod tests {
             turned_away: 0,
             told_full: None,
         }
+    }
+
+    #[test]
+    fn an_echo_from_another_address_of_the_same_network_is_told_apart_by_hello() {
+        // Seen at the address: that player. Several: the one that said hello.
+        assert_eq!(echo_player(&[7], &[], None), Some(7));
+        assert_eq!(echo_player(&[7, 8], &[], Some(8)), Some(8));
+        assert_eq!(echo_player(&[7, 8], &[], Some(9)), None);
+        // Nobody seen there (a WARP player's game left by another exit than its sign-in): only a
+        // hello from a player seen in that network names it, never the mere presence of one.
+        assert_eq!(echo_player(&[], &[7], Some(7)), Some(7));
+        assert_eq!(echo_player(&[], &[7], None), None);
+        assert_eq!(echo_player(&[], &[7], Some(9)), None);
     }
 
     #[test]

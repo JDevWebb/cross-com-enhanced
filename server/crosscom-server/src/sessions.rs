@@ -451,6 +451,18 @@ impl Sessions {
         self.lock().urls.iter().filter(|(_, (observed, _))| observed.address == text).map(|(pid, _)| *pid).collect()
     }
 
+    /// The players the server sees anywhere in the relayed network (see `relay`) `ip` is in, such as
+    /// Cloudflare's WARP, whose players' connections leave by several of its addresses.
+    pub fn players_seen_in_network_of(&self, ip: IpAddr) -> Vec<u32> {
+        let Some(network) = crate::relay::relayed_network(ip) else { return Vec::new() };
+        self.lock()
+            .urls
+            .iter()
+            .filter(|(_, (observed, _))| observed.address.parse().ok().and_then(crate::relay::relayed_network) == Some(network))
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+
     /// The address the server sees `pid`'s game at, once it registered its URLs.
     pub fn seen(&self, pid: u32) -> Option<IpAddr> {
         self.lock().urls.get(&pid)?.0.address.parse().ok()
@@ -526,7 +538,11 @@ impl Sessions {
         self.lock()
             .relay_tags
             .get(&tag)
-            .filter(|(_, at, said)| *at == seen && said.elapsed() < REACHABILITY_HOLDS)
+            .filter(|(_, at, said)| {
+                // The report and the hello may come from different addresses of one relayed network.
+                let same_network = crate::relay::relayed_network(*at).is_some() && crate::relay::relayed_network(*at) == crate::relay::relayed_network(seen);
+                (*at == seen || same_network) && said.elapsed() < REACHABILITY_HOLDS
+            })
             .map(|(pid, _, _)| *pid)
     }
 
@@ -1273,6 +1289,30 @@ mod tests {
 
     /// A game that reaches the server's two services from different public ports is relayed from
     /// the start; one seen at the same port for both isn't.
+    #[test]
+    fn a_warp_players_addresses_are_matched_across_its_network() {
+        let sessions = Sessions::default();
+        let seen = url;
+        // Signed in from one WARP address; its report and its game's hello come from another.
+        sessions.set_urls(7, seen("104.28.202.217"), vec![]);
+        sessions.set_urls(8, seen("114.23.110.139"), vec![]);
+        let elsewhere: IpAddr = "104.28.234.217".parse().unwrap();
+        assert!(sessions.players_seen_at(elsewhere).is_empty());
+        assert_eq!(sessions.players_seen_in_network_of(elsewhere), vec![7], "only players in WARP's network");
+        assert!(
+            sessions.players_seen_in_network_of("114.23.110.139".parse().unwrap()).is_empty(),
+            "no network of its own: not a relayed one"
+        );
+        sessions.set_relay_tag(0xabc, 7, "104.28.202.217".parse().unwrap());
+        assert_eq!(sessions.relay_tag(0xabc, elsewhere), Some(7), "a hello from another WARP address");
+        sessions.set_relay_tag(0xdef, 8, "114.23.110.139".parse().unwrap());
+        assert_eq!(
+            sessions.relay_tag(0xdef, "114.23.110.140".parse().unwrap()),
+            None,
+            "other networks still need the same address"
+        );
+    }
+
     #[test]
     fn a_connection_that_changes_ports_per_destination_is_relayed() {
         let sessions = Sessions::default();
