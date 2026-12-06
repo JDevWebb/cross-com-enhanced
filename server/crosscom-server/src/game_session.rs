@@ -46,10 +46,10 @@ fn gone(pid: u32) -> bool {
 }
 
 /// How long a host's game may have been silent and its lobby still be offered. Longer than
-/// [`GONE_AFTER`]: a search mustn't miss a live host between two pings. A host whose game has gone
-/// (it crashed, or its PC lost the connection) keeps its listing for host migration, but nobody
-/// new is sent to it.
-const OFFERED_WHILE_HEARD: std::time::Duration = std::time::Duration::from_secs(60);
+/// [`GONE_AFTER`]: a search mustn't miss a live host between two pings (every 10 s, so two of
+/// them fit). A host whose game has gone (it crashed, or its PC lost the connection) keeps its
+/// listing for host migration, until its connection expires, but nobody new is sent to it.
+const OFFERED_WHILE_HEARD: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Whether `pid`'s game was heard from lately enough for its lobby to be offered (to a search,
 /// and in `/api/info`'s waiting lobbies).

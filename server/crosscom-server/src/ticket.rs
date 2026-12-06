@@ -279,7 +279,7 @@ impl<CI> TicketGrantingProtocolServerTrait<CI> for TicketGranting {
         // A new sign-in is a game started afresh: it's in none of the sessions its last game was.
         crate::connections::gone(logger, pid);
         crate::announce::forget(pid);
-        let stale = self.sessions.signed_in_afresh(pid);
+        let stale = self.sessions.remove_everywhere(pid);
         self.sessions.signed_in_from(pid, *ci.address());
         if stale > 0 {
             info!(logger, "{pid:#x} signed in again: taken out of {stale} session(s) its last game was in");

@@ -815,11 +815,12 @@ impl Sessions {
         Ok(())
     }
 
-    /// `pid` signed in again: its game started afresh, so it's in none of the sessions its last
-    /// game was in. It's taken out of each (as if it had left: the next player hosts, and a
-    /// session ends with its last player), so a search never offers a lobby whose players have
-    /// all gone, nor sends anyone to a host that isn't there. How many sessions it was in.
-    pub fn signed_in_afresh(&self, pid: u32) -> usize {
+    /// `pid` is in none of its sessions now: it signed in again (its game started afresh), or its
+    /// last connection went (it closed, or fell silent for a minute). It's taken out of each (as
+    /// if it had left: the next player hosts, and a session ends with its last player), so a
+    /// search never offers a lobby whose players have all gone, nor sends anyone to a host that
+    /// isn't there. How many sessions it was in.
+    pub fn remove_everywhere(&self, pid: u32) -> usize {
         let keys: Vec<Key> = self.lock().sessions.iter().filter(|(_, s)| s.has(pid)).map(|(k, _)| *k).collect();
         for key in &keys {
             let _ = self.remove(*key, &[pid]);
@@ -1067,12 +1068,12 @@ mod tests {
         sessions.join(11, shared).unwrap();
         let other = sessions.create(12, 1, &[(3, 12), (7, 0)]).unwrap();
         sessions.join(10, other).unwrap();
-        assert_eq!(sessions.signed_in_afresh(10), 4);
+        assert_eq!(sessions.remove_everywhere(10), 4);
         assert!(sessions.get(lobby).is_none() && sessions.get(party).is_none(), "its own end");
         assert_eq!(sessions.get(shared).unwrap().host, 11, "a lobby with others in it goes to the next");
         assert!(!sessions.get(other).unwrap().has(10), "and it's out of others'");
         // Both players of a lobby restart, the joiner signing in first: the lobby ends all the same.
-        assert_eq!(sessions.signed_in_afresh(11), 1);
+        assert_eq!(sessions.remove_everywhere(11), 1);
         assert!(sessions.get(shared).is_none(), "nobody left in it");
     }
 

@@ -262,11 +262,17 @@ impl Connections {
         self.record(logger, sessions, pid, key, &o, outcome);
     }
 
-    /// `pid`'s game is gone: each of its joins ends.
+    /// `pid`'s game is gone (its last connection closed or fell silent): each of its joins ends,
+    /// and it's taken out of its sessions, so the next player hosts, a lobby of players who have
+    /// all gone isn't offered, and nobody is sent to a host that isn't there.
     pub fn gone(&self, logger: &Logger, sessions: &Sessions, pid: u32) {
         let keys: Vec<Key> = self.open_joins().keys().filter(|(p, _)| *p == pid).map(|(_, k)| *k).collect();
         for key in keys {
             self.ended(logger, sessions, pid, key, End::Dropped);
+        }
+        let left = sessions.remove_everywhere(pid);
+        if left > 0 {
+            info!(logger, "{pid:#x}'s game has gone: taken out of {left} session(s)");
         }
     }
 
@@ -604,6 +610,18 @@ mod tests {
         let records = c.since(0).unwrap();
         assert_eq!(records.len(), 1, "the host's own session isn't a join");
         assert_eq!(records[0].outcome, "dropped");
+    }
+
+    #[test]
+    fn a_game_that_goes_leaves_its_sessions_and_the_next_player_hosts() {
+        let (_dir, c, sessions, key) = setup();
+        c.joined(&logger(), &sessions, 2, key, 1);
+        assert_eq!(sessions.get(key).unwrap().host, 1);
+        c.gone(&logger(), &sessions, 1);
+        assert_eq!(sessions.get(key).unwrap().host, 2, "the host's game went: the player who joined hosts");
+        assert!(!sessions.get(key).unwrap().has(1));
+        c.gone(&logger(), &sessions, 2);
+        assert!(sessions.get(key).is_none(), "the last player went: it ends");
     }
 
     #[test]
