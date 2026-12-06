@@ -134,6 +134,17 @@ pub fn command(game_dir: &Path, exe: &Path) -> std::process::Command {
     }
 }
 
+/// Wine, set to the prefix `game_dir` runs in, to run something in it (a `reg` command): the
+/// same `wine` as starts the game. `None` when no prefix is found for the folder.
+#[must_use]
+pub fn in_prefix(game_dir: &Path) -> Option<std::process::Command> {
+    let prefix = prefix_of(game_dir)?;
+    let wine = std::env::var_os("CROSSCOM_WINE").filter(|w| !w.is_empty()).unwrap_or_else(|| WINE.into());
+    let mut command = std::process::Command::new(wine);
+    command.env("WINEPREFIX", prefix);
+    Some(command)
+}
+
 /// Steam's own folders under `home`: native, the Flatpak's and the Snap's.
 fn steam_roots(home: &Path) -> Vec<PathBuf> {
     [
