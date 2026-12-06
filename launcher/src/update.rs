@@ -206,7 +206,11 @@ fn from_releases(url: &str) -> bool {
 
 /// Asks GitHub for the latest release.
 pub fn latest() -> Result<Latest, String> {
-    let body = get(LATEST, Duration::from_secs(15), MAX_SMALL)?;
+    fetch(LATEST)
+}
+
+fn fetch(url: &str) -> Result<Latest, String> {
+    let body = get(url, Duration::from_secs(15), MAX_SMALL)?;
     let r: GhRelease = serde_json::from_slice(&body).map_err(|e| format!("GitHub's answer made no sense: {e}"))?;
     let version = r.tag_name.trim_start_matches('v').to_owned();
     Ok(Latest {
@@ -219,6 +223,81 @@ pub fn latest() -> Result<Latest, String> {
         version,
         assets: r.assets,
     })
+}
+
+/// Whether this launcher is what its release published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Its exe is the one its release's signed checksums list.
+    Official,
+    /// The release's checksums are signed, and list another exe: a changed or rebuilt launcher.
+    Unofficial,
+    /// Not known: a development build, no release key built in, GitHub not answering, the
+    /// release not there, or its checksums not signed. Never reported as unofficial.
+    Unknown,
+}
+
+/// What to tell a player whose launcher is [`Standing::Unofficial`].
+pub const UNOFFICIAL_SAID: &str = "Unofficial client: this isn't the launcher the project publishes. It doesn't update itself. Download the official launcher from github.com/JDevWebb/cross-com-enhanced/releases.";
+
+/// The release `version`'s own listing, by its tag (the latest's address with `latest` replaced).
+fn tag_address(version: &str) -> Option<String> {
+    LATEST.strip_suffix("/latest").map(|base| format!("{base}/tags/v{version}"))
+}
+
+/// Whether `exe_hash` is what release `version`'s `sums` list for `name`: [`Standing::Unknown`]
+/// unless `sums` is signed as that version by `key`.
+fn standing_of(key: &str, version: &str, sums: &str, signature: &str, name: &str, exe_hash: &[u8]) -> Standing {
+    if key.is_empty() || Release::parse(version).is_none() || !signed(key, version, sums.as_bytes(), signature) {
+        return Standing::Unknown;
+    }
+    match checksum_for(sums, name) {
+        Some(want) if want == exe_hash => Standing::Official,
+        Some(_) => Standing::Unofficial,
+        None => Standing::Unknown,
+    }
+}
+
+/// Whether this launcher, `current` (its release), is the release's own. Asks GitHub for that
+/// release's signed checksums, so it takes a moment and says [`Standing::Unknown`] when it can't.
+#[must_use]
+pub fn standing(current: &str) -> Standing {
+    if !enabled(current) {
+        return Standing::Unknown;
+    }
+    let Some(exe_hash) = std::env::current_exe().ok().and_then(|me| hash_of(&me)) else {
+        return Standing::Unknown;
+    };
+    let Some(release) = tag_address(current).and_then(|url| fetch(&url).ok()) else {
+        return Standing::Unknown;
+    };
+    // The release found by the tag must be this version's, whatever GitHub's answer says.
+    if release.version != current {
+        return Standing::Unknown;
+    }
+    let (Ok(sums), Ok(sig)) = (release.url(SUMS_ASSET), release.url(SIG_ASSET)) else {
+        return Standing::Unknown;
+    };
+    let text = |url: &str| get(url, Duration::from_secs(30), MAX_SMALL).ok().and_then(|b| String::from_utf8(b).ok());
+    let (Some(sums), Some(sig)) = (text(sums), text(sig)) else {
+        return Standing::Unknown;
+    };
+    standing_of(RELEASE_KEY, current, &sums, &sig, LAUNCHER_ASSET, &exe_hash)
+}
+
+/// `path`'s SHA-256.
+fn hash_of(path: &Path) -> Option<[u8; 32]> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        context.update(&buf[..n]);
+    }
+    context.finish().as_ref().try_into().ok()
 }
 
 /// Whether `signature` (base64) is `key`'s (an Ed25519 SubjectPublicKeyInfo, base64) over
@@ -343,6 +422,9 @@ pub fn update_self(latest: &Latest, current: &str) -> Result<(), String> {
     }
     if !latest.newer_than(current) {
         return Err(format!("release {} isn't newer than this launcher ({current}); not installed", latest.version));
+    }
+    if standing(current) == Standing::Unofficial {
+        return Err(UNOFFICIAL_SAID.into());
     }
     let me = std::env::current_exe().map_err(|e| format!("couldn't find this launcher: {e}"))?;
     let new = with_suffix(&me, ".new");
@@ -475,6 +557,40 @@ mod tests {
         let signature = "qKhv4zoEtPP60qfIx6nW/5EE1Y6Oc7TLinoS41CnG1Hu63v2z17UCt+eyZntaGhBMTuERLnHmr3vUe5fISEtCw==";
         assert!(signed(public, "0.1.0", b"00  crosscom-launcher.exe\n", signature));
         assert!(!signed(public, "0.1.1", b"00  crosscom-launcher.exe\n", signature));
+    }
+
+    #[test]
+    fn a_launcher_is_unofficial_only_when_signed_sums_list_another_exe() {
+        let (pair, public) = key();
+        let exe = ring::digest::digest(&ring::digest::SHA256, b"the launcher");
+        let sums = format!("{}  {LAUNCHER_ASSET}\n", hex(exe.as_ref()));
+        let sig = sign(&pair, "1.2.0", &sums);
+        let of = |version: &str, sums: &str, sig: &str, hash: &[u8]| standing_of(&public, version, sums, sig, LAUNCHER_ASSET, hash);
+        assert_eq!(of("1.2.0", &sums, &sig, exe.as_ref()), Standing::Official);
+        let other = ring::digest::digest(&ring::digest::SHA256, b"a changed launcher");
+        assert_eq!(of("1.2.0", &sums, &sig, other.as_ref()), Standing::Unofficial);
+        // Never unofficial on what isn't proven: not signed as this version, a changed list, no
+        // signature, no entry for the launcher, no key built in, a development build.
+        assert_eq!(of("1.3.0", &sums, &sig, other.as_ref()), Standing::Unknown, "signed as another version");
+        assert_eq!(
+            of("1.2.0", &format!("{sums}{}  x\n", "0".repeat(64)), &sig, other.as_ref()),
+            Standing::Unknown,
+            "sums changed"
+        );
+        assert_eq!(of("1.2.0", &sums, "", other.as_ref()), Standing::Unknown, "no signature");
+        let none = "00  other.dll\n";
+        assert_eq!(of("1.2.0", none, &sign(&pair, "1.2.0", none), other.as_ref()), Standing::Unknown, "launcher not listed");
+        assert_eq!(standing_of("", "1.2.0", &sums, &sig, LAUNCHER_ASSET, other.as_ref()), Standing::Unknown, "no key");
+        assert_eq!(of("1.2.0-dev", &sums, &sig, other.as_ref()), Standing::Unknown, "development build");
+        assert_eq!(standing("0.2.0-dev"), Standing::Unknown, "a development build asks nobody");
+    }
+
+    #[test]
+    fn a_release_is_asked_for_by_its_tag() {
+        assert_eq!(
+            tag_address("0.1.11").as_deref(),
+            LATEST.strip_suffix("/latest").map(|b| format!("{b}/tags/v0.1.11")).as_deref()
+        );
     }
 
     #[test]
