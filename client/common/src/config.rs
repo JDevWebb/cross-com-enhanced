@@ -43,6 +43,11 @@ pub struct Config {
     /// data asks for 8 (6 in the smaller modes), which a small community rarely reaches; unset
     /// keeps the game's numbers.
     pub quick_match_min_players: Option<u8>,
+    /// Keep PunkBuster, the game's anti-cheat, from loading (off unless set to true): the game
+    /// then takes it as not there. For finding out whether it is what ends a player's matches;
+    /// a host that still runs it may kick a joiner who doesn't, so players in a match want the
+    /// same setting.
+    pub punkbuster_off: bool,
     /// The in-game overlay (on unless set to false).
     pub overlay: bool,
     /// The key that opens the overlay's panel: `F1` to `F12`. An unknown name means F5.
@@ -66,6 +71,14 @@ pub struct Config {
     pub server_reason_trace: bool,
 }
 
+/// Whether `path` names one of PunkBuster's libraries, `pbcl.dll` (the client's) or `pbsv.dll`
+/// (a host's): the file name, in any case, in any folder, with either kind of slash.
+#[must_use]
+pub fn is_punkbuster_library(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    name.eq_ignore_ascii_case("pbcl.dll") || name.eq_ignore_ascii_case("pbsv.dll")
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -77,6 +90,7 @@ impl Default for Config {
             log_level: None,
             skip_intro_videos: false,
             quick_match_min_players: None,
+            punkbuster_off: false,
             overlay: true,
             overlay_key: DEFAULT_OVERLAY_KEY.to_owned(),
             send_logs: true,
@@ -310,6 +324,18 @@ mod tests {
         assert!(!err.contains("123456"), "{err}");
         let err = Config::parse("sever = \"x\"").unwrap_err().to_string();
         assert!(err.contains("unknown field `sever`"), "{err}");
+    }
+
+    #[test]
+    fn punkbuster_is_off_only_when_set_and_its_libraries_are_known_by_name() {
+        assert!(!Config::default().punkbuster_off);
+        assert!(Config::parse("punkbuster_off = true").unwrap().punkbuster_off);
+        for yes in ["pbcl.dll", "PBSV.DLL", "C:\\Games\\FS\\pbcl.dll", "./pb/pbsv.dll", "D:/x/PbCl.Dll"] {
+            assert!(is_punkbuster_library(yes), "{yes}");
+        }
+        for no in ["", "pbcl.dll.bak", "xpbcl.dll", "pbcl", "AICLASS_PC_F.dll", "C:\\pbcl.dll\\other.dll"] {
+            assert!(!is_punkbuster_library(no), "{no}");
+        }
     }
 
     #[test]

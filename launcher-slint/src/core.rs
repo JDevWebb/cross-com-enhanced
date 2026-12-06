@@ -130,6 +130,8 @@ pub struct Info {
     pub send_logs: bool,
     /// Ask the router to forward the game's port while it runs.
     pub port_forwarding: bool,
+    /// Keep PunkBuster from loading (see `Config::punkbuster_off`).
+    pub punkbuster_off: bool,
     /// The fewest players a Quick Match starts with (2 to 12); a squad match, half that a side.
     pub min_players: u8,
     /// The DLC packs, and how each stands in the game's folder (empty with no game).
@@ -180,6 +182,7 @@ pub struct Options {
     pub overlay_key: String,
     pub send_logs: bool,
     pub port_forwarding: bool,
+    pub punkbuster_off: bool,
     pub min_players: u8,
 }
 
@@ -342,6 +345,7 @@ impl Launcher {
             overlay_key: overlay.key,
             send_logs: config.send_logs,
             port_forwarding: config.port_forwarding,
+            punkbuster_off: config.punkbuster_off,
             min_players: config.quick_match_min_players.unwrap_or(DEFAULT_MIN_PLAYERS),
             dlc,
         }
@@ -482,6 +486,7 @@ impl Launcher {
                 config.skip_intro_videos = options.skip_intro;
                 config.send_logs = options.send_logs;
                 config.port_forwarding = options.port_forwarding;
+                config.punkbuster_off = options.punkbuster_off;
                 config.quick_match_min_players = Some(options.min_players.clamp(crosscom_client_common::config::MIN_QUICK_MATCH_PLAYERS, 12));
                 let overlay = settings::Overlay {
                     on: options.overlay,
@@ -1208,6 +1213,7 @@ mod tests {
             min_players: DEFAULT_MIN_PLAYERS,
             send_logs: true,
             port_forwarding: true,
+            punkbuster_off: false,
             dlc: Vec::new(),
         };
         assert!(info.ready());

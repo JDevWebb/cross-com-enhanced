@@ -119,6 +119,7 @@ export component AppWindow inherits Window {
     in-out property <int> opt-overlay-key;
     in-out property <bool> opt-send-logs;
     in-out property <bool> opt-port-forwarding;
+    in-out property <bool> opt-punkbuster-off;
     // The fewest players a Quick Match starts with, as an index from 2.
     in-out property <int> opt-min-players;
     // The connection test: running, its verdict ("good", "warn" or "bad" for its colour) and
@@ -331,6 +332,7 @@ export component AppWindow inherits Window {
                         overlay-key <=> root.opt-overlay-key;
                         send-logs <=> root.opt-send-logs;
                         port-forwarding <=> root.opt-port-forwarding;
+                        punkbuster-off <=> root.opt-punkbuster-off;
                         min-players <=> root.opt-min-players;
                         options-said: root.options-said;
                         options-failed: root.options-failed;

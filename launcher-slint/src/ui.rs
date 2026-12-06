@@ -83,6 +83,7 @@ pub fn info_view(info: &core::Info) -> InfoView {
         overlay_key: key_index(&info.overlay_key),
         send_logs: info.send_logs,
         port_forwarding: info.port_forwarding,
+        punkbuster_off: info.punkbuster_off,
         min_players: i32::from(info.min_players),
         dlc: dlc_rows(&info.dlc),
         dlc_note: s(dlc::warning(&info.dlc).unwrap_or_default()),
@@ -797,6 +798,7 @@ fn open_settings(w: &AppWindow, l: &Arc<Launcher>, info: &core::Info) {
     w.set_opt_overlay_key(view.overlay_key);
     w.set_opt_send_logs(view.send_logs);
     w.set_opt_port_forwarding(view.port_forwarding);
+    w.set_opt_punkbuster_off(view.punkbuster_off);
     w.set_opt_min_players(view.min_players - i32::from(MIN_PLAYERS_FROM));
     w.set_options_said(s(""));
     show_identity(w, l);
@@ -1139,6 +1141,7 @@ fn save_options(w: &AppWindow, l: &Arc<Launcher>) {
         overlay_key: key.into(),
         send_logs: w.get_opt_send_logs(),
         port_forwarding: w.get_opt_port_forwarding(),
+        punkbuster_off: w.get_opt_punkbuster_off(),
         min_players: u8::try_from(w.get_opt_min_players()).map_or(core::DEFAULT_MIN_PLAYERS, |i| i.saturating_add(MIN_PLAYERS_FROM)),
     };
     match l.set_options(options) {

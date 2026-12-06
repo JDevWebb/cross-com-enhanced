@@ -72,6 +72,7 @@ fn ready() -> core::Info {
         min_players: core::DEFAULT_MIN_PLAYERS,
         send_logs: true,
         port_forwarding: true,
+        punkbuster_off: false,
         dlc: packs(&[]),
     }
 }
@@ -186,6 +187,7 @@ fn settings(w: &AppWindow) {
     w.set_opt_overlay_key(view.overlay_key);
     w.set_opt_send_logs(view.send_logs);
     w.set_opt_port_forwarding(view.port_forwarding);
+    w.set_opt_punkbuster_off(view.punkbuster_off);
     let report = check::Report {
         seen: Some("203.0.113.24:51022".parse().expect("an address")),
         nat: check::Nat::Consistent,

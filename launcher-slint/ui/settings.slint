@@ -94,6 +94,7 @@ export component SettingsScreen inherits Rectangle {
     in-out property <int> overlay-key;
     in-out property <bool> send-logs;
     in-out property <bool> port-forwarding;
+    in-out property <bool> punkbuster-off;
     // The fewest players a Quick Match starts with, as an index from 2.
     in-out property <int> min-players;
     in property <string> options-said;
@@ -567,6 +568,11 @@ export component SettingsScreen inherits Rectangle {
                         title: "Ask my router to forward the game's port";
                         sub: "UPnP, PCP or NAT-PMP, only while the game runs, so other players reach you directly.";
                         Switch { label: "Ask my router to forward the game's port"; checked <=> root.port-forwarding; toggled => { root.options-changed(); } }
+                    }
+                    SettingRow {
+                        title: "Keep PunkBuster off";
+                        sub: "For finding out whether the game's anti-cheat ends your matches. Turn it on only if asked: a host that still runs PunkBuster may kick a player who has it off.";
+                        Switch { label: "Keep PunkBuster off"; checked <=> root.punkbuster-off; toggled => { root.options-changed(); } }
                     }
                 }
 

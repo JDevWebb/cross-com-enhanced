@@ -37,11 +37,7 @@ pub fn to_front(listed: &[Ipv4Addr], chosen: Option<Ipv4Addr>, towards: Option<I
 #[must_use]
 pub fn one_adapters(address: &[u8], port: u16) -> bool {
     const AF_INET: u16 = 2;
-    address.len() >= 8
-        && u16::from_le_bytes([address[0], address[1]]) == AF_INET
-        && u16::from_be_bytes([address[2], address[3]]) == port
-        && address[4] != 0
-        && address[4] != 127
+    address.len() >= 8 && u16::from_le_bytes([address[0], address[1]]) == AF_INET && u16::from_be_bytes([address[2], address[3]]) == port && address[4] != 0 && address[4] != 127
 }
 
 #[cfg(windows)]
@@ -158,7 +154,10 @@ mod hook {
     /// The game's `bind`: its socket for other players (UDP, the game's peer-to-peer port) asked
     /// for on one of this PC's addresses is opened on all of them. Any other bind goes as asked.
     fn bind_every_adapter(socket: usize, name: *const u8, len: i32) -> i32 {
-        let asked = usize::try_from(len).ok().filter(|l| *l >= SOCKADDR_IN && !name.is_null()).and_then(|_| crate::memory::read(name as usize, SOCKADDR_IN));
+        let asked = usize::try_from(len)
+            .ok()
+            .filter(|l| *l >= SOCKADDR_IN && !name.is_null())
+            .and_then(|_| crate::memory::read(name as usize, SOCKADDR_IN));
         let Some(mut address) = asked.filter(|a| super::one_adapters(a, crosscom_client_net::keep::GAME_PEER_PORT)) else {
             return unsafe { Bind.call(socket, name, len) };
         };
