@@ -550,7 +550,7 @@ pub fn ensure_launcher_would_ask() -> bool {
 
 /// Runs `file` with `args` as administrator (Windows' permission prompt), hidden, and waits for it.
 #[cfg(windows)]
-fn elevated(file: &Path, args: &str) -> Result<u32, String> {
+pub(crate) fn elevated(file: &Path, args: &str) -> Result<u32, String> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::Foundation::CloseHandle;

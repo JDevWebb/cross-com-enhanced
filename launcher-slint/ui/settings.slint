@@ -292,7 +292,7 @@ export component SettingsScreen inherits Rectangle {
                     }
                     if root.info.languages.length > 1: SettingRow {
                         title: "Game language";
-                        sub: "The language of the game's menus and text. The voices stay as they are. Close the game first; a game update or a check of its files can put English back.";
+                        sub: "The language of the game's menus and text, however it's started (Steam too). Windows asks permission for each change. The voices stay as they are.";
                         Choice {
                             label: "The game's language";
                             model: root.info.languages;

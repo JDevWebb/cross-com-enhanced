@@ -1140,19 +1140,27 @@ fn send_logs(w: &AppWindow, l: &Arc<Launcher>, exit: Option<i32>) {
 fn choose_language(w: &AppWindow, l: &Arc<Launcher>, picked: i32) {
     let languages = l.info().languages;
     let name = usize::try_from(picked).ok().and_then(|i| languages.get(i)).cloned().unwrap_or_default();
-    match l.set_game_language(&name) {
-        Ok(()) => {
-            w.set_options_said(s("Saved."));
-            w.set_options_failed(false);
-        }
-        Err(e) => {
-            w.set_options_said(s(e));
-            w.set_options_failed(true);
-        }
-    }
-    // The list as the game has it now: a failed change puts the old language back in the box.
-    refresh_info(w, l);
-    w.set_opt_language(w.get_info().language);
+    // Windows' permission prompt can wait for the player: not on the window's thread.
+    let (job, after) = (l.clone(), l.clone());
+    background(
+        w,
+        move || job.set_game_language(&name),
+        move |w, done| {
+            match done {
+                Ok(()) => {
+                    w.set_options_said(s("Saved."));
+                    w.set_options_failed(false);
+                }
+                Err(e) => {
+                    w.set_options_said(s(e));
+                    w.set_options_failed(true);
+                }
+            }
+            // The language as the game has it now: a refused change puts the old one back in the box.
+            refresh_info(w, &after);
+            w.set_opt_language(w.get_info().language);
+        },
+    );
 }
 
 fn save_options(w: &AppWindow, l: &Arc<Launcher>) {

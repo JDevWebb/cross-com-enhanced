@@ -338,7 +338,7 @@ impl Launcher {
         let overlay = dir.as_deref().map(settings::overlay).unwrap_or_default();
         let dlc = dir.as_deref().map(dlc::scan).unwrap_or_default();
         let languages = dir.as_deref().map(language::available).unwrap_or_default();
-        let language = dir.as_deref().map(language::current).unwrap_or_default();
+        let language = dir.as_ref().map(|_| language::current()).unwrap_or_default();
         Info {
             client: client_state(dir.as_deref()),
             game_dir: dir,
@@ -360,10 +360,11 @@ impl Launcher {
         }
     }
 
-    /// Puts the game's text into a language (one of `Info::languages`).
+    /// Puts the game's text into a language (one of `Info::languages`): Windows asks permission
+    /// first, so this waits for the player.
     pub fn set_game_language(&self, name: &str) -> Result<(), String> {
-        let dir = self.game_dir().ok_or("No game set up.")?;
-        language::set(&dir, name)
+        self.game_dir().ok_or("No game set up.")?;
+        language::set(name)
     }
 
     /// The connection test against the server set up (`crosscom_client_net::check`): how well
