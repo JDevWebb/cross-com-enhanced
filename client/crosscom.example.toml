@@ -32,10 +32,10 @@ send_logs = true
 # (true or false).
 port_forwarding = true
 
-# Keep PunkBuster, the game's anti-cheat, from loading (true or false), to find out whether it
-# is what ends your matches. Turn it on only if asked: a host that still runs PunkBuster may kick
-# a player who has it off.
-punkbuster_off = false
+# Keep PunkBuster, the game's anti-cheat, from loading (true or false). It's on for everyone:
+# PunkBuster can end a player's match, and players with it on and off in one match can kick each
+# other. Set false only to run it again.
+punkbuster_off = true
 
 # The address the game gives other players for itself, when this PC has several network adapters
 # (a VPN for LAN play, such as Radmin VPN or Hamachi, beside your network's). Left out, the game

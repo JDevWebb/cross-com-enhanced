@@ -43,10 +43,10 @@ pub struct Config {
     /// data asks for 8 (6 in the smaller modes), which a small community rarely reaches; unset
     /// keeps the game's numbers.
     pub quick_match_min_players: Option<u8>,
-    /// Keep PunkBuster, the game's anti-cheat, from loading (off unless set to true): the game
-    /// then takes it as not there. For finding out whether it is what ends a player's matches;
-    /// a host that still runs it may kick a joiner who doesn't, so players in a match want the
-    /// same setting.
+    /// Keep PunkBuster, the game's anti-cheat, from loading (on unless set to false): the game
+    /// then takes it as not there. It is on for every player because PunkBuster can end a
+    /// player's match, and a player who runs it beside players who don't may be kicked by
+    /// them.
     pub punkbuster_off: bool,
     /// The in-game overlay (on unless set to false).
     pub overlay: bool,
@@ -90,7 +90,7 @@ impl Default for Config {
             log_level: None,
             skip_intro_videos: false,
             quick_match_min_players: None,
-            punkbuster_off: false,
+            punkbuster_off: true,
             overlay: true,
             overlay_key: DEFAULT_OVERLAY_KEY.to_owned(),
             send_logs: true,
@@ -328,8 +328,9 @@ mod tests {
 
     #[test]
     fn punkbuster_is_off_only_when_set_and_its_libraries_are_known_by_name() {
-        assert!(!Config::default().punkbuster_off);
-        assert!(Config::parse("punkbuster_off = true").unwrap().punkbuster_off);
+        assert!(Config::default().punkbuster_off);
+        assert!(Config::parse("").unwrap().punkbuster_off);
+        assert!(!Config::parse("punkbuster_off = false").unwrap().punkbuster_off);
         for yes in ["pbcl.dll", "PBSV.DLL", "C:\\Games\\FS\\pbcl.dll", "./pb/pbsv.dll", "D:/x/PbCl.Dll"] {
             assert!(is_punkbuster_library(yes), "{yes}");
         }

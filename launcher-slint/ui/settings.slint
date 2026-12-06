@@ -585,7 +585,7 @@ export component SettingsScreen inherits Rectangle {
                     }
                     SettingRow {
                         title: "Keep PunkBuster off";
-                        sub: "For finding out whether the game's anti-cheat ends your matches. Turn it on only if asked: a host that still runs PunkBuster may kick a player who has it off.";
+                        sub: "Stops the game's anti-cheat loading, as it can end players' matches. On for everyone: players with it on and off in one match can kick each other.";
                         Switch { label: "Keep PunkBuster off"; checked <=> root.punkbuster-off; toggled => { root.options-changed(); } }
                     }
                 }

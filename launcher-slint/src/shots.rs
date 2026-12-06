@@ -72,7 +72,7 @@ fn ready() -> core::Info {
         min_players: core::DEFAULT_MIN_PLAYERS,
         send_logs: true,
         port_forwarding: true,
-        punkbuster_off: false,
+        punkbuster_off: true,
         dlc: packs(&[]),
         languages: [
             "English",
