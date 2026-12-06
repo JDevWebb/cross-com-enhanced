@@ -219,7 +219,8 @@ fn newest_log_in(dir: &Path) -> Option<PathBuf> {
 /// The end of one of PunkBuster's logs (`what` names it), to follow a run's: from the first of
 /// `logs` that was written since the run began `started` (Unix time), so a run that never reached
 /// a match doesn't carry an older one's. `None` when there's no such log, or it can't be read. The
-/// CD key PunkBuster names is hidden (it may be the player's own); the Windows user names in the
+/// CD key PunkBuster names is hidden (it may be the player's own), and so are IP addresses and
+/// player IDs (`hide_addresses`); the Windows user names in the
 /// log's path are hidden with the rest of the run's, when it's sent.
 fn punkbuster_section(what: &str, logs: &[PathBuf], started: u64) -> Option<String> {
     for path in logs {
@@ -249,7 +250,7 @@ fn punkbuster_section(what: &str, logs: &[PathBuf], started: u64) -> Option<Stri
         };
         let mut section = format!("\n--- {what} ({}, written {} UTC{cut}) ---\n", path.display(), stamp(modified));
         for line in text.lines() {
-            section.push_str(&hide_cd_key(line));
+            section.push_str(&hide_addresses(&hide_cd_key(line)));
             section.push('\n');
         }
         return Some(section);
@@ -267,6 +268,68 @@ fn hide_cd_key(line: &str) -> String {
     let value = at + MARK.len();
     let end = line[value..].find(" -> ").map_or(line.len(), |n| value + n);
     format!("{}<cd key>{}", &line[..value], &line[end..])
+}
+
+/// `line` with each IPv4 address (and the port after it) hidden as `<ip>`, and each PunkBuster
+/// player ID (a GUID: 32 hexadecimal digits) as `<guid>`: other players' addresses and IDs aren't
+/// needed to see why PunkBuster kicked someone. Names, slot numbers and times stay.
+fn hide_addresses(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let before = i.checked_sub(1).map(|j| bytes[j]);
+        if bytes[i].is_ascii_digit() && !before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'.') {
+            if let Some(n) = ipv4_len(&bytes[i..]) {
+                out.push_str("<ip>");
+                i += n;
+                continue;
+            }
+        }
+        if bytes[i].is_ascii_hexdigit() && !before.is_some_and(|b| b.is_ascii_alphanumeric()) {
+            let run = bytes[i..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
+            if run == 32 && !bytes.get(i + run).is_some_and(u8::is_ascii_alphanumeric) {
+                out.push_str("<guid>");
+                i += run;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8().max(1);
+    }
+    out
+}
+
+/// How many bytes at the start of `text` are an IPv4 address (four numbers up to 255, with dots
+/// between), with `:` and a port after it if there is one; none if it isn't one, or goes on as a
+/// longer number or name.
+fn ipv4_len(text: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    for group in 0..4 {
+        let digits = text[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 || digits > 3 || std::str::from_utf8(&text[at..at + digits]).ok()?.parse::<u16>().ok()? > 255 {
+            return None;
+        }
+        at += digits;
+        if group < 3 {
+            if text.get(at) != Some(&b'.') {
+                return None;
+            }
+            at += 1;
+        }
+    }
+    // Not the start of a longer dotted number (1.2.3.4.5) or a name.
+    if text.get(at).is_some_and(|b| b.is_ascii_alphanumeric()) || (text.get(at) == Some(&b'.') && text.get(at + 1).is_some_and(u8::is_ascii_digit)) {
+        return None;
+    }
+    if text.get(at) == Some(&b':') {
+        let port = text[at + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if (1..=5).contains(&port) {
+            at += 1 + port;
+        }
+    }
+    Some(at)
 }
 
 /// How soon after a log began a game loading this library is still the same launch: the game
@@ -957,6 +1020,30 @@ mod tests {
         );
         assert_eq!(hide_cd_key("current cdkey=XYZ"), "current cdkey=<cd key>");
         assert_eq!(hide_cd_key("heartbeat ok"), "heartbeat ok");
+    }
+
+    #[test]
+    fn other_players_addresses_and_ids_are_hidden_but_not_what_explains_a_kick() {
+        let guid = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(
+            hide_addresses(&format!("[12/06/2026 15:19:01] #3 Kozak (46.174.210.105:2346) GUID={guid}(VALID) kicked: Duplicate GUID")),
+            "[12/06/2026 15:19:01] #3 Kozak (<ip>) GUID=<guid>(VALID) kicked: Duplicate GUID"
+        );
+        assert_eq!(hide_addresses("from 192.168.0.52 and 10.0.0.1:2346."), "from <ip> and <ip>.");
+        // Not addresses or IDs: versions, a dotted number that goes on, out-of-range numbers, short
+        // and long hexadecimal runs, words.
+        for same in [
+            "PunkBuster 1.826 on Cross-Com 0.1.12",
+            "1.2.3.4.5",
+            "300.1.1.1",
+            "x1.2.3.4",
+            "build 0123456789abcdef0123456789abcde",
+            "build 0123456789abcdef0123456789abcdef0",
+            "Heartbeat ok at 15:19:01, 12/06/2026",
+        ] {
+            assert_eq!(hide_addresses(same), same);
+        }
+        assert_eq!(hide_addresses("naïve 8.8.8.8 ü"), "naïve <ip> ü", "other text is kept whole");
     }
 
     #[test]
