@@ -48,6 +48,9 @@ static PER_SIDE: AtomicU8 = AtomicU8::new(0);
 /// PunkBuster's libraries are refused.
 static PUNKBUSTER_OFF: AtomicBool = AtomicBool::new(false);
 
+/// The libraries refused so far, as they were named.
+static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// ERROR_MOD_NOT_FOUND: what a load of a library that isn't there says.
 const NOT_FOUND: u32 = 126;
 
@@ -57,7 +60,14 @@ fn refused(name: &str) -> bool {
     if !PUNKBUSTER_OFF.load(Ordering::Relaxed) || !crosscom_client_common::config::is_punkbuster_library(name) {
         return false;
     }
-    info!("PunkBuster is off: {name} isn't loaded");
+    // Said once for each library: one call may pass through two of the hooks (LoadLibraryA goes
+    // on to LoadLibraryExA), and the game asks again.
+    let mut said = REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !said.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        info!("PunkBuster is off: {name} isn't loaded");
+        said.push(name.to_owned());
+    }
+    drop(said);
     unsafe { SetLastError(NOT_FOUND) };
     true
 }
