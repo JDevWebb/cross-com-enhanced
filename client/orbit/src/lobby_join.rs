@@ -61,13 +61,17 @@ fn trace_points(base: usize) -> Result<(usize, usize), String> {
 }
 
 /// The library's name, size and SHA-256 (first 16 hex digits), for a log to say which build of it
-/// the reasons' offsets are in.
+/// the reasons' offsets are in. Of its file, not of what's loaded: the loaded image changes with
+/// where it's loaded (relocations), so its hash differs from one run to the next.
 fn library_build(base: usize) -> Option<String> {
     use sha2::Digest;
-    let (_, size) = layout(base)?;
-    let image = read(base, size)?;
-    let hash = sha2::Sha256::digest(&image);
-    Some(format!("{MODULE}: {size} bytes loaded, SHA-256 of its image {}", hash.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()))
+    let file = std::fs::read(crate::memory::module_file(base)?).ok()?;
+    let hash = sha2::Sha256::digest(&file);
+    Some(format!(
+        "{MODULE}: {} bytes on disk, SHA-256 of its file {}",
+        file.len(),
+        hash.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+    ))
 }
 
 /// The calls of the library's reason code, traced while it's loaded.

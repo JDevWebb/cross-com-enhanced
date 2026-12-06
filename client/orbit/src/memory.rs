@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameA;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::System::Memory::VirtualProtect;
 use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
@@ -35,6 +36,13 @@ pub(crate) fn module(name: &str) -> Option<usize> {
     let name = format!("{name}\0");
     let module = unsafe { GetModuleHandleA(name.as_ptr()) };
     (!module.is_null()).then_some(module as usize)
+}
+
+/// The file the module at `base` was loaded from.
+pub(crate) fn module_file(base: usize) -> Option<std::path::PathBuf> {
+    let mut path = vec![0u8; 1024];
+    let n = unsafe { GetModuleFileNameA(base as *mut c_void, path.as_mut_ptr(), path.len() as u32) } as usize;
+    (n > 0 && n < path.len()).then(|| std::path::PathBuf::from(String::from_utf8_lossy(&path[..n]).into_owned()))
 }
 
 /// A section that holds code.
