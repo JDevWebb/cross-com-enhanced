@@ -543,8 +543,8 @@ By both players' routers                        joins  ended early
   either forwarded                                  70      2 (  3%)
   ...
 
-Players whose joins ended early most often:
-  Kozak                    3 of 5
+Players whose joins ended early most often (3 joins or more):
+  Kozak                      3 of 5   ( 60%)
 ```
 
 A player near the top of that last list, with a symmetric NAT and no forward, is one to ask to
