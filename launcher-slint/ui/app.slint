@@ -117,6 +117,8 @@ export component AppWindow inherits Window {
     in-out property <bool> opt-dx9;
     in-out property <bool> opt-overlay;
     in-out property <int> opt-overlay-key;
+    in-out property <int> opt-language;
+    callback language-chosen(int);
     in-out property <bool> opt-send-logs;
     in-out property <bool> opt-port-forwarding;
     in-out property <bool> opt-punkbuster-off;
@@ -330,6 +332,8 @@ export component AppWindow inherits Window {
                         dx9 <=> root.opt-dx9;
                         overlay <=> root.opt-overlay;
                         overlay-key <=> root.opt-overlay-key;
+                        language <=> root.opt-language;
+                        language-chosen(i) => { root.language-chosen(i); }
                         send-logs <=> root.opt-send-logs;
                         port-forwarding <=> root.opt-port-forwarding;
                         punkbuster-off <=> root.opt-punkbuster-off;

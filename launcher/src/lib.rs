@@ -9,6 +9,7 @@ pub mod firewall;
 pub mod game;
 pub mod hosting;
 pub mod identity;
+pub mod language;
 pub mod logs;
 pub mod progress;
 pub mod server;

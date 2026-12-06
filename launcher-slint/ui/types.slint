@@ -42,6 +42,9 @@ export struct InfoView {
     // The DLC packs (empty with no game), and what to warn about them ("" when all are there).
     dlc: [DlcRow],
     dlc-note: string,
+    // The languages the game's text can be in, as shown, and the one it's in now (an index).
+    languages: [string],
+    language: int,
     // Everything's set: Play can go.
     ready: bool,
 }

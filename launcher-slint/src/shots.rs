@@ -74,6 +74,23 @@ fn ready() -> core::Info {
         port_forwarding: true,
         punkbuster_off: false,
         dlc: packs(&[]),
+        languages: [
+            "English",
+            "Brazil",
+            "Czech",
+            "Danish",
+            "Dutch",
+            "French",
+            "German",
+            "Italian",
+            "Norwegian",
+            "Polish",
+            "Spanish",
+            "Swedish",
+        ]
+        .map(String::from)
+        .to_vec(),
+        language: "English".into(),
     }
 }
 
@@ -180,6 +197,7 @@ fn settings(w: &AppWindow) {
     w.set_info(view.clone());
     w.set_screen(s("settings"));
     w.set_settings_section(s("network"));
+    w.set_opt_language(view.language);
     w.set_opt_min_players(view.min_players - 2);
     w.set_opt_skip_intro(view.skip_intro);
     w.set_opt_dx9(view.dx9);

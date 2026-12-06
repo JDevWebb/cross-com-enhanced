@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crosscom_client_net::check;
 use crosscom_launcher::dlc;
+use crosscom_launcher::language;
 use crosscom_launcher::server;
 use crosscom_launcher::settings::OVERLAY_KEYS;
 use slint::ComponentHandle;
@@ -87,6 +88,8 @@ pub fn info_view(info: &core::Info) -> InfoView {
         min_players: i32::from(info.min_players),
         dlc: dlc_rows(&info.dlc),
         dlc_note: s(dlc::warning(&info.dlc).unwrap_or_default()),
+        languages: ModelRc::new(VecModel::from(info.languages.iter().map(|n| s(language::display(n))).collect::<Vec<_>>())),
+        language: info.languages.iter().position(|n| *n == info.language).map_or(0, |i| i32::try_from(i).unwrap_or(0)),
         ready: info.ready(),
     }
 }
@@ -800,6 +803,7 @@ fn open_settings(w: &AppWindow, l: &Arc<Launcher>, info: &core::Info) {
     w.set_opt_port_forwarding(view.port_forwarding);
     w.set_opt_punkbuster_off(view.punkbuster_off);
     w.set_opt_min_players(view.min_players - i32::from(MIN_PLAYERS_FROM));
+    w.set_opt_language(view.language);
     w.set_options_said(s(""));
     show_identity(w, l);
     w.set_id_paste(s(""));
@@ -1132,6 +1136,25 @@ fn send_logs(w: &AppWindow, l: &Arc<Launcher>, exit: Option<i32>) {
     );
 }
 
+/// Settings' Game language: the game's text put into the language picked.
+fn choose_language(w: &AppWindow, l: &Arc<Launcher>, picked: i32) {
+    let languages = l.info().languages;
+    let name = usize::try_from(picked).ok().and_then(|i| languages.get(i)).cloned().unwrap_or_default();
+    match l.set_game_language(&name) {
+        Ok(()) => {
+            w.set_options_said(s("Saved."));
+            w.set_options_failed(false);
+        }
+        Err(e) => {
+            w.set_options_said(s(e));
+            w.set_options_failed(true);
+        }
+    }
+    // The list as the game has it now: a failed change puts the old language back in the box.
+    refresh_info(w, l);
+    w.set_opt_language(w.get_info().language);
+}
+
 fn save_options(w: &AppWindow, l: &Arc<Launcher>) {
     let key = usize::try_from(w.get_opt_overlay_key()).ok().and_then(|i| OVERLAY_KEYS.get(i)).copied().unwrap_or("F5");
     let options = core::Options {
@@ -1411,6 +1434,14 @@ fn wire(w: &AppWindow, l: &Arc<Launcher>) {
         });
     }
     w.on_move_game(on(move_game));
+    {
+        let (weak, l) = (weak.clone(), l.clone());
+        w.on_language_chosen(move |i| {
+            if let Some(w) = weak.upgrade() {
+                choose_language(&w, &l, i);
+            }
+        });
+    }
     w.on_switch_server(on(switch_server));
     {
         let weak = weak.clone();

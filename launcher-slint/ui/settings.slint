@@ -92,6 +92,9 @@ export component SettingsScreen inherits Rectangle {
     in-out property <bool> dx9;
     in-out property <bool> overlay;
     in-out property <int> overlay-key;
+    // The game's text language, as an index into info.languages.
+    in-out property <int> language;
+    callback language-chosen(int);
     in-out property <bool> send-logs;
     in-out property <bool> port-forwarding;
     in-out property <bool> punkbuster-off;
@@ -286,6 +289,17 @@ export component SettingsScreen inherits Rectangle {
                         DlcList { packs: root.info.dlc; }
                         if root.info.dlc-note != "": DlcNotice { text: root.info.dlc-note; }
                         Rectangle { height: 1px; background: Theme.line; }
+                    }
+                    if root.info.languages.length > 1: SettingRow {
+                        title: "Game language";
+                        sub: "The language of the game's menus and text. The voices stay as they are. Close the game first; a game update or a check of its files can put English back.";
+                        Choice {
+                            label: "The game's language";
+                            model: root.info.languages;
+                            current <=> root.language;
+                            width: 190px;
+                            chosen(i) => { root.language-chosen(i); }
+                        }
                     }
                     SettingRow {
                         title: "Skip the intro videos";

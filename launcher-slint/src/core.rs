@@ -17,6 +17,7 @@ use crosscom_launcher::dlc;
 use crosscom_launcher::game;
 use crosscom_launcher::game::Installed;
 use crosscom_launcher::identity;
+use crosscom_launcher::language;
 use crosscom_launcher::logs;
 use crosscom_launcher::server;
 use crosscom_launcher::settings;
@@ -136,6 +137,10 @@ pub struct Info {
     pub min_players: u8,
     /// The DLC packs, and how each stands in the game's folder (empty with no game).
     pub dlc: Vec<(dlc::Pack, dlc::State)>,
+    /// The languages the game's text can be in (as `language::available` names them; empty with
+    /// no game), and the one it's in now.
+    pub languages: Vec<String>,
+    pub language: String,
 }
 
 impl Info {
@@ -332,6 +337,8 @@ impl Launcher {
         let config = dir.as_deref().map(settings::client).unwrap_or_default();
         let overlay = dir.as_deref().map(settings::overlay).unwrap_or_default();
         let dlc = dir.as_deref().map(dlc::scan).unwrap_or_default();
+        let languages = dir.as_deref().map(language::available).unwrap_or_default();
+        let language = dir.as_deref().map(language::current).unwrap_or_default();
         Info {
             client: client_state(dir.as_deref()),
             game_dir: dir,
@@ -348,7 +355,15 @@ impl Launcher {
             punkbuster_off: config.punkbuster_off,
             min_players: config.quick_match_min_players.unwrap_or(DEFAULT_MIN_PLAYERS),
             dlc,
+            languages,
+            language,
         }
+    }
+
+    /// Puts the game's text into a language (one of `Info::languages`).
+    pub fn set_game_language(&self, name: &str) -> Result<(), String> {
+        let dir = self.game_dir().ok_or("No game set up.")?;
+        language::set(&dir, name)
     }
 
     /// The connection test against the server set up (`crosscom_client_net::check`): how well
@@ -1215,6 +1230,8 @@ mod tests {
             port_forwarding: true,
             punkbuster_off: false,
             dlc: Vec::new(),
+            languages: Vec::new(),
+            language: String::new(),
         };
         assert!(info.ready());
         assert!(
