@@ -58,6 +58,10 @@ const SENT: &str = ".sent.log";
 const MIN_HIDDEN: usize = 3;
 /// The longest header value sent.
 const MAX_HEADER: usize = 128;
+/// The most of PunkBuster's client log that goes with a run: its end, which is the latest of it.
+const PUNKBUSTER_TAIL: u64 = 64 * 1024;
+/// The log PunkBuster's client writes, in each place it has been seen to keep its files.
+const PUNKBUSTER_LOG: &str = "pbcl.log";
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -119,6 +123,12 @@ fn first_line_time(path: &Path) -> Option<u64> {
 /// folder; where it went. `Ok(None)` when there was nothing to move, or another process moved it
 /// first.
 pub fn rotate(game_dir: &Path) -> io::Result<Option<PathBuf>> {
+    rotate_in(game_dir, &punkbuster_logs(game_dir))
+}
+
+/// [`rotate`], taking PunkBuster's client log from the first of `punkbuster` that's there and
+/// newer than the run (see [`punkbuster_section`]).
+fn rotate_in(game_dir: &Path, punkbuster: &[PathBuf]) -> io::Result<Option<PathBuf>> {
     let log = game_dir.join(logging::FILE_NAME);
     let meta = match fs::metadata(&log) {
         Ok(meta) => meta,
@@ -142,10 +152,91 @@ pub fn rotate(game_dir: &Path) -> io::Result<Option<PathBuf>> {
     }
     let target = dir.join(format!("{name}{PENDING}"));
     match fs::rename(&log, &target) {
-        Ok(()) => Ok(Some(target)),
+        Ok(()) => {
+            // The end of the run's log carries PunkBuster's: a match that ended in a kick has its
+            // reason there. Whatever goes wrong here, the run itself is kept.
+            if let Some(section) = punkbuster_section(punkbuster, started) {
+                if let Ok(mut file) = fs::OpenOptions::new().append(true).open(&target) {
+                    let _ = io::Write::write_all(&mut file, section.as_bytes());
+                }
+            }
+            Ok(Some(target))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Where PunkBuster's client writes its log: its folder under the user's Roaming files (where the
+/// game keeps its `pb` folder), the one under their Local files, and the game folder's own.
+#[must_use]
+pub fn punkbuster_logs(game_dir: &Path) -> Vec<PathBuf> {
+    let under = |var: &str, rest: &[&str]| {
+        let mut path = PathBuf::from(std::env::var_os(var).filter(|v| !v.is_empty())?);
+        path.extend(rest);
+        Some(path.join(PUNKBUSTER_LOG))
+    };
+    [
+        under("APPDATA", &["Ubisoft", "Tom Clancy's Ghost Recon Future Soldier", "pb"]),
+        under("LOCALAPPDATA", &["PunkBuster", "GRFS", "pb"]),
+        Some(game_dir.join("pb").join(PUNKBUSTER_LOG)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// The end of PunkBuster's client log, to follow a run's: from the first of `logs` that was
+/// written since the run began `started` (Unix time), so a run that never reached a match
+/// doesn't carry an older one's. `None` when there's no such log, or it can't be read. The
+/// CD key PunkBuster names is hidden (it may be the player's own); the Windows user names in the
+/// log's path are hidden with the rest of the run's, when it's sent.
+fn punkbuster_section(logs: &[PathBuf], started: u64) -> Option<String> {
+    for path in logs {
+        let Ok(mut file) = fs::File::open(path) else { continue };
+        let Ok(meta) = file.metadata() else { continue };
+        let Some(modified) = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()) else {
+            continue;
+        };
+        if modified < started || meta.len() == 0 {
+            continue;
+        }
+        let len = meta.len();
+        let from = len.saturating_sub(PUNKBUSTER_TAIL);
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(from)).is_err() || file.take(PUNKBUSTER_TAIL).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        // From the start of a whole line, when the log was cut.
+        if from > 0 {
+            bytes.drain(..bytes.iter().position(|b| *b == b'\n').map_or(bytes.len(), |n| n + 1));
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let cut = if from > 0 {
+            format!(", its last {} bytes of {len}", bytes.len())
+        } else {
+            String::new()
+        };
+        let mut section = format!("\n--- PunkBuster's client log ({}, written {} UTC{cut}) ---\n", path.display(), stamp(modified));
+        for line in text.lines() {
+            section.push_str(&hide_cd_key(line));
+            section.push('\n');
+        }
+        return Some(section);
+    }
+    None
+}
+
+/// `line` with what follows `CdKey=` (PunkBuster logs the key it makes its player ID from, which
+/// may be a player's own) hidden, up to the ` -> ` that comes after it, or the line's end.
+fn hide_cd_key(line: &str) -> String {
+    const MARK: &str = "cdkey=";
+    let Some(at) = line.to_ascii_lowercase().find(MARK) else {
+        return line.to_owned();
+    };
+    let value = at + MARK.len();
+    let end = line[value..].find(" -> ").map_or(line.len(), |n| value + n);
+    format!("{}<cd key>{}", &line[..value], &line[end..])
 }
 
 /// How soon after a log began a game loading this library is still the same launch: the game
@@ -764,6 +855,58 @@ mod tests {
             "an earlier run's"
         );
         assert_eq!(rotate_at_start_at(&game, 1_794_708_347).unwrap(), Start::New(None), "nothing to move");
+    }
+
+    #[test]
+    fn a_run_carries_the_end_of_punkbuster_s_log_when_it_was_written_during_it() {
+        let game = tempdir();
+        let pb = game.join("pbcl.log");
+        let log = game.join(logging::FILE_NAME);
+        fs::write(&log, "1794708347.010 INFO  orbit Cross-Com loaded\n").unwrap();
+        let mut text = String::new();
+        for n in 0..4000 {
+            text.push_str(&format!("[{n}] PunkBuster Client: heartbeat\n"));
+        }
+        text.push_str("Current CdKey=MY-OWN-KEY;client=0.1.12 -> GUID=abc123\n");
+        fs::write(&pb, &text).unwrap();
+        let moved = rotate_in(&game, &[game.join("missing.log"), pb.clone()]).unwrap().unwrap();
+        let sent = fs::read_to_string(&moved).unwrap();
+        assert!(sent.starts_with("1794708347.010 INFO"), "the run's own log comes first");
+        assert!(sent.contains("--- PunkBuster's client log ("), "{sent}");
+        assert!(sent.contains("Current CdKey=<cd key> -> GUID=abc123"), "the key hidden, the ID kept");
+        assert!(!sent.contains("MY-OWN-KEY"));
+        assert!(sent.contains("[3999] PunkBuster Client: heartbeat"), "its end");
+        assert!(!sent.contains("[0] PunkBuster Client: heartbeat"), "not its start: a long log is cut");
+        assert!(sent.len() < 70_000, "{}", sent.len());
+        assert!(sent.contains(", its last "), "it says it was cut");
+    }
+
+    #[test]
+    fn an_older_missing_or_empty_punkbuster_log_adds_nothing() {
+        let game = tempdir();
+        let pb = game.join("pbcl.log");
+        let run = |started: u64, logs: &[PathBuf]| {
+            fs::write(game.join(logging::FILE_NAME), format!("{started}.010 INFO  orbit Cross-Com loaded\n")).unwrap();
+            fs::read_to_string(rotate_in(&game, logs).unwrap().unwrap()).unwrap()
+        };
+        fs::write(&pb, "something\n").unwrap();
+        assert!(!run(now() + 3600, std::slice::from_ref(&pb)).contains("PunkBuster"), "written before the run began");
+        assert!(!run(1_794_708_347, &[game.join("nowhere.log")]).contains("PunkBuster"), "no log");
+        fs::write(&pb, "").unwrap();
+        assert!(!run(1_794_708_347, std::slice::from_ref(&pb)).contains("PunkBuster"), "an empty one");
+        fs::remove_file(&pb).unwrap();
+        fs::create_dir(&pb).unwrap();
+        assert!(!run(1_794_708_347, &[pb]).contains("PunkBuster"), "one that can't be read");
+    }
+
+    #[test]
+    fn a_cd_key_is_hidden_only_where_punkbuster_names_it() {
+        assert_eq!(
+            hide_cd_key("Current CdKey=CROSSCOM;client=0.1.12;packs=0x7 -> GUID=ab"),
+            "Current CdKey=<cd key> -> GUID=ab"
+        );
+        assert_eq!(hide_cd_key("current cdkey=XYZ"), "current cdkey=<cd key>");
+        assert_eq!(hide_cd_key("heartbeat ok"), "heartbeat ok");
     }
 
     #[test]
