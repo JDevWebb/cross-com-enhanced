@@ -62,6 +62,9 @@ const MAX_HEADER: usize = 128;
 const PUNKBUSTER_TAIL: u64 = 64 * 1024;
 /// The log PunkBuster's client writes, in each place it has been seen to keep its files.
 const PUNKBUSTER_LOG: &str = "pbcl.log";
+/// The folder beside it that PunkBuster's server (a match's host) writes its logs in, one file a
+/// day: it says why it kicked a player.
+const PUNKBUSTER_SERVER_LOGS: &str = "svlogs";
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -123,12 +126,13 @@ fn first_line_time(path: &Path) -> Option<u64> {
 /// folder; where it went. `Ok(None)` when there was nothing to move, or another process moved it
 /// first.
 pub fn rotate(game_dir: &Path) -> io::Result<Option<PathBuf>> {
-    rotate_in(game_dir, &punkbuster_logs(game_dir))
+    rotate_in(game_dir, &punkbuster_logs(game_dir), &punkbuster_server_dirs(game_dir))
 }
 
 /// [`rotate`], taking PunkBuster's client log from the first of `punkbuster` that's there and
-/// newer than the run (see [`punkbuster_section`]).
-fn rotate_in(game_dir: &Path, punkbuster: &[PathBuf]) -> io::Result<Option<PathBuf>> {
+/// newer than the run, and its server log from the newest file of the first of `server_dirs`
+/// that has one (see [`punkbuster_section`]).
+fn rotate_in(game_dir: &Path, punkbuster: &[PathBuf], server_dirs: &[PathBuf]) -> io::Result<Option<PathBuf>> {
     let log = game_dir.join(logging::FILE_NAME);
     let meta = match fs::metadata(&log) {
         Ok(meta) => meta,
@@ -155,8 +159,13 @@ fn rotate_in(game_dir: &Path, punkbuster: &[PathBuf]) -> io::Result<Option<PathB
         Ok(()) => {
             // The end of the run's log carries PunkBuster's: a match that ended in a kick has its
             // reason there. Whatever goes wrong here, the run itself is kept.
-            if let Some(section) = punkbuster_section(punkbuster, started) {
-                if let Ok(mut file) = fs::OpenOptions::new().append(true).open(&target) {
+            let server: Vec<PathBuf> = server_dirs.iter().filter_map(|dir| newest_log_in(dir)).collect();
+            let sections = [
+                punkbuster_section("PunkBuster's client log", punkbuster, started),
+                punkbuster_section("PunkBuster's server log", &server, started),
+            ];
+            if let Ok(mut file) = fs::OpenOptions::new().append(true).open(&target) {
+                for section in sections.into_iter().flatten() {
                     let _ = io::Write::write_all(&mut file, section.as_bytes());
                 }
             }
@@ -186,12 +195,33 @@ pub fn punkbuster_logs(game_dir: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
-/// The end of PunkBuster's client log, to follow a run's: from the first of `logs` that was
-/// written since the run began `started` (Unix time), so a run that never reached a match
-/// doesn't carry an older one's. `None` when there's no such log, or it can't be read. The
+/// The folders PunkBuster's server writes its logs in: beside the client's log (see
+/// [`punkbuster_logs`]).
+#[must_use]
+pub fn punkbuster_server_dirs(game_dir: &Path) -> Vec<PathBuf> {
+    punkbuster_logs(game_dir)
+        .into_iter()
+        .filter_map(|log| Some(log.parent()?.join(PUNKBUSTER_SERVER_LOGS)))
+        .collect()
+}
+
+/// The most recently written `.log` file in `dir`.
+fn newest_log_in(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("log")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, path)| path)
+}
+
+/// The end of one of PunkBuster's logs (`what` names it), to follow a run's: from the first of
+/// `logs` that was written since the run began `started` (Unix time), so a run that never reached
+/// a match doesn't carry an older one's. `None` when there's no such log, or it can't be read. The
 /// CD key PunkBuster names is hidden (it may be the player's own); the Windows user names in the
 /// log's path are hidden with the rest of the run's, when it's sent.
-fn punkbuster_section(logs: &[PathBuf], started: u64) -> Option<String> {
+fn punkbuster_section(what: &str, logs: &[PathBuf], started: u64) -> Option<String> {
     for path in logs {
         let Ok(mut file) = fs::File::open(path) else { continue };
         let Ok(meta) = file.metadata() else { continue };
@@ -217,7 +247,7 @@ fn punkbuster_section(logs: &[PathBuf], started: u64) -> Option<String> {
         } else {
             String::new()
         };
-        let mut section = format!("\n--- PunkBuster's client log ({}, written {} UTC{cut}) ---\n", path.display(), stamp(modified));
+        let mut section = format!("\n--- {what} ({}, written {} UTC{cut}) ---\n", path.display(), stamp(modified));
         for line in text.lines() {
             section.push_str(&hide_cd_key(line));
             section.push('\n');
@@ -869,7 +899,7 @@ mod tests {
         }
         text.push_str("Current CdKey=MY-OWN-KEY;client=0.1.12 -> GUID=abc123\n");
         fs::write(&pb, &text).unwrap();
-        let moved = rotate_in(&game, &[game.join("missing.log"), pb.clone()]).unwrap().unwrap();
+        let moved = rotate_in(&game, &[game.join("missing.log"), pb.clone()], &[]).unwrap().unwrap();
         let sent = fs::read_to_string(&moved).unwrap();
         assert!(sent.starts_with("1794708347.010 INFO"), "the run's own log comes first");
         assert!(sent.contains("--- PunkBuster's client log ("), "{sent}");
@@ -887,7 +917,7 @@ mod tests {
         let pb = game.join("pbcl.log");
         let run = |started: u64, logs: &[PathBuf]| {
             fs::write(game.join(logging::FILE_NAME), format!("{started}.010 INFO  orbit Cross-Com loaded\n")).unwrap();
-            fs::read_to_string(rotate_in(&game, logs).unwrap().unwrap()).unwrap()
+            fs::read_to_string(rotate_in(&game, logs, &[]).unwrap().unwrap()).unwrap()
         };
         fs::write(&pb, "something\n").unwrap();
         assert!(!run(now() + 3600, std::slice::from_ref(&pb)).contains("PunkBuster"), "written before the run began");
@@ -897,6 +927,26 @@ mod tests {
         fs::remove_file(&pb).unwrap();
         fs::create_dir(&pb).unwrap();
         assert!(!run(1_794_708_347, &[pb]).contains("PunkBuster"), "one that can't be read");
+    }
+
+    #[test]
+    fn a_run_carries_the_newest_punkbuster_server_log_written_during_it() {
+        let game = tempdir();
+        let dir = game.join("svlogs");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("notes.txt"), "not a log\n").unwrap();
+        fs::write(dir.join("pb200101.log"), "old day\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        fs::write(dir.join("pb200102.log"), "[kick] Player 3 kicked: Duplicate GUID\n").unwrap();
+        fs::write(game.join(logging::FILE_NAME), "1794708347.010 INFO  orbit Cross-Com loaded\n").unwrap();
+        let moved = rotate_in(&game, &[], &[game.join("nowhere"), dir.clone()]).unwrap().unwrap();
+        let sent = fs::read_to_string(moved).unwrap();
+        assert!(sent.contains("--- PunkBuster's server log ("), "{sent}");
+        assert!(sent.contains("Duplicate GUID"));
+        assert!(!sent.contains("old day") && !sent.contains("not a log"), "only the newest log");
+        assert!(!sent.contains("client log"), "no client log here");
+        let started = now() + 3600;
+        assert_eq!(punkbuster_section("x", &[dir.join("pb200102.log")], started), None, "written before the run began");
     }
 
     #[test]
