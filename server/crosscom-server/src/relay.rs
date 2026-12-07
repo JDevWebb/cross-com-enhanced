@@ -31,6 +31,7 @@
 //! - A port goes back to the pool when its player signs out, or has been quiet a while and
 //!   another player needs one; packets over a port's limits are dropped.
 
+pub mod plan;
 mod state;
 
 use std::collections::HashMap;
@@ -39,7 +40,6 @@ use std::net::SocketAddr;
 use std::net::UdpSocket;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -97,17 +97,12 @@ pub fn ports_from(setting: Option<&str>, secure_port: u16) -> Result<Vec<u16>, S
     Ok(ports)
 }
 
+/// The server's own relay: the node `local` of the plan (see `plan`).
 pub struct Relay {
     sessions: Arc<crate::sessions::Sessions>,
-    /// Whether every player is told its relay URL by the address echo, not only those whose
-    /// routers need it.
-    all: bool,
     ports: Vec<u16>,
     sockets: Vec<UdpSocket>,
     state: Mutex<State>,
-    /// Players relayed since a join of theirs failed or their games reached each other through
-    /// the relay, and when.
-    failed: Mutex<HashMap<u32, Instant>>,
     /// The server's address when it isn't serving with a public one yet (tests).
     fallback: IpAddr,
     logger: Logger,
@@ -116,10 +111,6 @@ pub struct Relay {
 impl Relay {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn lock_failed(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Instant>> {
-        self.failed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Lets `peer`, seen by the server at `seen`, send to `owner`'s port, giving `owner` one if it
@@ -188,17 +179,6 @@ impl Relay {
         );
     }
 
-    /// `a` and `b` need the relay (see [`Relay::echo`]): told once, with `why`.
-    fn needs(&self, logger: &Logger, a: u32, b: u32, why: &str) {
-        let mut failed = self.lock_failed();
-        failed.retain(|_, at| at.elapsed() < AFTER_FAILED_JOIN);
-        let now = Instant::now();
-        let new = [a, b].into_iter().filter(|p| failed.insert(*p, now).is_none()).count();
-        if new > 0 && !self.all {
-            info!(logger, "{a:#x} and {b:#x} {why}: the relay carries their games from their next lobby");
-        }
-    }
-
     /// A client said hello with `tag` from `from`: noted as its player's, when the tag was said
     /// from where `from` is seen.
     fn hello(&self, from: SocketAddr, tag: u64) {
@@ -212,27 +192,22 @@ impl Relay {
         self.lock().port_of.get(&pid).map(|&i| self.ports[i])
     }
 
-    /// What the address echo tells a game asking from `client`: its relay URL's address, for the
-    /// one player seen there whose router needs it (or any, with `relay_all`).
-    fn echo(&self, client: SocketAddr) -> Option<SocketAddr> {
-        let seen = crate::here::seen(client).ip();
-        // The one player seen there; of several (a house, a carrier's NAT), the one whose client
-        // said hello from where the echo came.
-        let players = self.sessions.players_seen_at(seen);
-        // A WARP player's games leave by different addresses of its network (its sign-in by one,
-        // the game's own socket by another): where its game asks from may be an address nobody
-        // was seen at, and only its hello names it.
-        let in_network = if players.is_empty() {
-            self.sessions.players_seen_in_network_of(seen)
-        } else {
-            Vec::new()
-        };
-        let hello = self.lock().hello_from(client);
-        let pid = echo_player(&players, &in_network, hello)?;
-        let failed = self.lock_failed().get(&pid).is_some_and(|at| at.elapsed() < AFTER_FAILED_JOIN);
-        if !(self.all || failed || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
-            return None;
-        }
+    /// The player whose client said hello from `from` lately.
+    fn hello_from(&self, from: SocketAddr) -> Option<u32> {
+        self.lock().hello_from(from)
+    }
+
+    /// Whether `url` is `pid`'s relay URL here: at its relay port, and not at an address of the
+    /// player's own. (A game on the server's own machine is seen at the server's address, and
+    /// can't have the relay's port itself: there, the port alone tells.)
+    fn owns(&self, pid: u32, url: &StationURL) -> bool {
+        self.port_of(pid) == Some(url.port)
+            && (crate::here::player_on_machine(pid) || url.address.parse::<IpAddr>().is_ok_and(|ip| !self.sessions.players_seen_at(ip).contains(&pid)))
+    }
+
+    /// The address echo's answer for `pid`, seen at `seen` and asking from `client`, once the
+    /// plan put it here (see [`plan::Plan::echo`]): its relay URL's address, giving it a port.
+    fn own(&self, pid: u32, seen: IpAddr, client: SocketAddr) -> Option<SocketAddr> {
         // For other players to reach, not this game: a game on the server's own machine names
         // the address they reach the machine at.
         let address = crate::here::server_to_announce(client.ip(), self.fallback);
@@ -278,7 +253,9 @@ impl Relay {
                     if let Some((a, b)) = first {
                         info!(logger, "Relaying {a:#x}'s game to {b:#x}'s (ports {} and {})", self.ports[from_port], self.ports[i]);
                         // Their games took the relay: from now on they announce it too.
-                        self.needs(logger, a, b, "reached each other through the relay");
+                        if let Some(plan) = plan::get() {
+                            plan.needs(logger, a, b, "reached each other through the relay");
+                        }
                     }
                     let _ = self.sockets[from_port].send_to(&buf[..n], to);
                 }
@@ -298,8 +275,6 @@ impl Relay {
     }
 }
 
-static RELAY: OnceLock<Arc<Relay>> = OnceLock::new();
-
 /// Opens the relay's ports on `listen` and serves them, each on a thread of its own. A port
 /// that can't be opened is left out. With `all`, every player's matches go through it.
 pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, sessions: Arc<crate::sessions::Sessions>, all: bool) {
@@ -314,26 +289,27 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
             Err(e) => warn!(logger, "Relay port {port} couldn't be opened: {e}"),
         }
     }
+    let plan_logger = logger.new(slog::o!("service" => "relay"));
     if sockets.is_empty() {
         if !ports.is_empty() {
             warn!(logger, "No relay: none of its ports could be opened");
         }
+        plan::start(plan::Plan::new(None, sessions, all, plan_logger));
         return;
     }
     let count = sockets.len();
     let relay = Arc::new(Relay {
-        sessions,
-        all,
+        sessions: Arc::clone(&sessions),
         state: Mutex::new(State::new(count)),
-        failed: Mutex::new(HashMap::new()),
         ports: opened.clone(),
         sockets,
         fallback: public,
         logger: logger.new(slog::o!("service" => "relay")),
     });
-    if RELAY.set(Arc::clone(&relay)).is_err() {
+    if plan::get().is_some() {
         return;
     }
+    plan::start(plan::Plan::new(Some(Arc::clone(&relay)), sessions, all, plan_logger));
     for (i, port) in opened.iter().enumerate() {
         let relay = Arc::clone(&relay);
         let serving = logger.new(slog::o!("service" => "relay"));
@@ -352,21 +328,35 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
     );
 }
 
-/// The relay, while serving.
+/// Whether a relay can carry players: the server's own, or a node that's up (see `plan`).
 #[must_use]
-pub fn get() -> Option<&'static Arc<Relay>> {
-    RELAY.get()
+pub fn available() -> bool {
+    plan::get().is_some_and(|plan| plan.available(Instant::now()))
 }
 
-/// Whether `url` is `pid`'s relay URL: at its relay port, and not at an address of the player's
-/// own. (A game on the server's own machine is seen at the server's address, and can't have the
-/// relay's port itself: there, the port alone tells.)
+/// Whether `url` is `pid`'s relay URL, on the server's own relay (see [`Relay::owns`]) or at a
+/// node's address and the player's port there.
 #[must_use]
 pub fn owns(pid: u32, url: &StationURL) -> bool {
-    RELAY.get().is_some_and(|relay| {
-        relay.port_of(pid) == Some(url.port)
-            && (crate::here::player_on_machine(pid) || url.address.parse::<IpAddr>().is_ok_and(|ip| !relay.sessions.players_seen_at(ip).contains(&pid)))
-    })
+    plan::get().is_some_and(|plan| plan.owns(pid, url))
+}
+
+pub use plan::local_server_for;
+pub use plan::owns_locally;
+pub use plan::RelayUrl;
+
+/// `owner`'s relay URL for `peer` (seen by the server at `seen`, its game reaching the server
+/// from `client`), on the node the two meet on: `template` (one of `owner`'s own URLs, for its
+/// scheme and parameters) at that node's address and `owner`'s port there.
+#[must_use]
+pub fn url(owner: u32, peer: u32, seen: IpAddr, client: IpAddr, template: &StationURL) -> Option<RelayUrl> {
+    plan::get()?.url(owner, peer, seen, client, template)
+}
+
+/// For a NAT probe of `other` for `caller`: lets `caller` send to `other`'s port, and gives
+/// `caller`'s relay URL for `other` (with `template`), both on the node the two meet on.
+pub fn probe(caller: u32, caller_seen: IpAddr, other: u32, other_seen: IpAddr, other_client: IpAddr, template: Option<&StationURL>) -> Option<StationURL> {
+    plan::get()?.probe(caller, caller_seen, other, other_seen, other_client, template)
 }
 
 /// The player an address echo is for: the one seen at the address it came from; of several, the one
@@ -381,34 +371,34 @@ fn echo_player(seen_there: &[u32], in_network: &[u32], hello: Option<u32>) -> Op
 }
 
 /// Where the address echo tells a game asking from `client` it's seen: its relay URL's address
-/// when the relay carries it (see [`Relay::echo`]).
+/// when the relay carries it (see [`plan::Plan::echo`]).
 #[must_use]
 pub fn echo(client: SocketAddr) -> Option<SocketAddr> {
-    RELAY.get()?.echo(client)
+    plan::get()?.echo(client)
 }
 
 /// A datagram to the secure service, before it's read as PRUDP: a client's hello is taken (and
 /// noted, when there's a relay), anything else is left.
 pub fn hello_packet(data: &[u8], client: SocketAddr) -> bool {
     let Some(tag) = hello_tag(data) else { return false };
-    if let Some(relay) = RELAY.get() {
+    if let Some(relay) = plan::local() {
         relay.hello(client, tag);
     }
     true
 }
 
 /// A join between `a` and `b`, on different networks, failed within seconds: their games can't
-/// reach each other directly, so the relay carries them from now on (see [`Relay::echo`]).
+/// reach each other directly, so the relay carries them from now on (see [`plan::Plan::echo`]).
 pub fn failed_join(logger: &Logger, a: u32, b: u32) {
-    if let Some(relay) = RELAY.get() {
-        relay.needs(logger, a, b, "couldn't keep a join");
+    if let Some(plan) = plan::get().filter(|plan| plan.available(Instant::now())) {
+        plan.needs(logger, a, b, "couldn't keep a join");
     }
 }
 
 /// `pid` signed out.
 pub fn gone(pid: u32) {
-    if let Some(relay) = RELAY.get() {
-        relay.gone(pid);
+    if let Some(plan) = plan::get() {
+        plan.gone(pid);
     }
 }
 

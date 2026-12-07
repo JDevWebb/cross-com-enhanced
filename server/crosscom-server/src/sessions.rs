@@ -993,6 +993,25 @@ impl Sessions {
         }
     }
 
+    /// Of `a` and `b`, the one hosting a session the other is in, chose or is invited to (the
+    /// lower pid when each hosts one the other is in): whose relay node a pair of them uses when
+    /// theirs differ (see `relay::plan`).
+    pub fn host_between(&self, a: u32, b: u32) -> Option<u32> {
+        let inner = self.lock();
+        let hosts = |h: u32, m: u32| {
+            inner
+                .sessions
+                .values()
+                .any(|s| s.host == h && (s.has(m) || s.wanting.contains(&m) || s.invited.iter().any(|i| i.pid == m)))
+        };
+        match (hosts(a, b), hosts(b, a)) {
+            (true, true) => Some(a.min(b)),
+            (true, false) => Some(a),
+            (false, true) => Some(b),
+            (false, false) => None,
+        }
+    }
+
     /// Whether `pid` hosts a session a search may offer: anyone may be on their way into it.
     pub fn hosts_public(&self, pid: u32) -> bool {
         self.lock().sessions.values().any(|s| s.host == pid && s.matches(&[]))

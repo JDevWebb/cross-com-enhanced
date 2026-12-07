@@ -187,9 +187,12 @@ impl GameSessions {
         // reaches every one of its addresses, and keeps the URL as announced: it's where the
         // other game says it is when a match starts, and one address for both keeps it one peer.
         let viewer_here = crate::here::on_this_machine(viewer.client);
-        if let Some(relay) = crate::relay::get().filter(|_| !viewer_here) {
-            for url in urls.iter_mut().filter(|u| crate::relay::owns(pid, u)) {
-                url.address = relay.server_for(viewer.client).to_string();
+        // (Only the server's own relay's: a node's URL names the node, as everyone reaches it.)
+        if !viewer_here {
+            for url in urls.iter_mut().filter(|u| crate::relay::owns_locally(pid, u)) {
+                if let Some(server) = crate::relay::local_server_for(viewer.client) {
+                    url.address = server.to_string();
+                }
             }
         }
         // A game on the server's own machine (the hosting player's): first at the server's
@@ -197,12 +200,12 @@ impl GameSessions {
         // one adapter's address only, which a friend on another of its networks can't reach.
         let at = crate::here::host_game_for(pid, viewer.client);
         host_first(&mut urls, pid, at, at.and_then(|_| self.sessions.local_port(pid)), viewer.client);
-        if let (Some(relay), Some(asking)) = (crate::relay::get(), viewer.pid) {
+        if let Some(asking) = viewer.pid {
             let template = urls.iter().find(|u| u.scheme == "udp").or(urls.first()).cloned();
-            if let Some(url) = template.and_then(|t| relay.url(pid, asking, viewer.seen, viewer.client, &t)) {
+            if let Some(relayed) = template.and_then(|t| crate::relay::url(pid, asking, viewer.seen, viewer.client, &t)) {
                 // Not twice, for a game that announces it itself.
-                if !urls.iter().any(|u| u.port == url.port && crate::relay::owns(pid, u)) {
-                    urls.push(url);
+                if !urls.iter().any(|u| relayed.is(pid, u)) {
+                    urls.push(relayed.url);
                 }
             }
         }
@@ -399,7 +402,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         // be reached from anywhere: a lobby whose host can't be would end in a failed join, and
         // with none found the game hosts its own (see `announce`).
         // With the relay, every lobby is: it carries what the players' games can't.
-        let strict = self.sessions.punches_poorly(pid) && crate::relay::get().is_none();
+        let strict = self.sessions.punches_poorly(pid) && !crate::relay::available();
         let (found, held) = offered(&self.sessions, query.type_id, &properties(&query.parameters), strict, playable, crate::announce::open);
         if held > 0 {
             info!(

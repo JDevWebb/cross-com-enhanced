@@ -181,10 +181,7 @@ impl NatTraversal {
             let target_seen = crate::here::seen(address).ip();
             // And the caller's relay URL, so the target's packets open the way there too: the
             // caller's game is given the target's (`game_session`), and each lets the other in.
-            let relayed = crate::relay::get().and_then(|relay| {
-                relay.introduce(other, caller, seen);
-                relay.url(caller, other, target_seen, address.ip(), template?)
-            });
+            let relayed = crate::relay::probe(caller, seen, other, target_seen, address.ip(), template);
             // The hosting player's own game: at the server's address as the target reaches it
             // (its LAN's or VPN's), which the game doesn't name itself.
             let hosted = crate::here::host_game_for(caller, address.ip()).and_then(|at| {
