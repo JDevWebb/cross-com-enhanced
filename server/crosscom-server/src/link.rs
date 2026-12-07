@@ -669,6 +669,9 @@ pub struct Received {
     /// Ops that weren't.
     pub skipped: usize,
     pub change: PeerChange,
+    /// Our epoch as the sender last saw it (0 if it has heard none): another than ours means it
+    /// hasn't heard from us since we restarted.
+    pub peer_epoch: u64,
     /// The ack to send back at once, if the datagram wants one.
     pub reply: Option<Vec<u8>>,
 }
@@ -841,7 +844,21 @@ impl Link {
         }
         let pings = ops.iter().filter(|op| **op == Op::Ping).count();
         let reply = (ops.len() + skipped > pings).then(|| self.seal(&[]).1);
-        Ok(Received { ops, skipped, change, reply })
+        Ok(Received {
+            ops,
+            skipped,
+            change,
+            peer_epoch: wire.peer_epoch,
+            reply,
+        })
+    }
+
+    /// Forgets every datagram waiting for an ack, without giving its ops back: the other side
+    /// restarted, and what it's sent next (a snapshot) covers them.
+    pub fn forget_pending(&mut self) {
+        self.pending.clear();
+        self.overflow.clear();
+        self.overflow_at = None;
     }
 
     /// Resends what is due and gives up on what is too old.
@@ -1140,6 +1157,22 @@ mod tests {
         assert_eq!(mm.pending(), 1);
         mm.receive(&stale).unwrap();
         assert_eq!(mm.pending(), 1);
+    }
+
+    #[test]
+    fn a_datagram_says_which_of_our_epochs_its_sender_knows_and_pending_can_be_dropped() {
+        let (mut mm, mut node) = pair();
+        let now = Instant::now();
+        let first = node.send(vec![Op::Gone { pid: 1 }], now).unwrap().remove(0);
+        let got = mm.receive(&first).unwrap();
+        assert_eq!(got.peer_epoch, 0, "the node hasn't heard MM yet");
+        node.receive(&got.reply.unwrap()).unwrap();
+        let second = node.send(vec![Op::Gone { pid: 2 }], now).unwrap().remove(0);
+        assert_eq!(mm.receive(&second).unwrap().peer_epoch, 1_000);
+        assert_eq!(node.pending(), 1);
+        node.forget_pending();
+        assert_eq!((node.pending(), node.next_wake()), (0, None));
+        assert!(node.poll(now + GIVE_UP).expired.is_empty(), "nothing given back either");
     }
 
     #[test]

@@ -107,6 +107,32 @@ pub struct Settings {
     pub nearby: bool,
 }
 
+#[cfg(test)]
+impl Settings {
+    /// A node on this machine's loopback, for tests of the link from both ends.
+    pub fn loopback(node_id: &str, mm: SocketAddr, key: [u8; link::KEY_LEN], dir: &Path, ports: Vec<u16>) -> Settings {
+        let local = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        Settings {
+            node_id: node_id.into(),
+            mm,
+            key,
+            key_file: dir.join("relay-link.key"),
+            epoch_file: dir.join(EPOCH_FILE),
+            public_ip: local,
+            listen: local,
+            listen_ports: ports.clone(),
+            ports,
+            limits: Limits {
+                port_packets: 500,
+                port_bytes: 1024 * 1024,
+                node_packets: 5000,
+                node_bytes: 2_500_000,
+            },
+            nearby: false,
+        }
+    }
+}
+
 /// How much a port, and the node, forward a second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -196,26 +222,31 @@ pub fn settings(config: &Config) -> Result<Settings, String> {
 }
 
 /// The link's key from its file: 32 bytes, or 64 hex digits.
-fn read_key(path: &Path) -> Result<[u8; link::KEY_LEN], String> {
+pub(crate) fn read_key(path: &Path) -> Result<[u8; link::KEY_LEN], String> {
     let how = "make one with: head -c 32 /dev/urandom > relay-link.key && chmod 600 relay-link.key, and give MM the same";
     let bytes = std::fs::read(path).map_err(|e| format!("couldn't read the relay link's key {}: {e} ({how})", path.display()))?;
-    if let Ok(key) = <[u8; link::KEY_LEN]>::try_from(bytes.as_slice()) {
-        return Ok(key);
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let hex = text.trim();
-    let mut key = [0; link::KEY_LEN];
-    if hex.len() == 2 * link::KEY_LEN && hex.is_ascii() {
-        for (i, byte) in key.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| format!("{} isn't a key: 32 bytes or 64 hex digits", path.display()))?;
-        }
-        return Ok(key);
-    }
-    Err(format!("{} isn't a key: 32 bytes or 64 hex digits ({how})", path.display()))
+    key_from(&bytes).ok_or_else(|| format!("{} isn't a key: 32 bytes or 64 hex digits ({how})", path.display()))
 }
 
-/// The node's epoch: above the last one it used (kept in `path`), which it then keeps.
-fn boot_epoch(path: &Path) -> Result<u64, String> {
+/// A link key: 32 bytes, or 64 hex digits (spaces and line ends around them are ignored).
+pub(crate) fn key_from(bytes: &[u8]) -> Option<[u8; link::KEY_LEN]> {
+    if let Ok(key) = <[u8; link::KEY_LEN]>::try_from(bytes) {
+        return Some(key);
+    }
+    let hex = std::str::from_utf8(bytes).ok()?.trim();
+    if hex.len() != 2 * link::KEY_LEN || !hex.is_ascii() {
+        return None;
+    }
+    let mut key = [0; link::KEY_LEN];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
+/// A boot epoch for one end of the link: above the last one used (kept in `path`), which it then
+/// keeps.
+pub(crate) fn boot_epoch(path: &Path) -> Result<u64, String> {
     let last = std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
     let now_ms = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -877,6 +908,15 @@ impl Running {
         }
     }
 
+    /// Whether port `i` knows where `peer`'s packets come from (one of them was taken).
+    #[cfg(test)]
+    pub fn knows(&self, i: usize, peer: u32) -> bool {
+        lock(&self.shared.node).state.owners[i]
+            .as_ref()
+            .and_then(|o| o.peers.get(&peer))
+            .is_some_and(|p| p.at.is_some())
+    }
+
     pub fn wait(self) {
         for thread in self.threads {
             let _ = thread.join();
@@ -956,6 +996,7 @@ pub fn serve(config: &Config) -> ExitCode {
         ("signup", config.signup),
         ("min_client_version", config.min_client_version.is_some()),
         ("relay_all", config.relay_all),
+        ("relay_nodes", config.relay_nodes.link.is_some() || !config.relay_nodes.nodes.is_empty()),
     ]
     .into_iter()
     .filter_map(|(name, set)| set.then_some(name))

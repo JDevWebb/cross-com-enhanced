@@ -49,6 +49,7 @@ use slog::Logger;
 
 use super::echo_player;
 use super::relayed_network;
+use super::state::Owner;
 use super::state::State;
 use super::state::OWNER_IDLE;
 use super::state::PEER_HOLDS;
@@ -71,6 +72,11 @@ pub const REPORT_EVERY: Duration = Duration::from_secs(5);
 pub const RECLAIM_AFTER: Duration = Duration::from_secs(OWNER_IDLE.as_secs() + 2 * REPORT_EVERY.as_secs());
 /// The most ops queued for a node that nobody takes; past it, the node needs a snapshot.
 const MAX_OUTBOX: usize = crate::link::MAX_PENDING;
+/// The owner a remote port is held for after the node refused its reassignment: the node's own
+/// player, whom the server no longer knows there. No account has it.
+pub const HELD: u32 = 0;
+/// The most pairs whose relay is remembered for the connection records.
+const MAX_CARRIERS: usize = 10_000;
 
 /// A relay node: the server's own relay, or one on another machine, by its id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -294,7 +300,10 @@ impl Remote {
     /// unless the server introduced someone since. A report for an older owner is ignored.
     pub fn report_idle(&mut self, port: u16, gen: u32, idle: Duration) {
         let Some(i) = self.ports.iter().position(|&p| p == port) else { return };
-        if self.gens.current(port) != Some(gen) {
+        // A held port's player is the node's, of the gen before the one it refused.
+        let held = self.mirror.owners[i].as_ref().is_some_and(|o| o.pid == HELD);
+        let current = self.gens.current(port);
+        if current != Some(gen) && !(held && current.is_some_and(|c| gen < c)) {
             return;
         }
         if let (Some(owner), Some(at)) = (self.mirror.owners[i].as_mut(), Instant::now().checked_sub(idle)) {
@@ -303,7 +312,10 @@ impl Remote {
     }
 
     /// The node refused `port`'s reassignment to `gen` (its last owner was still in a match):
-    /// the new owner has no port here, and the next allocation finds it another.
+    /// the new owner has no port here, and the next allocation finds it another. The port stays
+    /// held for the node's own player ([`HELD`]), listed in snapshots at `gen` (which the node
+    /// skips, so it never frees the port under a match), until the node reports it quiet past
+    /// [`RECLAIM_AFTER`]. The next `Own` of the port has a higher gen.
     pub fn refused(&mut self, port: u16, gen: u32) {
         let Some(i) = self.ports.iter().position(|&p| p == port) else { return };
         if self.gens.current(port) != Some(gen) {
@@ -311,6 +323,39 @@ impl Remote {
         }
         if let Some(owner) = self.mirror.owners[i].take() {
             self.mirror.port_of.remove(&owner.pid);
+        }
+        self.mirror.owners[i] = Some(Owner::new(HELD));
+    }
+
+    /// Whether port `port` is held for the node's own player (see [`Remote::refused`]).
+    pub fn held(&self, port: u16) -> bool {
+        self.ports
+            .iter()
+            .position(|&p| p == port)
+            .and_then(|i| self.mirror.owners[i].as_ref())
+            .is_some_and(|o| o.pid == HELD)
+    }
+
+    /// The ports given out (held ones too).
+    pub fn in_use(&self) -> usize {
+        self.mirror.owners.iter().flatten().count()
+    }
+
+    /// The players whose games announce their relay URL here (the echo pinned them).
+    pub fn pinned(&self) -> usize {
+        self.mirror.owners.iter().flatten().filter(|o| o.announced.is_some()).count()
+    }
+
+    pub fn ports(&self) -> &[u16] {
+        &self.ports
+    }
+
+    /// Makes port `port`'s player look quiet for `quiet` (as a stale report would).
+    #[cfg(test)]
+    pub fn make_quiet(&mut self, port: u16, quiet: Duration) {
+        let i = self.ports.iter().position(|&p| p == port).expect("a port of the node's");
+        if let (Some(owner), Some(at)) = (self.mirror.owners[i].as_mut(), Instant::now().checked_sub(quiet)) {
+            owner.used = at;
         }
     }
 
@@ -335,7 +380,7 @@ impl Remote {
                         Some(SnapPeer {
                             pid: *pid,
                             seen: p.seen,
-                            hold_left_s: u32::try_from(left.as_secs()).unwrap_or(u32::MAX),
+                            hold_left_s: u32::try_from(left.as_secs()).unwrap_or(u32::MAX).min(crate::link::MAX_HOLD_S),
                         })
                     })
                     .collect(),
@@ -366,9 +411,19 @@ impl Nodes {
     pub fn register(&mut self, id: &str, address: IpAddr, ports: Vec<u16>) {
         match self.remotes.iter_mut().find(|r| r.id == id) {
             Some(r) if r.ports == ports => r.address = address,
-            Some(r) => *r = Remote::new(id, address, ports),
+            Some(r) => {
+                // Its gens go on: a gen is never used twice for a port.
+                let gens = std::mem::take(&mut r.gens);
+                *r = Remote::new(id, address, ports);
+                r.gens = gens;
+            }
             None => self.remotes.push(Remote::new(id, address, ports)),
         }
+    }
+
+    /// The nodes, in the order they registered.
+    pub fn iter(&self) -> impl Iterator<Item = &Remote> {
+        self.remotes.iter()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -462,6 +517,9 @@ pub struct Plan {
     failed: Mutex<HashMap<u32, Instant>>,
     /// Pairs whose pins conflicted, told once each.
     conflicts: Mutex<HashSet<(u32, u32)>>,
+    /// The relay each pair's games last reached each other through, and when (for the
+    /// connection records), by the pair with the lower pid first.
+    carriers: Mutex<HashMap<(u32, u32), (NodeId, Instant)>>,
     push: OnceLock<Push>,
     logger: Logger,
 }
@@ -504,6 +562,7 @@ impl Plan {
             pins: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             conflicts: Mutex::new(HashSet::new()),
+            carriers: Mutex::new(HashMap::new()),
             push: OnceLock::new(),
             logger,
         }
@@ -516,6 +575,18 @@ impl Plan {
 
     fn no_remotes(&self) -> bool {
         self.nodes().is_empty()
+    }
+
+    /// Sets what node ops are handed to as they're made (the link server's sender). It runs on
+    /// the thread that made them, before that thread answers its player, so it must not block;
+    /// it's called with none of the plan's locks held. Once only.
+    pub fn set_push(&self, push: impl Fn(&str, Vec<Op>) + Send + Sync + 'static) {
+        let _ = self.push.set(Box::new(push));
+    }
+
+    /// Hands every node's queued ops to the push hook now.
+    pub fn push_queued(&self) {
+        self.flush();
     }
 
     /// Hands every node's queued ops to the push hook, if there is one.
@@ -647,6 +718,25 @@ impl Plan {
         }
     }
 
+    /// `a`'s and `b`'s games reached each other through `node`'s relay.
+    pub fn relayed_by(&self, a: u32, b: u32, node: NodeId) {
+        let mut carriers = lock(&self.carriers);
+        if carriers.len() >= MAX_CARRIERS {
+            carriers.retain(|_, (_, at)| at.elapsed() < AFTER_FAILED_JOIN);
+            if carriers.len() >= MAX_CARRIERS {
+                return;
+            }
+        }
+        carriers.insert((a.min(b), a.max(b)), (node, Instant::now()));
+    }
+
+    /// The relay `a`'s and `b`'s games last reached each other through, if they did since both
+    /// signed in. (A relay port forwards a pair's first packet once, and its later matches go on
+    /// through it: only the first is reported.)
+    pub fn carrier(&self, a: u32, b: u32) -> Option<NodeId> {
+        lock(&self.carriers).get(&(a.min(b), a.max(b))).map(|(node, _)| node.clone())
+    }
+
     /// `a` and `b` need the relay (see [`Plan::echo`]): told once, with `why`.
     pub fn needs(&self, logger: &Logger, a: u32, b: u32, why: &str) {
         let mut failed = lock(&self.failed);
@@ -715,12 +805,19 @@ impl Plan {
         Some(at)
     }
 
+    /// Pins `pid` to `node`, as the echo would (tests of the link and the node choice).
+    #[cfg(test)]
+    pub fn pin(&self, pid: u32, node: NodeId) {
+        lock(&self.pins).insert(pid, node);
+    }
+
     /// `pid` signed out.
     pub fn gone(&self, pid: u32) {
         if let Some(relay) = &self.local {
             relay.gone(pid);
         }
         lock(&self.pins).remove(&pid);
+        lock(&self.carriers).retain(|&(a, b), _| a != pid && b != pid);
         if self.no_remotes() {
             return;
         }
@@ -747,7 +844,7 @@ pub fn get() -> Option<&'static Plan> {
 /// thread that made them, before that thread answers its player, so it must not block.
 pub fn set_push(push: impl Fn(&str, Vec<Op>) + Send + Sync + 'static) {
     if let Some(plan) = PLAN.get() {
-        let _ = plan.push.set(Box::new(push));
+        plan.set_push(push);
     }
 }
 

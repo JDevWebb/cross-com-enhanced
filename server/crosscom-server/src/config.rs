@@ -96,6 +96,55 @@ pub struct Config {
     pub role: Role,
     /// A relay node's settings (`[relay_role]`); a full server ignores them.
     pub relay_role: RelayRole,
+    /// The relay nodes this server, as the matchmaking server, tells whom to forward between
+    /// (`[relay_nodes]`, see `relay_link.rs`). None by default; a relay node ignores them.
+    pub relay_nodes: RelayNodes,
+}
+
+/// The relay nodes a matchmaking server serves: `[relay_nodes]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayNodes {
+    /// The UDP address and port the nodes' links come to (`0.0.0.0:21049`); unset, there's no
+    /// link and no node.
+    pub link: Option<String>,
+    /// The nodes (`[[relay_nodes.nodes]]`).
+    pub nodes: Vec<RelayNodeEntry>,
+}
+
+/// One relay node, as the matchmaking server knows it.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayNodeEntry {
+    /// Its name on the link (its `relay_role.node_id`).
+    pub id: String,
+    /// Its public IP address: players reach its ports there, and its link comes from it.
+    pub address: String,
+    /// Its relay ports as players reach them (`"21032-21047"`); unset, those it says it has.
+    #[serde(default)]
+    pub ports: Option<String>,
+    /// The link's key: a file of 32 bytes or 64 hex digits (relative paths in the folder of
+    /// `database`), or the 64 hex digits themselves (`key`). One of the two.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Where it is, for the log (`"Singapore"`).
+    #[serde(default)]
+    pub region: Option<String>,
+}
+
+// Without the key.
+impl std::fmt::Debug for RelayNodeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayNodeEntry")
+            .field("id", &self.id)
+            .field("address", &self.address)
+            .field("ports", &self.ports)
+            .field("key_file", &self.key_file)
+            .field("region", &self.region)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a server is (`role`).
@@ -189,6 +238,7 @@ impl Default for Config {
             server_id: None,
             role: Role::Server,
             relay_role: RelayRole::default(),
+            relay_nodes: RelayNodes::default(),
         }
     }
 }
@@ -208,8 +258,8 @@ impl Config {
     /// `CROSSCOM_SIGNUP_CODE` and `CROSSCOM_TRUSTED_PROXIES` (separated by commas or spaces),
     /// `CROSSCOM_ACCEPT_LOGS` (`true` or `false`), `CROSSCOM_LOGS_MAX_MB` and
     /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`, `CROSSCOM_AUTO_UPDATE`, `CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`, `CROSSCOM_ROLE` (`server` or `relay`),
-    /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`. `var`
-    /// looks one up.
+    /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`,
+    /// `CROSSCOM_RELAY_LINK` (`relay_nodes.link`). `var` looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
         if let Some(address) = var("CROSSCOM_PUBLIC_ADDRESS") {
@@ -273,6 +323,9 @@ impl Config {
         if let Some(file) = var("CROSSCOM_RELAY_KEY_FILE") {
             self.relay_role.key_file = file.trim().into();
         }
+        if let Some(link) = var("CROSSCOM_RELAY_LINK") {
+            self.relay_nodes.link = Some(link.trim().into());
+        }
         if let Some(proxies) = var("CROSSCOM_TRUSTED_PROXIES") {
             self.trusted_proxies = proxies.split([',', ' ']).filter(|p| !p.is_empty()).map(str::to_owned).collect();
         }
@@ -312,10 +365,13 @@ impl Config {
     }
 
     /// Refuses a sign-up code short enough to guess, and proxies that aren't addresses; in relay
-    /// role, settings a relay node can't run with (see `relay_node::settings`).
+    /// role, settings a relay node can't run with (see `relay_node::settings`); else relay nodes
+    /// it can't serve (see `relay_link::settings`).
     fn check(&self) -> Result<(), String> {
         if self.role == Role::Relay {
             crate::relay_node::settings(self)?;
+        } else {
+            crate::relay_link::settings(self)?;
         }
         self.trusted_proxies()?;
         self.min_client()?;

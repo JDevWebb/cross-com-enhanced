@@ -48,6 +48,7 @@ mod proxy;
 mod rate_limit;
 mod reach;
 mod relay;
+mod relay_link;
 mod relay_node;
 mod secure;
 mod self_update;
@@ -412,6 +413,13 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
         Arc::clone(&sessions),
         config.relay_all,
     );
+    // Relay nodes, when this server is their matchmaking server (`[relay_nodes]`; checked as the
+    // settings were read). Without the link, the server's own relay carries everyone.
+    if let (Ok(Some(settings)), Some(plan)) = (relay_link::settings(config), relay::plan::get()) {
+        if let Err(e) = relay_link::start(&logger, plan, settings) {
+            error!(logger, "{e}: no relay node is used");
+        }
+    }
     if let Err(e) = announce::start(&logger, Arc::clone(&sessions)) {
         error!(logger, "couldn't start checking players' announced addresses: {e}");
     }

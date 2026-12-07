@@ -255,6 +255,7 @@ impl Relay {
                         // Their games took the relay: from now on they announce it too.
                         if let Some(plan) = plan::get() {
                             plan.needs(logger, a, b, "reached each other through the relay");
+                            plan.relayed_by(a, b, plan::NodeId::Local);
                         }
                     }
                     let _ = self.sockets[from_port].send_to(&buf[..n], to);
@@ -400,6 +401,28 @@ pub fn gone(pid: u32) {
     if let Some(plan) = plan::get() {
         plan.gone(pid);
     }
+}
+
+/// The relay `a`'s and `b`'s games last reached each other through since both signed in, if
+/// they did: `local` (the server's own) or a relay node's id.
+#[must_use]
+pub fn carrier(a: u32, b: u32) -> Option<String> {
+    plan::get()?.carrier(a, b).map(|node| node.to_string())
+}
+
+/// A relay of the server's own on `ports` loopback ports nobody sends to, for tests.
+#[cfg(test)]
+pub(crate) fn loopback_for_tests(sessions: &Arc<crate::sessions::Sessions>, ports: usize) -> Arc<Relay> {
+    let sockets: Vec<UdpSocket> = (0..ports).map(|_| UdpSocket::bind("127.0.0.1:0").unwrap()).collect();
+    let ports = sockets.iter().map(|s| s.local_addr().unwrap().port()).collect::<Vec<_>>();
+    Arc::new(Relay {
+        sessions: Arc::clone(sessions),
+        state: Mutex::new(State::new(ports.len())),
+        ports,
+        sockets,
+        fallback: "192.0.2.1".parse().unwrap(),
+        logger: Logger::root(slog::Discard, slog::o!()),
+    })
 }
 
 #[cfg(test)]
