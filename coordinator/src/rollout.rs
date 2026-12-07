@@ -4,6 +4,14 @@
 //! program back if the new one doesn't answer, and an updater that fails keeps its server from
 //! being told again (see [`update_for`]).
 //!
+//! **Relay nodes go first, the matchmaking server last.** A relay node is told as soon as no
+//! match goes through it (never while one does), and the matchmaking server (`mm`) only once
+//! every relay that takes updates runs the release, or [`QUIET_WAIT`] into the rollout, whichever
+//! comes first: a relay that is down, refused the release or is busy all evening doesn't hold it
+//! for ever. A node and the matchmaking server a release apart still link (their link protocol
+//! allows one apart), so the order is for safety, not a must. A rollback goes to every server at
+//! once.
+//!
 //! The stages are **rolling** (servers are told), **done** (they all run it), **halted** (an admin
 //! stopped it, until `resume`) and **idle**. Nothing here reads a clock or a database: [`tick`]
 //! and [`update_for`] take the state and the time, so every rule is tested.
@@ -16,7 +24,8 @@ use serde::Serialize;
 
 /// Seen this recently, a server counts as up (seconds).
 pub const FRESH: i64 = 180;
-/// A server with players on is told this long into the rollout whatever.
+/// A server with players on is told this long into the rollout whatever. A matchmaking server in
+/// a network with relay nodes, which waits for them first, is given twice as long.
 pub const QUIET_WAIT: i64 = 2 * 3600;
 
 /// Where a rollout is.
@@ -156,10 +165,29 @@ pub struct Member {
     pub ports: Option<String>,
     /// Whether the matchmaking server may use it.
     pub enabled: bool,
+    /// What it says it is (its heartbeat): shown beside `role`, never taken for it.
+    pub role_seen: Option<Role>,
+    /// The relay link protocol it speaks (its heartbeat; relay nodes and matchmaking servers).
+    pub protocol: Option<u16>,
+    /// A relay node as the matchmaking server last said it sees it (display only).
+    pub link: Option<LinkSeen>,
+}
+
+/// A relay node as the matchmaking server's heartbeat said it sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkSeen {
+    /// Linked and heard lately.
+    pub up: bool,
+    /// The link protocol they agreed on, when linked.
+    pub protocol: Option<u16>,
+    /// When the matchmaking server said so (Unix seconds, the coordinator's clock).
+    pub at: i64,
 }
 
 impl Member {
-    fn fresh(&self, now: i64) -> bool {
+    /// Seen lately: up.
+    #[must_use]
+    pub fn fresh(&self, now: i64) -> bool {
         now - self.last_seen <= FRESH
     }
 
@@ -272,9 +300,17 @@ pub fn tick(r: &mut Rollout, members: &[Member], now: i64) {
     }
 }
 
-/// What a server is told in its heartbeat answer: the release to move to, if it should.
+/// The relay nodes that take updates, are up, and don't run `target` yet (and haven't refused it).
+fn relays_behind<'a>(members: &'a [Member], target: &'a str, now: i64) -> impl Iterator<Item = &'a Member> {
+    members
+        .iter()
+        .filter(move |x| x.role == Role::Relay && x.auto_update && x.fresh(now) && x.version != target && !x.updater.as_ref().is_some_and(|u| u.failed_for(target, x.cleared)))
+}
+
+/// What a server is told in its heartbeat answer: the release to move to, if it should. `members`
+/// is every member (the matchmaking server waits for the relay nodes among them).
 #[must_use]
-pub fn update_for(r: &Rollout, m: &Member, now: i64) -> Option<String> {
+pub fn update_for(r: &Rollout, m: &Member, members: &[Member], now: i64) -> Option<String> {
     let target = r.target.as_deref()?;
     if r.paused || !m.auto_update || m.version == target {
         return None;
@@ -285,11 +321,24 @@ pub fn update_for(r: &Rollout, m: &Member, now: i64) -> Option<String> {
     }
     // A server that comes in after the rollout was done is told as well.
     let allowed = matches!(r.stage, Stage::Rolling | Stage::Done);
+    let since = now - r.stage_since;
+    // The matchmaking server goes after its relay nodes, for QUIET_WAIT at most; then, as it has
+    // waited for them, it's given as long again to be empty before it's told whatever.
+    let mut wait = QUIET_WAIT;
+    if m.role == Role::Mm && !r.rollback {
+        let has_relays = members.iter().any(|x| x.role == Role::Relay && x.auto_update && x.fresh(now));
+        if relays_behind(members, target, now).next().is_some() && since < QUIET_WAIT {
+            return None;
+        }
+        if has_relays {
+            wait = 2 * QUIET_WAIT;
+        }
+    }
     // A rollback goes out at once; an update waits for the server to be empty: no players, no
-    // relay ports in use. After QUIET_WAIT it goes whatever, except to a relay node with ports in
+    // relay ports in use. After the wait it goes whatever, except to a relay node with ports in
     // use: that would cut matches in progress, and a relay frees its ports by itself once they
     // go quiet.
-    let waited = now - r.stage_since >= QUIET_WAIT && !(m.role == Role::Relay && m.relay_ports > 0);
+    let waited = since >= wait && !(m.role == Role::Relay && m.relay_ports > 0);
     let quiet = r.rollback || m.empty() || waited;
     (allowed && quiet).then(|| target.to_owned())
 }
@@ -315,7 +364,95 @@ mod tests {
             pinned_ip: None,
             ports: None,
             enabled: false,
+            role_seen: None,
+            protocol: None,
+            link: None,
         }
+    }
+
+    /// `m` as a `role`, reporting in all through the test (it's up at any time a test asks).
+    fn as_role(role: Role, m: Member) -> Member {
+        Member {
+            role,
+            last_seen: T0 + 4 * QUIET_WAIT,
+            ..m
+        }
+    }
+
+    #[test]
+    fn relays_go_first_and_the_matchmaking_server_last() {
+        let r = started("0.2.0");
+        let mm = as_role(Role::Mm, member("mm", "0.1.9", 0));
+        let (a, b) = (as_role(Role::Relay, member("a", "0.1.9", 0)), as_role(Role::Relay, member("b", "0.1.9", 0)));
+        let all = |members: &[&Member]| members.iter().map(|m| (*m).clone()).collect::<Vec<_>>();
+        let fleet = all(&[&mm, &a, &b]);
+        assert_eq!(update_for(&r, &a, &fleet, T0), Some("0.2.0".into()), "an empty relay at once");
+        assert_eq!(update_for(&r, &mm, &fleet, T0), None, "the matchmaking server waits for its relays");
+        // One relay on the release, the other busy: still waiting.
+        let a_done = Member {
+            version: "0.2.0".into(),
+            ..a.clone()
+        };
+        let b_busy = Member { relay_ports: 3, ..b.clone() };
+        assert_eq!(update_for(&r, &mm, &all(&[&mm, &a_done, &b_busy]), T0 + 60), None);
+        assert_eq!(update_for(&r, &b_busy, &all(&[&mm, &a_done, &b_busy]), T0 + 60), None, "never mid-match");
+        // Both on it: the matchmaking server is told once it's empty.
+        let b_done = Member {
+            version: "0.2.0".into(),
+            ..b.clone()
+        };
+        let done = all(&[&mm, &a_done, &b_done]);
+        assert_eq!(update_for(&r, &mm, &done, T0 + 120), Some("0.2.0".into()));
+        let busy_mm = Member { players: 5, ..mm.clone() };
+        assert_eq!(update_for(&r, &busy_mm, &done, T0 + 120), None, "not with players on");
+        // The wait for the relays isn't counted against it: it isn't told whatever as soon as
+        // they're done, but QUIET_WAIT after that at the earliest.
+        assert_eq!(update_for(&r, &busy_mm, &done, T0 + QUIET_WAIT + 1), None);
+        assert_eq!(update_for(&r, &busy_mm, &done, T0 + 2 * QUIET_WAIT), Some("0.2.0".into()));
+    }
+
+    #[test]
+    fn the_matchmaking_server_isnt_held_for_ever_by_a_relay() {
+        let r = started("0.2.0");
+        let mm = as_role(Role::Mm, member("mm", "0.1.9", 0));
+        let relay = as_role(Role::Relay, member("a", "0.1.9", 0));
+        let busy = Member { relay_ports: 2, ..relay.clone() };
+        assert_eq!(update_for(&r, &mm, &[mm.clone(), busy.clone()], T0 + QUIET_WAIT - 1), None);
+        assert_eq!(
+            update_for(&r, &mm, &[mm.clone(), busy.clone()], T0 + QUIET_WAIT),
+            Some("0.2.0".into()),
+            "a relay busy all evening holds it QUIET_WAIT at most"
+        );
+        // A relay that is down, doesn't take updates, or refused the release doesn't hold it at all.
+        let down = Member {
+            last_seen: T0 - FRESH - 1,
+            ..relay.clone()
+        };
+        let off = Member {
+            auto_update: false,
+            ..relay.clone()
+        };
+        let refused = Member {
+            updater: Some(Updater {
+                state: "failed".into(),
+                version: "0.2.0".into(),
+                at: 5,
+            }),
+            ..relay.clone()
+        };
+        for other in [down, off, refused] {
+            assert_eq!(update_for(&r, &mm, &[mm.clone(), other.clone()], T0), Some("0.2.0".into()), "{other:?}");
+        }
+        // Without relay nodes, nothing changes for it: QUIET_WAIT, as before.
+        let busy_mm = Member { players: 1, ..mm.clone() };
+        assert_eq!(update_for(&r, &busy_mm, std::slice::from_ref(&busy_mm), T0 + QUIET_WAIT), Some("0.2.0".into()));
+        // A rollback goes to everyone at once, relays behind or not.
+        let mut back = r.clone();
+        back.rollback = true;
+        assert_eq!(update_for(&back, &busy_mm, &[busy_mm.clone(), busy.clone()], T0), Some("0.2.0".into()));
+        // Other servers don't wait for relays.
+        let game = as_role(Role::Game, member("g", "0.1.9", 0));
+        assert_eq!(update_for(&r, &game, &[game.clone(), busy], T0), Some("0.2.0".into()));
     }
 
     #[test]
@@ -325,9 +462,9 @@ mod tests {
             relay_ports: 2,
             ..member("mm", "0.1.9", 0)
         };
-        assert_eq!(update_for(&r, &relaying, T0), None, "no players, but matches go through its relay");
+        assert_eq!(update_for(&r, &relaying, &[], T0), None, "no players, but matches go through its relay");
         assert_eq!(
-            update_for(&r, &relaying, T0 + QUIET_WAIT),
+            update_for(&r, &relaying, &[], T0 + QUIET_WAIT),
             Some("0.2.0".into()),
             "a server of players is told after a while"
         );
@@ -335,12 +472,12 @@ mod tests {
             role: Role::Relay,
             ..relaying.clone()
         };
-        assert_eq!(update_for(&r, &relay, T0 + QUIET_WAIT * 10), None, "a relay node isn't, while ports are in use");
+        assert_eq!(update_for(&r, &relay, &[], T0 + QUIET_WAIT * 10), None, "a relay node isn't, while ports are in use");
         let idle = Member { relay_ports: 0, ..relay.clone() };
-        assert_eq!(update_for(&r, &idle, T0), Some("0.2.0".into()), "told as soon as it's quiet");
+        assert_eq!(update_for(&r, &idle, &[], T0), Some("0.2.0".into()), "told as soon as it's quiet");
         let mut back = r.clone();
         back.rollback = true;
-        assert_eq!(update_for(&back, &relay, T0), Some("0.2.0".into()), "a rollback goes whatever");
+        assert_eq!(update_for(&back, &relay, &[], T0), Some("0.2.0".into()), "a rollback goes whatever");
     }
 
     #[test]
@@ -385,12 +522,12 @@ mod tests {
     fn every_server_is_told_at_once_each_when_it_is_empty() {
         let r = started("0.2.0");
         let (a, b) = (member("a", "0.1.9", 0), member("b", "0.1.9", 5));
-        assert_eq!(update_for(&r, &a, T0), Some("0.2.0".into()), "empty: told now, with no first server to wait for");
-        assert_eq!(update_for(&r, &b, T0), None, "players are on it");
-        assert_eq!(update_for(&r, &b, T0 + QUIET_WAIT), Some("0.2.0".into()), "after a while, whatever");
+        assert_eq!(update_for(&r, &a, &[], T0), Some("0.2.0".into()), "empty: told now, with no first server to wait for");
+        assert_eq!(update_for(&r, &b, &[], T0), None, "players are on it");
+        assert_eq!(update_for(&r, &b, &[], T0 + QUIET_WAIT), Some("0.2.0".into()), "after a while, whatever");
         let mut done = a.clone();
         done.version = "0.2.0".into();
-        assert_eq!(update_for(&r, &done, T0), None, "it runs it");
+        assert_eq!(update_for(&r, &done, &[], T0), None, "it runs it");
     }
 
     #[test]
@@ -409,7 +546,7 @@ mod tests {
         tick(&mut r, &[a.clone(), off, gone], T0 + 60);
         assert_eq!(r.stage, Stage::Done, "a server that doesn't take updates, or isn't there, isn't waited for");
         // A server that joins later is still told.
-        assert_eq!(update_for(&r, &member("late", "0.1.9", 0), T0 + 90), Some("0.2.0".into()));
+        assert_eq!(update_for(&r, &member("late", "0.1.9", 0), &[], T0 + 90), Some("0.2.0".into()));
     }
 
     #[test]
@@ -417,11 +554,11 @@ mod tests {
         let mut r = started("0.2.0");
         let c = member("a", "0.1.9", 0);
         halt(&mut r, "stopped by an admin");
-        assert_eq!(update_for(&r, &c, T0), None);
+        assert_eq!(update_for(&r, &c, &[], T0), None);
         tick(&mut r, std::slice::from_ref(&c), T0 + 9999);
         assert_eq!(r.stage, Stage::Halted);
         resume(&mut r, T0 + 5);
-        assert_eq!(update_for(&r, &c, T0 + 6), Some("0.2.0".into()));
+        assert_eq!(update_for(&r, &c, &[], T0 + 6), Some("0.2.0".into()));
     }
 
     #[test]
@@ -429,12 +566,12 @@ mod tests {
         let mut r = started("0.2.0");
         r.paused = true;
         let c = member("a", "0.1.9", 0);
-        assert_eq!(update_for(&r, &c, T0), None);
+        assert_eq!(update_for(&r, &c, &[], T0), None);
         assert!(release_found(&mut r, "0.2.1", T0 + 1));
         assert!(r.paused, "still paused for the next release");
-        assert_eq!(update_for(&r, &c, T0 + 1), None);
+        assert_eq!(update_for(&r, &c, &[], T0 + 1), None);
         resume(&mut r, T0 + 2);
-        assert_eq!(update_for(&r, &c, T0 + 2), Some("0.2.1".into()));
+        assert_eq!(update_for(&r, &c, &[], T0 + 2), Some("0.2.1".into()));
     }
 
     #[test]
@@ -450,29 +587,29 @@ mod tests {
         assert!(roll_back(&mut r, T0 + 2).is_err(), "twice is an error");
         assert!(set_target(&mut r, "0.1.0", T0 + 2).is_err(), "an older release isn't set by hand");
         let busy = member("a", "0.2.1", 7);
-        assert_eq!(update_for(&r, &busy, T0 + 2), Some("0.2.0".into()), "players or not");
+        assert_eq!(update_for(&r, &busy, &[], T0 + 2), Some("0.2.0".into()), "players or not");
         let mut done = busy.clone();
         done.version = "0.2.0".into();
-        assert_eq!(update_for(&r, &done, T0 + 3), None);
+        assert_eq!(update_for(&r, &done, &[], T0 + 3), None);
     }
 
     #[test]
     fn nobody_is_told_who_doesnt_take_updates_who_runs_it_or_who_just_refused_it() {
         let r = started("0.2.0");
         let mut m = member("a", "0.1.9", 0);
-        assert_eq!(update_for(&r, &m, T0), Some("0.2.0".into()));
+        assert_eq!(update_for(&r, &m, &[], T0), Some("0.2.0".into()));
         m.updater = Some(Updater {
             state: "failed".into(),
             version: "0.2.0".into(),
             at: 100,
         });
-        assert_eq!(update_for(&r, &m, T0), None, "its updater refused this release");
+        assert_eq!(update_for(&r, &m, &[], T0), None, "its updater refused this release");
         m.updater = Some(Updater {
             state: "rolled-back".into(),
             version: "0.2.0".into(),
             at: 100,
         });
-        assert_eq!(update_for(&r, &m, T0), None, "or went back from it");
+        assert_eq!(update_for(&r, &m, &[], T0), None, "or went back from it");
         // An admin's retry lets that report go; the same one doesn't block again, a new one does.
         m.updater = Some(Updater {
             state: "failed".into(),
@@ -480,19 +617,19 @@ mod tests {
             at: 100,
         });
         m.cleared = Some(100);
-        assert_eq!(update_for(&r, &m, T0), Some("0.2.0".into()), "retried");
+        assert_eq!(update_for(&r, &m, &[], T0), Some("0.2.0".into()), "retried");
         m.updater.as_mut().unwrap().at = 200;
-        assert_eq!(update_for(&r, &m, T0), None, "it failed again after the retry");
+        assert_eq!(update_for(&r, &m, &[], T0), None, "it failed again after the retry");
         m.cleared = None;
         m.updater = Some(Updater {
             state: "failed".into(),
             version: "0.1.5".into(),
             at: 100,
         });
-        assert_eq!(update_for(&r, &m, T0), Some("0.2.0".into()), "an older failure doesn't count");
+        assert_eq!(update_for(&r, &m, &[], T0), Some("0.2.0".into()), "an older failure doesn't count");
         m.auto_update = false;
-        assert_eq!(update_for(&r, &m, T0), None);
-        assert_eq!(update_for(&Rollout::default(), &member("b", "0.1.9", 0), T0), None);
+        assert_eq!(update_for(&r, &m, &[], T0), None);
+        assert_eq!(update_for(&Rollout::default(), &member("b", "0.1.9", 0), &[], T0), None);
     }
 
     #[test]

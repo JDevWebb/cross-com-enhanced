@@ -14,6 +14,7 @@ use rusqlite::OptionalExtension;
 use sha2::Digest;
 use sha2::Sha256;
 
+use crate::rollout::LinkSeen;
 use crate::rollout::Member;
 use crate::rollout::Role;
 use crate::rollout::Rollout;
@@ -43,6 +44,18 @@ pub struct Report<'a> {
     /// Its relay's ports in use.
     pub relay_ports: u32,
     pub updater: Option<&'a Updater>,
+    /// What it says it is (shown, never taken for its role).
+    pub role_seen: Option<Role>,
+    /// The relay link protocol it speaks.
+    pub protocol: Option<u16>,
+}
+
+/// A relay node as a matchmaking server's heartbeat says it sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeView {
+    pub id: String,
+    pub up: bool,
+    pub protocol: Option<u16>,
 }
 
 /// What the admin sets for a member (never the member itself).
@@ -193,7 +206,8 @@ impl Store {
     pub fn heartbeat(&self, id: &str, report: &Report<'_>, now: i64) -> Result<(), String> {
         self.db()
             .execute(
-                "UPDATE servers SET version = ?2, auto_update = ?3, players = ?4, last_seen = ?5, updater_state = ?6, updater_version = ?7, updater_at = ?8, relay_ports = ?9 WHERE id = ?1",
+                "UPDATE servers SET version = ?2, auto_update = ?3, players = ?4, last_seen = ?5, updater_state = ?6, updater_version = ?7, updater_at = ?8, relay_ports = ?9,
+                        role_seen = ?10, protocol = ?11 WHERE id = ?1",
                 params![
                     id,
                     report.version,
@@ -203,11 +217,32 @@ impl Store {
                     report.updater.map(|u| u.state.as_str()),
                     report.updater.map(|u| u.version.as_str()),
                     report.updater.map(|u| u.at),
-                    report.relay_ports
+                    report.relay_ports,
+                    report.role_seen.map(Role::name),
+                    report.protocol
                 ],
             )
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    /// What the matchmaking server `mm` says of its relay nodes: kept on each member it names that
+    /// the admin made a relay (others are ignored), for the admin to see. Gives how many were kept.
+    pub fn mm_view(&self, mm: &str, nodes: &[NodeView], now: i64) -> Result<usize, String> {
+        let db = self.db();
+        let mut kept = 0;
+        for node in nodes {
+            if node.id == mm {
+                continue;
+            }
+            kept += db
+                .execute(
+                    "UPDATE servers SET link_up = ?2, link_protocol = ?3, link_at = ?4 WHERE id = ?1 AND role = 'relay'",
+                    params![node.id, node.up, node.protocol, now],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(kept)
     }
 
     /// Every member server, as the rollout sees them. A server that hasn't reported yet has no
@@ -217,7 +252,8 @@ impl Store {
         let mut stmt = db
             .prepare(
                 "SELECT id, version, auto_update, players, last_seen, updater_state, updater_version, updater_at, cleared_at,
-                        relay_ports, role, region, pinned_ip, ports, enabled FROM servers ORDER BY id",
+                        relay_ports, role, region, pinned_ip, ports, enabled, role_seen, protocol, link_up, link_protocol, link_at
+                 FROM servers ORDER BY id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -242,6 +278,12 @@ impl Store {
                     pinned_ip: r.get(12)?,
                     ports: r.get(13)?,
                     enabled: r.get(14)?,
+                    role_seen: r.get::<_, Option<String>>(15)?.as_deref().and_then(Role::parse),
+                    protocol: r.get(16)?,
+                    link: match (r.get::<_, Option<bool>>(17)?, r.get::<_, Option<i64>>(19)?) {
+                        (Some(up), Some(at)) => Some(LinkSeen { up, protocol: r.get(18)?, at }),
+                        _ => None,
+                    },
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -339,14 +381,20 @@ impl Store {
 }
 
 /// Columns added to `servers` since the first release, for files made before them: what the admin
-/// sets for a member, and its relay ports in use.
-const ADDED: [(&str, &str); 6] = [
+/// sets for a member, its relay ports in use, what it says it is and speaks, and how the
+/// matchmaking server sees it.
+const ADDED: [(&str, &str); 11] = [
     ("role", "TEXT NOT NULL DEFAULT 'none'"),
     ("region", "TEXT"),
     ("pinned_ip", "TEXT"),
     ("ports", "TEXT"),
     ("enabled", "INTEGER NOT NULL DEFAULT 0"),
     ("relay_ports", "INTEGER NOT NULL DEFAULT 0"),
+    ("role_seen", "TEXT"),
+    ("protocol", "INTEGER"),
+    ("link_up", "INTEGER"),
+    ("link_protocol", "INTEGER"),
+    ("link_at", "INTEGER"),
 ];
 
 fn add_columns(conn: &Connection) -> Result<(), String> {
@@ -424,7 +472,59 @@ mod tests {
             players: 2,
             relay_ports: 0,
             updater: None,
+            role_seen: None,
+            protocol: None,
         }
+    }
+
+    #[test]
+    fn what_a_member_says_it_is_and_the_matchmaking_servers_view_are_kept_apart_from_its_role() {
+        let s = Store::memory().unwrap();
+        let token = s.new_join_token().unwrap();
+        for id in ["eu1", "seoul", "other"] {
+            s.join(&token, id, None, 1).unwrap();
+        }
+        s.set("eu1", &Setting::Role(Role::Mm)).unwrap();
+        s.set("seoul", &Setting::Role(Role::Relay)).unwrap();
+        s.heartbeat(
+            "seoul",
+            &Report {
+                role_seen: Some(Role::Mm),
+                protocol: Some(2),
+                ..report("0.2.0")
+            },
+            5,
+        )
+        .unwrap();
+        let view = |id: &str, up| NodeView {
+            id: id.into(),
+            up,
+            protocol: up.then_some(2),
+        };
+        assert_eq!(
+            s.mm_view("eu1", &[view("seoul", true), view("other", true), view("eu1", true), view("ghost", true)], 7)
+                .unwrap(),
+            1,
+            "relays only"
+        );
+        let members = s.members().unwrap();
+        let get = |id: &str| members.iter().find(|m| m.id == id).unwrap().clone();
+        let seoul = get("seoul");
+        assert_eq!((seoul.role, seoul.role_seen, seoul.protocol), (Role::Relay, Some(Role::Mm), Some(2)));
+        assert_eq!(
+            seoul.link,
+            Some(LinkSeen {
+                up: true,
+                protocol: Some(2),
+                at: 7
+            })
+        );
+        assert_eq!((get("other").link, get("eu1").link), (None, None));
+        s.mm_view("eu1", &[view("seoul", false)], 9).unwrap();
+        assert_eq!(
+            s.members().unwrap().iter().find(|m| m.id == "seoul").unwrap().link,
+            Some(LinkSeen { up: false, protocol: None, at: 9 })
+        );
     }
 
     #[test]

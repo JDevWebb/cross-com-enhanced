@@ -21,7 +21,8 @@ const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
                                            run the service (default 127.0.0.1:8710; put HTTPS in front). LIST: the
                                            reverse proxies (addresses or networks, such as 127.0.0.1,::1) whose
                                            X-Forwarded-For names the caller; none by default
-  status                                   the rollout and the member servers
+  status                                   the rollout, and each server: up or down, role, region, release,
+                                           players, relay ports in use, link protocol, how matchmaking sees it
   join-token [--new]                       make the join token (shown once), replacing any
   release VERSION                          roll a release out (the same as one GitHub shows; for when it's pinned or GitHub lags)
   pause | resume                           tell no server anything / go on (resume also lifts a halt)
@@ -161,50 +162,7 @@ fn set(store: &Store, id: &str, setting: &Setting) -> Result<(), String> {
 
 /// The rollout and the members, for the admin.
 fn status(store: &Store, now: i64) -> Result<String, String> {
-    use std::fmt::Write as _;
-    let r = store.rollout()?;
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "Rollout: {} to {} (before: {}){}{}{}",
-        r.stage.name(),
-        r.target.as_deref().unwrap_or("nothing"),
-        r.previous.as_deref().unwrap_or("none"),
-        if r.paused { ", PAUSED" } else { "" },
-        if r.pinned { ", pinned" } else { "" },
-        if r.rollback { ", rolling back" } else { "" }
-    );
-    if !r.note.is_empty() {
-        let _ = writeln!(out, "Note: {}", r.note);
-    }
-    let members = store.members()?;
-    let _ = writeln!(out, "Servers: {}", members.len());
-    for m in members {
-        let seen = if m.last_seen == 0 { "never".to_owned() } else { format!("{}s ago", now - m.last_seen) };
-        let _ = writeln!(
-            out,
-            "  {:<20} {:<12} players {:<3} relay ports in use {:<3} updates {:<3} seen {}{}",
-            m.id,
-            if m.version.is_empty() { "-" } else { &m.version },
-            m.players,
-            m.relay_ports,
-            if m.auto_update { "on" } else { "off" },
-            seen,
-            m.updater.map(|u| format!("  updater: {} {}", u.state, u.version)).unwrap_or_default()
-        );
-        let _ = writeln!(
-            out,
-            "  {:<20} role {:<5} region {:<8} pinned to {:<16} ports {:<12} {}",
-            "",
-            m.role.name(),
-            m.region.as_deref().unwrap_or("-"),
-            m.pinned_ip.as_deref().unwrap_or("-"),
-            m.ports.as_deref().unwrap_or("-"),
-            if m.enabled { "enabled" } else { "disabled" }
-        );
-    }
-    let _ = writeln!(out, "Signed releases seen: {}", store.releases()?.join(", "));
-    Ok(out)
+    Ok(crosscom_coordinator::status::render(&store.rollout()?, &store.members()?, &store.releases()?, now))
 }
 
 fn serve(store: Store, listen: &str, github: bool, trusted: Trusted) -> Result<(), String> {
