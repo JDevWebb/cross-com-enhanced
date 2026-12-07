@@ -12,7 +12,8 @@
 //! version (1 byte) | JSON envelope | MAC (16 bytes)
 //! ```
 //!
-//! - The envelope: `node` (the node's id), `from` (`"mm"` or `"node"`), `epoch` (the sender's
+//! - The envelope: `node` (the node's id), `from` (`"mm"` or `"node"`), `proto` and `proto_min`
+//!   (the newest and oldest link protocol the sender speaks, see below), `epoch` (the sender's
 //!   boot epoch), `peer_epoch` (the receiver's epoch as the sender last saw it, 0 if unknown),
 //!   `seq` (the sender's counter in its epoch, from 1), `ack` and `ack_bits` (what the sender has
 //!   received from the other side), and `ops`.
@@ -49,6 +50,15 @@
 //! - No `sent_at` on the wire yet: nothing here has a wall clock, and the field can be added
 //!   later without breaking older readers.
 //! - `gen` doesn't wrap: four billion reassignments of one port won't happen.
+//!
+//! **The link protocol** is a number of its own, apart from the release: it goes up only when
+//! what the ops mean changes in a way an older end would get wrong, so MM and its nodes may run
+//! different releases. Each end speaks the protocols from [`OLDEST_PROTOCOL`] to [`PROTOCOL`] (the
+//! current one and, once there is one, the one before), and says so in every datagram. Two ends
+//! link while those ranges meet, whichever end is newer: a node updated before its MM (the
+//! rollout's order) is one protocol ahead and still links. Ends whose ranges don't meet refuse
+//! each other's datagrams ([`Reject::Protocol`]); MM then uses its own relay for that node's
+//! players. An envelope that doesn't say speaks protocol 1.
 
 // Each end of the link uses only its half of this, and some of it only tests reach.
 #![allow(dead_code)]
@@ -65,6 +75,14 @@ use serde::Serialize;
 
 /// The format of everything after the first byte.
 pub const VERSION: u8 = 1;
+/// The link protocol this build speaks (see the module's notes): raised when what the ops mean
+/// changes.
+pub const PROTOCOL: u16 = 1;
+/// The oldest link protocol this build still speaks: when [`PROTOCOL`] is raised, the one before
+/// it, so a node and MM one release apart keep working.
+pub const OLDEST_PROTOCOL: u16 = 1;
+// The current protocol and at most the one before.
+const _: () = assert!(OLDEST_PROTOCOL <= PROTOCOL && PROTOCOL <= OLDEST_PROTOCOL + 1);
 /// The largest datagram either side sends or takes: under every path's MTU, with room to spare.
 pub const MAX_DATAGRAM: usize = 1200;
 /// The bytes of HMAC-SHA256 that are sent.
@@ -307,6 +325,11 @@ pub enum Reject {
     Zero,
     /// From before the other side's last restart.
     OldEpoch,
+    /// Authentic, but in link protocols (`oldest` to `newest`) none of which this end speaks.
+    Protocol {
+        oldest: u16,
+        newest: u16,
+    },
     Duplicate,
     /// Older than the replay window.
     TooOld,
@@ -325,6 +348,8 @@ pub enum SendError {
 struct WireOut<'a> {
     node: &'a str,
     from: Side,
+    proto: u16,
+    proto_min: u16,
     epoch: u64,
     peer_epoch: u64,
     seq: u64,
@@ -337,12 +362,21 @@ struct WireOut<'a> {
 struct WireIn {
     node: String,
     from: Side,
+    /// A sender that doesn't say speaks protocol 1 only.
+    #[serde(default = "first_protocol")]
+    proto: u16,
+    #[serde(default = "first_protocol")]
+    proto_min: u16,
     epoch: u64,
     peer_epoch: u64,
     seq: u64,
     ack: u64,
     ack_bits: u64,
     ops: Vec<serde_json::Value>,
+}
+
+fn first_protocol() -> u16 {
+    1
 }
 
 fn seal(key: &Key, wire: &WireOut) -> Vec<u8> {
@@ -386,6 +420,8 @@ pub fn op_budget(node: &str) -> usize {
     let header = WireOut {
         node,
         from: Side::Node,
+        proto: u16::MAX,
+        proto_min: u16::MAX,
         epoch: u64::MAX,
         peer_epoch: u64::MAX,
         seq: u64::MAX,
@@ -717,6 +753,10 @@ pub struct Link {
     /// When the oldest of `overflow` was pushed out.
     overflow_at: Option<Instant>,
     budget: usize,
+    /// The link protocols this end speaks, oldest and newest.
+    protocols: (u16, u16),
+    /// The newest protocol both ends speak, once the other end has been heard.
+    agreed: Option<u16>,
 }
 
 impl Link {
@@ -733,7 +773,34 @@ impl Link {
             overflow: Vec::new(),
             overflow_at: None,
             budget: op_budget(node),
+            protocols: (OLDEST_PROTOCOL, PROTOCOL),
+            agreed: None,
         }
+    }
+
+    /// The same end, speaking link protocols `oldest` to `newest` instead of this build's (an
+    /// end of another release, in tests).
+    #[must_use]
+    pub fn with_protocols(mut self, oldest: u16, newest: u16) -> Link {
+        self.protocols = (oldest, newest.max(oldest));
+        self
+    }
+
+    /// The link protocols this end speaks, oldest and newest.
+    pub fn protocols(&self) -> (u16, u16) {
+        self.protocols
+    }
+
+    /// The newest link protocol both ends speak, once the other end has been heard.
+    pub fn agreed(&self) -> Option<u16> {
+        self.agreed
+    }
+
+    /// A datagram with no ops, which tells the other end the protocols this one speaks: the
+    /// answer to a datagram refused for its protocol, so both ends say why they don't link. It
+    /// asks for no ack and changes nothing.
+    pub fn notice(&mut self) -> Vec<u8> {
+        self.seal(&[]).1
     }
 
     pub fn epoch(&self) -> u64 {
@@ -764,6 +831,8 @@ impl Link {
             &WireOut {
                 node: &self.node,
                 from: self.side,
+                proto: self.protocols.1,
+                proto_min: self.protocols.0,
                 epoch: self.epoch,
                 peer_epoch,
                 seq,
@@ -816,6 +885,11 @@ impl Link {
         if wire.node != self.node {
             return Err(Reject::WrongNode);
         }
+        // Authentic and for this link: refused only if no protocol is spoken at both ends.
+        let (oldest, newest) = (wire.proto_min.min(wire.proto), wire.proto);
+        if newest < self.protocols.0 || oldest > self.protocols.1 {
+            return Err(Reject::Protocol { oldest, newest });
+        }
         if wire.epoch == 0 {
             return Err(Reject::Zero);
         }
@@ -828,6 +902,7 @@ impl Link {
         window.check(wire.seq)?;
         window.mark(wire.seq);
         self.peer = Some((wire.epoch, window));
+        self.agreed = Some(newest.min(self.protocols.1));
 
         if wire.peer_epoch == self.epoch {
             self.pending.retain(|p| !p.seqs.iter().any(|&seq| Window::acks(wire.ack, wire.ack_bits, seq)));
@@ -1053,6 +1128,67 @@ mod tests {
         let mut node = Link::new(key(2), NODE, Side::Node, 2_000);
         let datagram = mm.send(vec![Op::Reset], Instant::now()).unwrap().remove(0);
         assert_eq!(node.receive(&datagram).unwrap_err(), Reject::BadMac);
+    }
+
+    /// MM and a node of other releases: MM speaking `mm` (oldest, newest), the node `node`.
+    fn releases(mm: (u16, u16), node: (u16, u16)) -> (Link, Link) {
+        let (m, n) = pair();
+        (m.with_protocols(mm.0, mm.1), n.with_protocols(node.0, node.1))
+    }
+
+    #[test]
+    fn ends_one_protocol_apart_link_either_way_round() {
+        let now = Instant::now();
+        // A node updated first (protocol 3, still speaking 2) and MM a release behind (2, and
+        // 1); then the other way round; then the same.
+        for (mm_speaks, node_speaks) in [((1, 2), (2, 3)), ((2, 3), (1, 2)), ((2, 3), (2, 3))] {
+            let (mut mm, mut node) = releases(mm_speaks, node_speaks);
+            let hello = node.send(vec![Op::Ping, Op::Gone { pid: 1 }], now).unwrap().remove(0);
+            let got = mm.receive(&hello).unwrap_or_else(|e| panic!("{mm_speaks:?} took {node_speaks:?}: {e:?}"));
+            let ack = node.receive(&got.reply.unwrap()).unwrap();
+            assert!(ack.ops.is_empty());
+            assert_eq!(node.pending(), 0, "acked");
+            let push = mm.send(vec![Op::Reset], now).unwrap().remove(0);
+            assert_eq!(node.receive(&push).unwrap().ops, vec![Op::Reset]);
+            let agreed = mm_speaks.1.min(node_speaks.1);
+            assert_eq!((mm.agreed(), node.agreed()), (Some(agreed), Some(agreed)), "the newer both speak");
+        }
+        // This build speaks its own.
+        let (mm, _) = pair();
+        assert_eq!(mm.protocols(), (OLDEST_PROTOCOL, PROTOCOL));
+    }
+
+    #[test]
+    fn ends_with_no_protocol_in_common_refuse_each_other_and_say_why() {
+        let now = Instant::now();
+        let (mut mm, mut node) = releases((1, 2), (3, 4));
+        let hello = node.send(vec![Op::Gone { pid: 1 }], now).unwrap().remove(0);
+        assert_eq!(mm.receive(&hello).unwrap_err(), Reject::Protocol { oldest: 3, newest: 4 });
+        assert_eq!((mm.peer_epoch(), mm.agreed()), (None, None), "nothing moved");
+        // MM's notice tells the node why, and asks for nothing.
+        let notice = mm.notice();
+        assert_eq!(node.receive(&notice).unwrap_err(), Reject::Protocol { oldest: 1, newest: 2 });
+        assert_eq!(node.peer_epoch(), None);
+        // A forged one gets no further than its MAC.
+        let mut forger = Link::new(key(9), NODE, Side::Node, 5).with_protocols(9, 9);
+        let forged = forger.send(vec![Op::Ping], now).unwrap().remove(0);
+        assert_eq!(mm.receive(&forged).unwrap_err(), Reject::BadMac);
+        // Once the node speaks one MM does (it was updated), it links.
+        let mut node = Link::new(key(7), NODE, Side::Node, 3_000).with_protocols(2, 3);
+        let hello = node.send(vec![Op::Gone { pid: 1 }], now).unwrap().remove(0);
+        assert_eq!(mm.receive(&hello).unwrap().change, PeerChange::First);
+    }
+
+    #[test]
+    fn an_envelope_that_names_no_protocol_speaks_the_first() {
+        let k = key(7);
+        let json = br#"{"node":"sg1","from":"mm","epoch":5,"peer_epoch":0,"seq":1,"ack":0,"ack_bits":0,"ops":[{"op":"reset"}]}"#;
+        let (_, mut node) = pair();
+        assert_eq!(node.receive(&forge(&k, json)).unwrap().ops, vec![Op::Reset]);
+        assert_eq!(node.agreed(), Some(1));
+        let (_, newer) = pair();
+        let mut newer = newer.with_protocols(2, 3);
+        assert_eq!(newer.receive(&forge(&k, json)).unwrap_err(), Reject::Protocol { oldest: 1, newest: 1 });
     }
 
     #[test]
@@ -1430,6 +1566,8 @@ mod tests {
                     &WireOut {
                         node: NODE,
                         from: Side::Mm,
+                        proto: u16::MAX,
+                        proto_min: u16::MAX,
                         epoch: u64::MAX,
                         peer_epoch: u64::MAX,
                         seq: u64::MAX,

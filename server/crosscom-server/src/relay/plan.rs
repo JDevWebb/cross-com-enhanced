@@ -455,6 +455,13 @@ impl Nodes {
         }
     }
 
+    /// The node is down from now on, until it's heard again (it can no longer link).
+    pub fn down(&mut self, id: &str) {
+        if let Some(r) = self.get_mut(id) {
+            r.heard = None;
+        }
+    }
+
     pub fn is_up(&self, id: &str, now: Instant) -> bool {
         self.get(id).is_some_and(|r| r.up(now))
     }

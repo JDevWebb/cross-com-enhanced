@@ -10,6 +10,9 @@
 //!   `Reset` first if the node still has a table from before this server restarted);
 //! - counts a node as up while it's heard (any datagram, its activity reports every 5 s), and
 //!   down after [`plan::HEALTHY_FOR`] of silence;
+//! - links with a node of another release as long as they share a link protocol (`link.rs`); a
+//!   node with none in common is refused and down at once (its players stay on this server's own
+//!   relay), it's told why ([`NOTICE_EVERY`] at most), and both ends log it;
 //! - takes the node's reports: `Activity` (its ports' idle times, so a port is given to another
 //!   player only once its own has been quiet long enough), `Relayed` (two players reached each
 //!   other through it: relayed from now on, and noted for the connection records), `Nak` (it
@@ -68,6 +71,8 @@ const STATUS_EVERY: Duration = Duration::from_secs(10 * 60);
 const WAKE_EVERY: Duration = Duration::from_millis(250);
 /// The longest region note.
 const MAX_REGION: usize = 64;
+/// How often a node refused for its link protocol is told which this server speaks.
+pub const NOTICE_EVERY: Duration = Duration::from_secs(5);
 
 /// A node as configured.
 #[derive(Clone)]
@@ -215,6 +220,12 @@ struct Peer {
     at: Option<SocketAddr>,
     /// Its last `Hello` was taken: it's in the plan.
     registered: bool,
+    /// The release its last `Hello` named.
+    version: Option<String>,
+    /// The link protocols it last spoke, when none is one this server speaks (logged once), and
+    /// when it was last told so.
+    refused: Option<(u16, u16)>,
+    notice_at: Option<Instant>,
     /// Up, as last logged.
     up: bool,
     /// When it was last sent a `Reset` or a snapshot, and a snapshot.
@@ -271,6 +282,9 @@ impl Core {
                 conf,
                 at: None,
                 registered: false,
+                version: None,
+                refused: None,
+                notice_at: None,
                 up: false,
                 synced_at: None,
                 snapshot_at: None,
@@ -314,6 +328,7 @@ impl Core {
         }
         let Some((k, received)) = accepted else {
             match refused {
+                Some((k, link::Reject::Protocol { oldest, newest })) => return self.wrong_protocol(&mut peers[k], (oldest, newest), from, now),
                 Some((k, why)) => {
                     let peer = &mut peers[k];
                     peer.counts.rejects += 1;
@@ -325,6 +340,9 @@ impl Core {
         };
         let peer = &mut peers[k];
         let mut out = Vec::new();
+        if peer.refused.take().is_some() {
+            info!(self.logger, "Relay node {} speaks a relay link protocol this server does too now", peer.conf.name());
+        }
         if peer.at != Some(from) {
             debug!(self.logger, "Relay node {}'s link comes from {from}", peer.conf.id);
             peer.at = Some(from);
@@ -333,7 +351,12 @@ impl Core {
             out.push((from, reply));
         }
         match received.change {
-            PeerChange::First => info!(self.logger, "Relay node {} linked", peer.conf.name()),
+            PeerChange::First => info!(
+                self.logger,
+                "Relay node {} linked (relay link protocol {})",
+                peer.conf.name(),
+                peer.link.agreed().unwrap_or(link::PROTOCOL)
+            ),
             PeerChange::Restarted => {
                 info!(self.logger, "Relay node {} restarted: it's sent its table again", peer.conf.name());
                 // What it was sent before is gone with it: the snapshot it gets covers it.
@@ -369,6 +392,36 @@ impl Core {
             out.extend(self.sync(peer, reset, now));
         }
         out
+    }
+
+    /// An authentic datagram from a node that speaks no link protocol this server does: it's
+    /// down (its players go to this server's own relay), the log says why once, and the node is
+    /// told which protocols this server speaks, so its own log says it too.
+    fn wrong_protocol(&self, peer: &mut Peer, theirs: (u16, u16), from: SocketAddr, now: Instant) -> Out {
+        peer.counts.rejects += 1;
+        if peer.refused != Some(theirs) {
+            peer.refused = Some(theirs);
+            let ours = peer.link.protocols();
+            warn!(
+                self.logger,
+                "Relay node {} speaks relay link protocol {} and this server (release {}) speaks {}: it isn't used, and its players stay on this server's own relay. Update the older of the two",
+                peer.conf.name(),
+                crate::relay_node::span(theirs.0, theirs.1),
+                crate::clients::RELEASE,
+                crate::relay_node::span(ours.0, ours.1)
+            );
+        }
+        if peer.registered || peer.up {
+            peer.registered = false;
+            peer.up = false;
+            self.plan.nodes().down(&peer.conf.id);
+            warn!(self.logger, "Relay node {} down: it can't link", peer.conf.name());
+        }
+        if peer.notice_at.is_some_and(|at| now.saturating_duration_since(at) < NOTICE_EVERY) {
+            return Vec::new();
+        }
+        peer.notice_at = Some(now);
+        vec![(from, peer.link.notice())]
     }
 
     /// A node's hello: registered if it is what it's configured as.
@@ -409,6 +462,7 @@ impl Core {
         );
         self.plan.nodes().register(id, peer.conf.address, ports);
         peer.registered = true;
+        peer.version = Some(version.to_owned());
         true
     }
 

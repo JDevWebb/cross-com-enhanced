@@ -105,6 +105,9 @@ pub struct Settings {
     pub ports: Vec<u16>,
     pub limits: Limits,
     pub nearby: bool,
+    /// The link protocols spoken, oldest and newest: this build's (`link::OLDEST_PROTOCOL` to
+    /// `link::PROTOCOL`), or another release's in tests.
+    pub protocols: (u16, u16),
 }
 
 #[cfg(test)]
@@ -129,6 +132,7 @@ impl Settings {
                 node_bytes: 2_500_000,
             },
             nearby: false,
+            protocols: (link::OLDEST_PROTOCOL, link::PROTOCOL),
         }
     }
 }
@@ -218,6 +222,7 @@ pub fn settings(config: &Config) -> Result<Settings, String> {
         ports,
         limits,
         nearby: role.nearby,
+        protocols: (link::OLDEST_PROTOCOL, link::PROTOCOL),
     })
 }
 
@@ -257,6 +262,15 @@ pub(crate) fn boot_epoch(path: &Path) -> Result<u64, String> {
         .and_then(|()| std::fs::rename(&temporary, path))
         .map_err(|e| format!("couldn't keep the relay link's epoch in {}: {e}", path.display()))?;
     Ok(epoch)
+}
+
+/// Link protocols `oldest` to `newest`, for the log: `2` or `2-3`.
+pub(crate) fn span(oldest: u16, newest: u16) -> String {
+    if oldest == newest {
+        oldest.to_string()
+    } else {
+        format!("{oldest}-{newest}")
+    }
 }
 
 /// So many packets and bytes a second.
@@ -727,6 +741,8 @@ struct LinkEnd {
     hello_at: Option<Instant>,
     activity_at: Instant,
     rejects: u64,
+    /// The protocols MM last said it speaks, when none is one this node speaks (said once).
+    refused: Option<(u16, u16)>,
 }
 
 struct Shared {
@@ -856,10 +872,27 @@ impl Shared {
             match end.link.receive(datagram) {
                 Ok(received) => {
                     if end.heard.is_none() {
-                        info!(self.logger, "Linked to MM");
+                        let agreed = end.link.agreed().unwrap_or(link::PROTOCOL);
+                        info!(self.logger, "Linked to MM (relay link protocol {agreed})");
                     }
                     end.heard = Some(now);
+                    end.refused = None;
                     received
+                }
+                Err(link::Reject::Protocol { oldest, newest }) => {
+                    end.rejects += 1;
+                    if end.refused != Some((oldest, newest)) {
+                        end.refused = Some((oldest, newest));
+                        let ours = end.link.protocols();
+                        warn!(
+                            self.logger,
+                            "MM speaks relay link protocol {} and this node (release {}) speaks {}: they can't link, and MM carries this node's players on its own relay. Update the older of the two",
+                            span(oldest, newest),
+                            crate::clients::RELEASE,
+                            span(ours.0, ours.1)
+                        );
+                    }
+                    return;
                 }
                 Err(why) => {
                     end.rejects += 1;
@@ -949,11 +982,12 @@ pub fn start(logger: &Logger, settings: &Settings, sockets: Vec<UdpSocket>, link
     let shared = Arc::new(Shared {
         node: Mutex::new(Node::new(settings.ports.clone(), settings.public_ip, settings.limits, settings.nearby)),
         link: Mutex::new(LinkEnd {
-            link: Link::new(key, &settings.node_id, Side::Node, epoch),
+            link: Link::new(key, &settings.node_id, Side::Node, epoch).with_protocols(settings.protocols.0, settings.protocols.1),
             heard: None,
             hello_at: None,
             activity_at: Instant::now() + ACTIVITY_EVERY,
             rejects: 0,
+            refused: None,
         }),
         link_socket,
         sockets,
@@ -1529,6 +1563,7 @@ mod tests {
             ports: numbers.clone(),
             limits: limits(),
             nearby: false,
+            protocols: (link::OLDEST_PROTOCOL, link::PROTOCOL),
         };
         let (pa, pb) = (numbers[0], numbers[1]);
         let to_a_port = SocketAddr::from((Ipv4Addr::LOCALHOST, pa));
