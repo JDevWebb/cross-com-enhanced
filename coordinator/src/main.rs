@@ -1,6 +1,7 @@
 //! `crosscom-coordinator`: the service (`serve`) and the admin's commands, which work on the same
 //! database file, so they need no other channel to the service (it picks them up at its next tick).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -8,11 +9,15 @@ use std::time::Duration;
 use crosscom_coordinator::api;
 use crosscom_coordinator::github;
 use crosscom_coordinator::now;
+use crosscom_coordinator::proxy::Trusted;
 use crosscom_coordinator::rollout;
 use crosscom_coordinator::store::Store;
 
 const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
-  serve [--listen ADDRESS] [--no-github]   run the service (default 127.0.0.1:8700; put HTTPS in front)
+  serve [--listen ADDRESS] [--no-github] [--trusted-proxies LIST]
+                                           run the service (default 127.0.0.1:8700; put HTTPS in front). LIST: the
+                                           reverse proxies (addresses or networks, such as 127.0.0.1,::1) whose
+                                           X-Forwarded-For names the caller; none by default
   status                                   the rollout and the member servers
   join-token [--new]                       make the join token (shown once), replacing any
   release VERSION                          roll a release out (the same as one GitHub shows; for when it's pinned or GitHub lags)
@@ -61,15 +66,17 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
         ["serve", rest @ ..] => {
             let mut listen = "127.0.0.1:8700".to_owned();
             let mut github = true;
+            let mut trusted = Trusted::default();
             let mut it = rest.iter();
             while let Some(a) = it.next() {
                 match *a {
                     "--listen" => listen = it.next().ok_or("--listen needs an address")?.to_string(),
                     "--no-github" => github = false,
+                    "--trusted-proxies" => trusted = Trusted::parse(it.next().ok_or("--trusted-proxies needs a list of addresses")?)?,
                     _ => return Err(USAGE.into()),
                 }
             }
-            serve(store, &listen, github)
+            serve(store, &listen, github, trusted)
         }
         ["status"] => {
             print!("{}", status(&store, t)?);
@@ -155,12 +162,17 @@ fn status(store: &Store, now: i64) -> Result<String, String> {
     Ok(out)
 }
 
-fn serve(store: Store, listen: &str, github: bool) -> Result<(), String> {
+fn serve(store: Store, listen: &str, github: bool, trusted: Trusted) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async move {
-        let app = api::App::new(store);
+        let behind = if trusted.is_empty() {
+            String::new()
+        } else {
+            format!(", believing X-Forwarded-For from {trusted}")
+        };
+        let app = api::App::new(store, trusted);
         let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| format!("couldn't listen on {listen}: {e}"))?;
-        eprintln!("Cross-Com coordinator listening on {listen}");
+        eprintln!("Cross-Com coordinator listening on {listen}{behind}");
         let ticker = app.clone();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(TICK);
@@ -196,7 +208,7 @@ fn serve(store: Store, listen: &str, github: bool) -> Result<(), String> {
                 }
             });
         }
-        axum::serve(listener, api::router(app))
+        axum::serve(listener, api::router(app).into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async {
                 let _ = tokio::signal::ctrl_c().await;
             })

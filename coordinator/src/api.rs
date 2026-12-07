@@ -11,13 +11,18 @@
 //!   key: this only says which and when).
 //!
 //! The secret is checked before a body is read, bodies are small, and everything a server says is
-//! checked for shape before it's kept.
+//! checked for shape before it's kept. Who is calling is the connection's address, or behind a
+//! trusted proxy the address it gives (`proxy`): the join limit and the log go by it.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
 
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::extract::Request;
 use axum::extract::State;
 use axum::http::header::AUTHORIZATION;
@@ -30,6 +35,8 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::Value;
 
+use crate::proxy;
+use crate::proxy::Trusted;
 use crate::rollout;
 use crate::rollout::Updater;
 use crate::store::JoinError;
@@ -38,37 +45,63 @@ use crate::store::Store;
 
 /// The biggest body taken: a join or a heartbeat is a few hundred bytes.
 const MAX_BODY: usize = 4096;
-/// Wrong-token joins answered a minute, all together. The token is 256 random bits, so guessing
-/// it can't work; this only keeps junk cheap. A join with the right token is never counted, so
-/// whoever sends junk can't stop a real server from joining.
+/// Wrong-token joins answered a minute from one address. The token is 256 random bits, so
+/// guessing it can't work; this only keeps junk cheap. A join with the right token is never
+/// counted, so whoever sends junk can't stop a real server from joining.
 const JOINS_PER_MINUTE: usize = 10;
+/// Addresses whose wrong-token joins are counted at once; past that, every new one is turned away
+/// until the minute is up (a flood from many addresses can't grow the table without end).
+const JOIN_ADDRESSES: usize = 4096;
 /// A server's heartbeats come this far apart at least (seconds).
 const MIN_GAP: i64 = 5;
 
 pub struct App {
     pub store: Store,
-    joins: Mutex<Vec<i64>>,
+    /// The proxies whose `X-Forwarded-For` is believed.
+    trusted: Trusted,
+    joins: Mutex<HashMap<IpAddr, Vec<i64>>>,
     last_beat: Mutex<HashMap<String, i64>>,
     clock: fn() -> i64,
 }
 
 impl App {
     #[must_use]
-    pub fn new(store: Store) -> Arc<Self> {
-        Self::with_clock(store, crate::now)
+    pub fn new(store: Store, trusted: Trusted) -> Arc<Self> {
+        Self::with_clock(store, trusted, crate::now)
     }
 
     #[must_use]
-    pub fn with_clock(store: Store, clock: fn() -> i64) -> Arc<Self> {
+    pub fn with_clock(store: Store, trusted: Trusted, clock: fn() -> i64) -> Arc<Self> {
         Arc::new(Self {
             store,
+            trusted,
             joins: Mutex::default(),
             last_beat: Mutex::default(),
             clock,
         })
     }
+
+    /// Whether another wrong-token join from `from` is answered (and counts it).
+    fn wrong_token_allowed(&self, from: IpAddr, now: i64) -> bool {
+        let mut joins = self.joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        joins.retain(|_, times| {
+            times.retain(|t| now - t < 60);
+            !times.is_empty()
+        });
+        if !joins.contains_key(&from) && joins.len() >= JOIN_ADDRESSES {
+            return false;
+        }
+        let times = joins.entry(from).or_default();
+        if times.len() >= JOINS_PER_MINUTE {
+            return false;
+        }
+        times.push(now);
+        true
+    }
 }
 
+/// The routes. Serve them with `into_make_service_with_connect_info::<SocketAddr>()`: who is
+/// calling comes from the connection.
 pub fn router(app: Arc<App>) -> Router {
     Router::new().route("/v1/join", post(join)).route("/v1/heartbeat", post(heartbeat)).with_state(app)
 }
@@ -77,6 +110,15 @@ type Reply = (StatusCode, Json<Value>);
 
 fn error(status: StatusCode, why: &str) -> Reply {
     (status, Json(json!({ "error": why })))
+}
+
+/// Who sent `req`: the connection's address, or the client a trusted proxy names.
+fn caller(app: &App, req: &Request) -> Result<IpAddr, Reply> {
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |c| c.0.ip());
+    proxy::client(peer, req.headers(), &app.trusted).ok_or_else(|| {
+        eprintln!("A request through the proxy at {peer} named no client address: refused");
+        error(StatusCode::BAD_REQUEST, "X-Forwarded-For doesn't end in an address")
+    })
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -104,6 +146,10 @@ struct JoinAsk {
 
 async fn join(State(app): State<Arc<App>>, req: Request) -> Reply {
     let now = (app.clock)();
+    let from = match caller(&app, &req) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     let current = bearer(req.headers()).map(str::to_owned);
     let bytes = match body(req.into_body()).await {
         Ok(b) => b,
@@ -113,21 +159,26 @@ async fn join(State(app): State<Arc<App>>, req: Request) -> Reply {
         return error(StatusCode::BAD_REQUEST, "send {\"token\", \"server_id\"}");
     };
     if !app.store.is_join_token(&ask.token) {
-        let mut joins = app.joins.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        joins.retain(|t| now - t < 60);
-        if joins.len() >= JOINS_PER_MINUTE {
+        if !app.wrong_token_allowed(from, now) {
             return error(StatusCode::TOO_MANY_REQUESTS, "too many wrong tokens: try again in a minute");
         }
-        joins.push(now);
+        eprintln!("A join with a wrong token from {from}: refused");
         return error(StatusCode::FORBIDDEN, "that isn't this network's join token");
     }
+    let id = ask.server_id.chars().take(64).collect::<String>().escape_debug().to_string();
     match app.store.join(&ask.token, &ask.server_id, current.as_deref(), now) {
-        Ok(secret) => (StatusCode::OK, Json(json!({ "secret": secret }))),
+        Ok(secret) => {
+            eprintln!("{id} joined from {from}");
+            (StatusCode::OK, Json(json!({ "secret": secret })))
+        }
         Err(JoinError::Token) => error(StatusCode::FORBIDDEN, "that isn't this network's join token"),
-        Err(JoinError::Taken) => error(
-            StatusCode::CONFLICT,
-            "that server id is in use: a server joins again with its own secret, or once the network's admin has reset it (reset-server)",
-        ),
+        Err(JoinError::Taken) => {
+            eprintln!("A join as {id} from {from} without its secret: refused (reset-server lets it in)");
+            error(
+                StatusCode::CONFLICT,
+                "that server id is in use: a server joins again with its own secret, or once the network's admin has reset it (reset-server)",
+            )
+        }
         Err(JoinError::Id) => error(StatusCode::BAD_REQUEST, "a server id is 1-64 letters, digits and hyphens"),
     }
 }
@@ -158,8 +209,15 @@ fn version_ok(v: &str) -> bool {
 
 async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
     let now = (app.clock)();
+    let from = match caller(&app, &req) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
     // Who it is, before any of the body is read.
     let Some(id) = bearer(req.headers()).and_then(|s| app.store.server_for(s)) else {
+        if bearer(req.headers()).is_some() {
+            eprintln!("A heartbeat with a secret no member has, from {from}: refused");
+        }
         return error(StatusCode::UNAUTHORIZED, "not a member: join first");
     };
     {
@@ -219,14 +277,28 @@ mod tests {
     use super::*;
     use crate::rollout::Stage;
 
+    /// Behind a proxy on this machine.
+    const PROXY: &str = "127.0.0.1";
+    /// Where requests come from unless a test says.
+    const SOMEONE: &str = "203.0.113.1";
+
     fn app() -> (Arc<App>, String) {
         let store = Store::memory().unwrap();
         let token = store.new_join_token().unwrap();
-        (App::with_clock(store, || 1_000_000), token)
+        (App::with_clock(store, Trusted::parse(PROXY).unwrap(), || 1_000_000), token)
     }
 
     async fn call(app: &Arc<App>, path: &str, secret: Option<&str>, body: &str) -> (StatusCode, Value) {
-        let mut req = Request::builder().method("POST").uri(path);
+        call_from(app, SOMEONE, None, path, secret, body).await
+    }
+
+    /// A request from `peer`, with `X-Forwarded-For: forwarded` if given.
+    async fn call_from(app: &Arc<App>, peer: &str, forwarded: Option<&str>, path: &str, secret: Option<&str>, body: &str) -> (StatusCode, Value) {
+        let peer = SocketAddr::new(peer.parse().unwrap(), 40000);
+        let mut req = Request::builder().method("POST").uri(path).extension(ConnectInfo(peer));
+        if let Some(f) = forwarded {
+            req = req.header("x-forwarded-for", f);
+        }
         if let Some(s) = secret {
             req = req.header("authorization", format!("Bearer {s}"));
         }
@@ -290,6 +362,37 @@ mod tests {
         );
         let secret = joined(&app, &token, "eu1").await;
         assert!(!secret.is_empty(), "junk from elsewhere doesn't keep a real server out");
+    }
+
+    #[tokio::test]
+    async fn the_join_limit_goes_by_the_address_a_trusted_proxy_gives() {
+        let (app, _) = app();
+        let junk = json!({"token": "x", "server_id": "a"}).to_string();
+        let via = |forwarded: &'static str| {
+            let (app, junk) = (&app, &junk);
+            async move { call_from(app, PROXY, Some(forwarded), "/v1/join", None, junk).await.0 }
+        };
+        for _ in 0..JOINS_PER_MINUTE {
+            assert_eq!(via("198.51.100.7").await, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(via("198.51.100.7").await, StatusCode::TOO_MANY_REQUESTS);
+        // Another client behind the same proxy isn't held up by the first.
+        assert_eq!(via("198.51.100.8").await, StatusCode::FORBIDDEN);
+        // A client that claims its own address in the header, from outside, is itself.
+        for _ in 0..JOINS_PER_MINUTE {
+            assert_eq!(call_from(&app, SOMEONE, Some("198.51.100.9"), "/v1/join", None, &junk).await.0, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            call_from(&app, SOMEONE, Some("198.51.100.10"), "/v1/join", None, &junk).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(via("198.51.100.9").await, StatusCode::FORBIDDEN, "the address it claimed wasn't counted");
+        // A proxy's header that names no address is refused, not taken as the proxy's own.
+        assert_eq!(via("198.51.100.7, unknown").await, StatusCode::BAD_REQUEST);
+        // The minute over, it's answered again.
+        app.joins.lock().unwrap().values_mut().for_each(|t| t.iter_mut().for_each(|t| *t -= 60));
+        assert_eq!(via("198.51.100.7").await, StatusCode::FORBIDDEN);
+        assert!(app.joins.lock().unwrap().len() == 1, "old counts are dropped");
     }
 
     #[tokio::test]
