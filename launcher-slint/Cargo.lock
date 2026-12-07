@@ -806,6 +806,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat81"
+version = "0.1.0"
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1005,6 +1009,7 @@ dependencies = [
 name = "crosscom-launcher-app"
 version = "0.1.0"
 dependencies = [
+ "compat81",
  "crosscom-client-common",
  "crosscom-client-net",
  "crosscom-launcher",

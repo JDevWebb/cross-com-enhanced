@@ -10,6 +10,7 @@ name = "ubiorbitapi_r2_loader"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+compat81 = { path = "../../compat81" }
 crosscom-client-common = { path = "../common" }
 crosscom-client-net = { path = "../net" }
 log = { workspace = true }

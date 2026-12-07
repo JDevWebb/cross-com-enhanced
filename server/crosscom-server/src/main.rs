@@ -145,6 +145,7 @@ fn logger(level: &str) -> Logger {
 }
 
 fn main() -> ExitCode {
+    compat81::keep();
     let (config_path, command) = match parse_args() {
         Ok(args) => args,
         Err(e) => {

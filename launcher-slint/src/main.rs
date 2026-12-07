@@ -12,6 +12,7 @@ mod ui;
 mod update;
 
 fn main() {
+    compat81::keep();
     // The README's screenshots, on made-up data (scripts/launcher-shots.sh).
     let args: Vec<String> = std::env::args().collect();
     if let Some(at) = args.iter().position(|a| a == "--shots") {

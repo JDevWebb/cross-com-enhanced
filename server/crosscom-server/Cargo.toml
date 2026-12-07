@@ -9,6 +9,7 @@ name = "crosscom-server"
 path = "src/main.rs"
 
 [dependencies]
+compat81 = { path = "../../compat81" }
 argon2 = "0.5"
 byteorder = { workspace = true }
 grfs_protocols = { path = "../grfs_protocols" }

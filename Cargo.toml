@@ -4,6 +4,7 @@ members = [
   "client/net",
   "client/orbit",
   "client/uplay",
+  "compat81",
   "identity",
   "launcher",
   "quazal",
