@@ -881,10 +881,10 @@ impl Plan {
             };
             // A pin from an earlier match is stale once someone in this player's session is
             // pinned elsewhere: the games reconnect at the URLs they announce, so the pair must
-            // announce on one node. (A player forced onto a node, for testing, stays there.)
+            // announce on one node, the host's (a host keeps its pin: its mates follow it). (A player forced onto a node, for testing, stays there.)
             let stale = up && !matches!(self.wanted(pid, seen), Some((_, Why::Forced))) && {
                 let pins = lock(&self.pins);
-                self.sessions.mates(pid).iter().filter(|&&m| m != pid).filter_map(|m| pins.get(m)).any(|n| n != pinned)
+                self.sessions.mates(pid).iter().filter(|&&m| m != pid && self.host_of(pid, m) != Some(pid)).filter_map(|m| pins.get(m)).any(|n| n != pinned)
             };
             if up && !stale {
                 return Some(pinned.clone());
@@ -1528,10 +1528,10 @@ mod tests {
         assert_eq!(homed(&plan, Y, "203.0.113.65"), Some(remote("sg1")));
         let key = sessions.create(X, 1, &[(3, 6), (7, 1)]).unwrap();
         sessions.join(Y, key).unwrap();
-        // Asked again for the new lobby, the first goes where the other is; the other stays.
-        assert_eq!(homed(&plan, X, "203.0.113.1"), Some(remote("sg1")), "follows its mate");
-        assert_eq!(homed(&plan, Y, "203.0.113.65"), Some(remote("sg1")));
-        assert_eq!(plan.nodes().get("seoul").unwrap().port_of(X), None, "seoul forgets it");
+        // Asked again for the new lobby, the joiner goes where the host is; the host stays.
+        assert_eq!(homed(&plan, X, "203.0.113.1"), Some(remote("seoul")), "the host keeps its pin");
+        assert_eq!(homed(&plan, Y, "203.0.113.65"), Some(remote("seoul")), "the joiner follows the host");
+        assert_eq!(plan.nodes().get("sg1").unwrap().port_of(Y), None, "sg1 forgets it");
         // Forced for testing: stays, whoever its mates are.
         let (plan, sessions) = chosen(false);
         let f = 0x7e57_0623;
