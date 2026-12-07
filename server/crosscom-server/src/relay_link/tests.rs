@@ -429,6 +429,34 @@ fn settings_are_off_by_default_and_checked() {
     // The key never prints.
     let entry = config(good).unwrap().relay_nodes.nodes[1].clone();
     assert!(!format!("{entry:?}").contains("0a0a"));
+
+    // Whose home each node is.
+    let homes = "[relay_nodes]\nlink = \"0.0.0.0:21049\"\ndefault = \"local\"\n[[relay_nodes.homes]]\naddress = \"203.0.113.0/24\"\nnode = \"seoul\"\n[[relay_nodes.force]]\naccount = \"bot-a\"\nnode = \"seoul\"\n[[relay_nodes.nodes]]\nid = \"seoul\"\naddress = \"198.51.100.20\"\nkey_file = \"sg1.key\"\ncountries = [\"KR\", \"JP\"]\nregistries = [\"apnic\"]\nexcept_countries = [\"AU\"]\n";
+    let s = settings(&config(homes).unwrap()).unwrap().unwrap();
+    assert_eq!(s.choice.wanted(ip("203.0.113.9")).0, NodeId::Remote("seoul".into()));
+    assert_eq!(s.choice.wanted(ip("1.0.1.9")).0, NodeId::Remote("seoul".into()), "China, APNIC's");
+    assert_eq!(s.choice.wanted(ip("1.0.0.1")).0, NodeId::Local, "Australia, excepted");
+    assert_eq!(s.choice.forced(None, || Some("bot-a".into())), Some(NodeId::Remote("seoul".into())));
+    for (from, to, why) in [
+        ("\"JP\"", "\"UK\"", "no such country"),
+        ("\"apnic\"", "\"asia\"", "no such registry"),
+        ("default = \"local\"", "default = \"tokyo\"", "an unknown default"),
+        ("address = \"203.0.113.0/24\"", "address = \"somewhere\"", "a home that isn't an address"),
+        ("account = \"bot-a\"", "account = \"bot-a\"\naddress = \"203.0.113.1\"", "a force by both"),
+    ] {
+        assert!(config(&homes.replace(from, to)).is_err(), "{why}");
+    }
+    // Forced from the environment, as a test rig sets it.
+    let text = format!("database = {:?}\n{homes}", database.to_str().unwrap());
+    let env = |name: &str| (name == "CROSSCOM_RELAY_FORCE").then(|| "bot-b=seoul, 203.0.113.7=local".to_owned());
+    let from_env = toml::from_str::<Config>(&text).unwrap().with_env(env).unwrap();
+    let s = settings(&from_env).unwrap().unwrap();
+    assert_eq!(s.choice.forced(None, || Some("BOT-B".into())), Some(NodeId::Remote("seoul".into())));
+    assert_eq!(s.choice.forced(Some(ip("203.0.113.7")), || None), Some(NodeId::Local));
+    let bad = |name: &str| (name == "CROSSCOM_RELAY_FORCE").then(|| "bot-b".to_owned());
+    assert!(toml::from_str::<Config>(&text).unwrap().with_env(bad).is_err(), "no node");
+    let unknown = |name: &str| (name == "CROSSCOM_RELAY_FORCE").then(|| "bot-b=tokyo".to_owned());
+    assert!(toml::from_str::<Config>(&text).unwrap().with_env(unknown).is_err(), "an unknown node");
 }
 
 /// Waits (at most 10 s) for `done`.
@@ -648,4 +676,52 @@ fn urls_on_a_node_are_pushed_first_and_a_full_node_falls_back_to_local() {
     // The node has one port left; c and d need two.
     let url = rig.plan.url(c, d, ip("203.0.113.4"), ip("203.0.113.4"), &template).unwrap();
     assert_eq!(url.node, NodeId::Local);
+}
+
+/// The node choice end to end: a player forced onto the node is told its relay URL there by the
+/// address echo (and the node is told first); one with no home on a node is told the server's
+/// own; when the two meet, in a session the first hosts, both are carried by the host's node,
+/// and the conflict is counted for the connection records.
+#[test]
+fn the_echo_homes_a_player_on_its_node_and_a_conflicting_pair_goes_to_the_hosts() {
+    let rig = Rig::new(2, true);
+    let (host, member) = (0x7e57_0c01, 0x7e57_0c02);
+    let (host_at, member_at) = ("203.0.113.31", "203.0.113.32");
+    let force = [crate::config::RelayForce {
+        account: None,
+        address: Some(host_at.into()),
+        node: "t5".into(),
+    }];
+    let rules = [crate::relay::choice::NodeRules {
+        id: "t5",
+        countries: &[],
+        registries: &[],
+        except_countries: &[],
+    }];
+    rig.plan.set_choice(Choice::from_settings(&rules, None, &[], &force, |_| true).unwrap());
+    let template = |at: &str, pid: u32| -> StationURL { format!("udp:/address={at};port=3074;PID={pid};RVCID=5").parse().unwrap() };
+    for (pid, at) in [(host, host_at), (member, member_at)] {
+        rig.sessions
+            .set_urls(pid, format!("prudp:/address={at};port=3074").parse().unwrap(), vec![template(at, pid)]);
+    }
+    // Their join failed: the relay carries them, from the echo on.
+    rig.plan.needs(&logger(), host, member, "couldn't keep a join");
+    rig.link.as_ref().unwrap().lose(usize::MAX);
+    let echoed = rig.plan.echo(SocketAddr::new(ip(host_at), 3074)).unwrap();
+    assert!(rig.core().pending("t5") >= 1, "the node told before the echo is answered");
+    rig.link.as_ref().unwrap().lose(0);
+    assert_eq!(echoed, SocketAddr::from((Ipv4Addr::LOCALHOST, rig.numbers[0])), "its port on the node");
+    assert_eq!(rig.plan.echo(SocketAddr::new(ip(host_at), 3074)), Some(echoed), "the same each time it asks");
+    let local = rig.plan.echo(SocketAddr::new(ip(member_at), 3074)).unwrap();
+    assert_ne!(local.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST), "the server's own relay");
+    rig.acked();
+    // They meet in the host's lobby: the member's URL for the host is on the host's node too.
+    let key = rig.sessions.create(host, 1, &[(3, 6), (7, 1)]).unwrap();
+    rig.sessions.join(member, key).unwrap();
+    assert!(!rig.plan.conflicted(host, member));
+    let url = rig.plan.url(member, host, ip(host_at), ip(host_at), &template(member_at, member)).unwrap();
+    assert_eq!(url.node, NodeId::Remote("t5".into()));
+    assert_eq!((url.url.address.as_str(), url.url.port), ("127.0.0.1", rig.numbers[1]));
+    assert!(rig.plan.conflicted(host, member), "counted for the records");
+    rig.acked();
 }

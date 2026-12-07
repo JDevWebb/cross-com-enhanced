@@ -1012,6 +1012,28 @@ impl Sessions {
         }
     }
 
+    /// Everyone in a session with `pid` (its host and members, and players who chose it or are
+    /// invited to it), when `pid` is one of them: whom it's about to play with, so the relay keeps
+    /// them on one node (see `relay::plan`).
+    pub fn mates(&self, pid: u32) -> Vec<u32> {
+        let inner = self.lock();
+        let mut mates: Vec<u32> = Vec::new();
+        for s in inner.sessions.values() {
+            let everyone = || {
+                std::iter::once(s.host)
+                    .chain(s.participants.iter().copied())
+                    .chain(s.wanting.iter().copied())
+                    .chain(s.invited.iter().map(|i| i.pid))
+            };
+            if everyone().any(|p| p == pid) {
+                mates.extend(everyone().filter(|&p| p != pid));
+            }
+        }
+        mates.sort_unstable();
+        mates.dedup();
+        mates
+    }
+
     /// Whether `pid` hosts a session a search may offer: anyone may be on their way into it.
     pub fn hosts_public(&self, pid: u32) -> bool {
         self.lock().sessions.values().any(|s| s.host == pid && s.matches(&[]))
@@ -1059,6 +1081,21 @@ mod tests {
         sessions.join(11, key).unwrap();
         assert_eq!(sessions.standing(11), format!("{}:joined/2", key.1));
         assert_eq!(sessions.standing(12), "none");
+    }
+
+    #[test]
+    fn a_players_mates_are_everyone_in_its_sessions() {
+        let sessions = Sessions::default();
+        assert!(sessions.mates(10).is_empty());
+        let key = sessions.create(10, 1, &[(3, 6), (7, 1)]).unwrap();
+        sessions.add(key, &[11], &[]).unwrap();
+        sessions.invite(key, 10, 12);
+        let other = sessions.create(20, 1, &[(3, 6), (7, 1)]).unwrap();
+        sessions.join(11, other).unwrap();
+        assert_eq!(sessions.mates(10), vec![11, 12]);
+        assert_eq!(sessions.mates(11), vec![10, 12, 20], "both of its sessions'");
+        assert_eq!(sessions.mates(12), vec![10, 11], "invited");
+        assert!(sessions.mates(13).is_empty());
     }
 
     #[test]

@@ -27,8 +27,15 @@
 //! - What the server tells nodes is queued per node as link ops ([`Remote::take_ops`]), and
 //!   handed at once to the push hook when there is one ([`set_push`]), before the caller goes on.
 //! - Players are relayed after a failed join only while there is a relay (as before).
+//! - A player's home (the node the echo pins it to) is chosen by `choice` from its address, then
+//!   kept down by the safety valve ([`valve`]) to the node of a friend, squadmate or session mate
+//!   pinned elsewhere, and kept as long as that node is up, however often its game asks: a game
+//!   announces the URL it was told, and a friend coming online mustn't move it. A player forced
+//!   onto a node (testing) skips the valve and `relay_all`, but not the rule that a player who
+//!   can't use a remote node stays on `local`, which `pair` keeps too.
+//! - A pair neither of whom is pinned meets on the node both would be homed on, else `local`.
 
-// Some of the remote side is reached only by tests until players are homed on nodes by region.
+// Some of the remote side is reached only by tests and the link server.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -47,6 +54,8 @@ use slog::info;
 use slog::warn;
 use slog::Logger;
 
+use super::choice::Choice;
+use super::choice::Why;
 use super::echo_player;
 use super::relayed_network;
 use super::state::Owner;
@@ -501,6 +510,8 @@ impl Nodes {
 }
 
 type Push = Box<dyn Fn(&str, Vec<Op>) + Send + Sync>;
+/// A lookup by a player's pid.
+type ByPid<T> = Box<dyn Fn(u32) -> T + Send + Sync>;
 
 /// The relays and who's on which.
 pub struct Plan {
@@ -518,10 +529,19 @@ pub struct Plan {
     failed: Mutex<HashMap<u32, Instant>>,
     /// Pairs whose pins conflicted, told once each.
     conflicts: Mutex<HashSet<(u32, u32)>>,
+    /// The node each pair neither of whom is pinned meets on, by the pair with the lower pid
+    /// first.
+    unpinned: Mutex<HashMap<(u32, u32), NodeId>>,
     /// The relay each pair's games last reached each other through, and when (for the
     /// connection records), by the pair with the lower pid first.
     carriers: Mutex<HashMap<(u32, u32), (NodeId, Instant)>>,
     push: OnceLock<Push>,
+    /// Which node is whose home (none: everyone's is `local`).
+    choice: OnceLock<Choice>,
+    /// A player's friends and squadmates (besides its session mates), for the valve.
+    related: OnceLock<ByPid<Vec<u32>>>,
+    /// A player's account name, for players forced onto a node by name.
+    names: OnceLock<ByPid<Option<String>>>,
     logger: Logger,
 }
 
@@ -563,8 +583,12 @@ impl Plan {
             pins: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             conflicts: Mutex::new(HashSet::new()),
+            unpinned: Mutex::new(HashMap::new()),
             carriers: Mutex::new(HashMap::new()),
             push: OnceLock::new(),
+            choice: OnceLock::new(),
+            related: OnceLock::new(),
+            names: OnceLock::new(),
             logger,
         }
     }
@@ -583,6 +607,32 @@ impl Plan {
     /// it's called with none of the plan's locks held. Once only.
     pub fn set_push(&self, push: impl Fn(&str, Vec<Op>) + Send + Sync + 'static) {
         let _ = self.push.set(Box::new(push));
+    }
+
+    /// Sets which node is whose home. Once only.
+    pub fn set_choice(&self, choice: Choice) {
+        let _ = self.choice.set(choice);
+    }
+
+    /// Sets where a player's friends and squadmates are looked up (for the safety valve). Once
+    /// only.
+    pub fn set_related(&self, related: impl Fn(u32) -> Vec<u32> + Send + Sync + 'static) {
+        let _ = self.related.set(Box::new(related));
+    }
+
+    /// Sets where a player's account name is looked up (for players forced by name). Once only.
+    pub fn set_names(&self, names: impl Fn(u32) -> Option<String> + Send + Sync + 'static) {
+        let _ = self.names.set(Box::new(names));
+    }
+
+    /// The node `pid`, seen at `seen`, would be homed on by its address or by force, before the
+    /// valve and the nodes' health; none without a choice.
+    fn wanted(&self, pid: u32, seen: IpAddr) -> Option<(NodeId, Why)> {
+        let choice = self.choice.get()?;
+        if let Some(node) = choice.forced(Some(seen), || self.names.get().and_then(|names| names(pid))) {
+            return Some((node, Why::Forced));
+        }
+        Some(choice.wanted(seen))
     }
 
     /// Hands every node's queued ops to the push hook now.
@@ -628,10 +678,41 @@ impl Plan {
             pin: pin_b.as_ref(),
             local_only: Self::local_only(b, b_seen),
         };
-        let pairing = pair_node(pa, pb, || self.sessions.host_between(a, b), &NodeId::Local);
+        // Neither pinned: the node both would be homed on, else `local`; the same for the pair
+        // while that node is up, so a node filling between the two directions doesn't split it.
+        let key = (a.min(b), a.max(b));
+        let free = pa.pin.is_none() && pb.pin.is_none() && !pa.local_only && !pb.local_only;
+        if free {
+            let kept = lock(&self.unpinned).get(&key).cloned();
+            if let Some(kept) = kept {
+                let up = match &kept {
+                    NodeId::Local => self.local.is_some(),
+                    NodeId::Remote(id) => self.nodes().is_up(id, now),
+                };
+                if up {
+                    return Some(kept);
+                }
+            }
+        }
+        let unpinned = if free {
+            let wanted = |pid: u32, seen: Option<IpAddr>| seen.and_then(|ip| self.wanted(pid, ip)).map(|(node, _)| node);
+            match (wanted(a, a_seen), wanted(b, b_seen)) {
+                (Some(x), Some(y)) if x == y => x,
+                _ => NodeId::Local,
+            }
+        } else {
+            NodeId::Local
+        };
+        let pairing = pair_node(pa, pb, || self.sessions.host_between(a, b), &unpinned);
         let node = self.nodes().settle(&pairing.node, pairing.strict, self.local.is_some(), &[a, b], now);
+        if let (true, Some(node)) = (free, &node) {
+            let mut kept = lock(&self.unpinned);
+            if kept.len() >= MAX_CARRIERS {
+                kept.clear();
+            }
+            kept.insert(key, node.clone());
+        }
         if let Some((x, y)) = &pairing.conflict {
-            let key = (a.min(b), a.max(b));
             if lock(&self.conflicts).insert(key) {
                 let carried = node.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
                 info!(self.logger, "relay_conflict {:#x} {:#x} {x} {y}: carried by {carried}", key.0, key.1);
@@ -749,24 +830,71 @@ impl Plan {
         }
     }
 
-    /// The node a player whose game is told its relay URL by the echo is pinned to: `local`
-    /// unless the server would put it on `wanted` (see [`valve`] for `related`).
-    fn home(&self, pid: u32, seen: IpAddr, wanted: Option<&NodeId>, related: &[u32]) -> Option<NodeId> {
+    /// Whether the pins of `a` and `b` conflicted (see [`pair_node`]) since both signed in.
+    pub fn conflicted(&self, a: u32, b: u32) -> bool {
+        lock(&self.conflicts).contains(&(a.min(b), a.max(b)))
+    }
+
+    /// The node a player whose game is told its relay URL by the echo is pinned to (see the
+    /// module's notes): the node it's pinned to already while that's up; else its home by
+    /// `choice` (forced, or by its address and then the [`valve`]); `local` for a player who
+    /// can't use a remote node, and with `relay_all` for all but those forced.
+    fn home(&self, pid: u32, seen: IpAddr) -> Option<NodeId> {
         if self.no_remotes() {
             return self.local.is_some().then_some(NodeId::Local);
         }
-        let local_only = self.all || Self::local_only(pid, Some(seen));
-        let node = match wanted {
-            Some(wanted) if !local_only => {
+        let now = Instant::now();
+        let has_local = self.local.is_some();
+        if Self::local_only(pid, Some(seen)) {
+            return self.nodes().settle(&NodeId::Local, true, has_local, &[pid], now);
+        }
+        let pinned = lock(&self.pins).get(&pid).cloned();
+        if let Some(pinned) = &pinned {
+            let up = match pinned {
+                NodeId::Local => has_local,
+                NodeId::Remote(id) => self.nodes().is_up(id, now),
+            };
+            if up {
+                return Some(pinned.clone());
+            }
+        }
+        let (node, strict, why) = match self.wanted(pid, seen) {
+            Some((node, Why::Forced)) => (node, false, Why::Forced.to_string()),
+            Some((_, why)) if self.all => (NodeId::Local, true, format!("{why}, but relay_all")),
+            Some((wanted, why)) => {
+                let mut related = self.sessions.mates(pid);
+                if let Some(friends) = self.related.get() {
+                    related.extend(friends(pid));
+                }
                 let pins: Vec<NodeId> = {
                     let pins = lock(&self.pins);
-                    related.iter().filter_map(|p| pins.get(p).cloned()).collect()
+                    related.iter().filter(|&&p| p != pid).filter_map(|p| pins.get(p).cloned()).collect()
                 };
-                valve(wanted, self.all, &pins)
+                let node = valve(&wanted, false, &pins);
+                let why = if node == wanted {
+                    why.to_string()
+                } else {
+                    format!("{why}, but a friend, squadmate or session mate is on {node}")
+                };
+                (node, false, why)
             }
-            _ => NodeId::Local,
+            None => (NodeId::Local, self.all, "no choice".to_owned()),
         };
-        self.nodes().settle(&node, local_only, self.local.is_some(), &[pid], Instant::now())
+        let settled = self.nodes().settle(&node, strict, has_local, &[pid], now);
+        if let Some(home) = &settled {
+            if *home == node {
+                info!(self.logger, "{pid:#x}'s relay home: {home} ({why})");
+            } else {
+                info!(self.logger, "{pid:#x}'s relay home: {home} ({why}, but {node} is down or full)");
+            }
+            // Moved off a node that's down: the node forgets it, when it's back.
+            if let Some(NodeId::Remote(old)) = pinned.as_ref().filter(|old| *old != home) {
+                if let Some(remote) = self.nodes().get_mut(old) {
+                    remote.gone(pid);
+                }
+            }
+        }
+        settled
     }
 
     /// What the address echo tells a game asking from `client`: its relay URL's address, for the
@@ -793,7 +921,7 @@ impl Plan {
         if !(self.all || failed || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
             return None;
         }
-        let node = self.home(pid, seen, None, &[])?;
+        let node = self.home(pid, seen)?;
         let at = match &node {
             NodeId::Local => self.local.as_ref()?.own(pid, seen, client),
             NodeId::Remote(id) => {
@@ -823,6 +951,7 @@ impl Plan {
             return;
         }
         lock(&self.conflicts).retain(|&(a, b)| a != pid && b != pid);
+        lock(&self.unpinned).retain(|&(a, b), _| a != pid && b != pid);
         self.nodes().gone(pid);
         self.flush();
     }
@@ -870,6 +999,7 @@ pub(super) fn local() -> Option<&'static Arc<Relay>> {
 mod tests {
     use std::net::UdpSocket;
 
+    use super::super::choice::NodeRules;
     use super::*;
 
     fn ip(s: &str) -> IpAddr {
@@ -1262,5 +1392,142 @@ mod tests {
         assert_eq!(kept, vec![url.to_string()], "kept as registered");
         let given: Vec<String> = sessions.urls_seen_from(PID, ip("198.51.100.9")).iter().map(ToString::to_string).collect();
         assert_eq!(given, vec![url.to_string()], "first, as its game announces it");
+    }
+
+    /// A choice for the tests: homes by address only (TEST-NET addresses are in no country), and
+    /// players forced by address and by account.
+    fn test_choice(ids: &[&str], homes: &[(&str, &str)], force: &[(Option<&str>, Option<&str>, &str)]) -> Choice {
+        let none: Vec<String> = Vec::new();
+        let rules: Vec<NodeRules<'_>> = ids
+            .iter()
+            .map(|id| NodeRules {
+                id,
+                countries: &none,
+                registries: &none,
+                except_countries: &none,
+            })
+            .collect();
+        let homes: Vec<crate::config::RelayHome> = homes
+            .iter()
+            .map(|(address, node)| crate::config::RelayHome {
+                address: (*address).into(),
+                node: (*node).into(),
+            })
+            .collect();
+        let force: Vec<crate::config::RelayForce> = force
+            .iter()
+            .map(|(account, address, node)| crate::config::RelayForce {
+                account: account.map(Into::into),
+                address: address.map(Into::into),
+                node: (*node).into(),
+            })
+            .collect();
+        Choice::from_settings(&rules, None, &homes, &force, |_| true).unwrap()
+    }
+
+    /// A plan with the server's own relay and nodes seoul and sg1 up, homing 203.0.113.0/26 on
+    /// seoul and 203.0.113.64/26 on sg1, and forcing 198.51.100.77 and account "bot-sg" onto sg1.
+    fn chosen(all: bool) -> (Plan, Arc<Sessions>) {
+        let sessions = Arc::new(Sessions::default());
+        let plan = Plan::new(Some(local_relay(&sessions)), Arc::clone(&sessions), all, logger());
+        let now = Instant::now();
+        node(&mut plan.nodes(), "seoul", 30000..=30003, now);
+        plan.nodes().register("sg1", ip("192.0.2.50"), (30000..=30003).collect());
+        plan.nodes().heard("sg1", now);
+        plan.set_choice(test_choice(
+            &["seoul", "sg1"],
+            &[("203.0.113.0/26", "seoul"), ("203.0.113.64/26", "sg1")],
+            &[(None, Some("198.51.100.77"), "sg1"), (Some("bot-sg"), None, "sg1")],
+        ));
+        (plan, sessions)
+    }
+
+    /// `pid`'s home, pinned as the echo pins it.
+    fn homed(plan: &Plan, pid: u32, seen: &str) -> Option<NodeId> {
+        let home = plan.home(pid, ip(seen));
+        if let Some(home) = &home {
+            plan.pin(pid, home.clone());
+        }
+        home
+    }
+
+    #[test]
+    fn a_players_home_is_by_its_address_kept_with_its_friends_and_kept_while_up() {
+        const A: u32 = 0x7e57_0601;
+        const B: u32 = 0x7e57_0602;
+        const C: u32 = 0x7e57_0603;
+        const D: u32 = 0x7e57_0604;
+        const E: u32 = 0x7e57_0605;
+        let (plan, sessions) = chosen(false);
+        plan.set_related(|pid| if pid == B { vec![A] } else { Vec::new() });
+        plan.set_names(|pid| (pid == E).then(|| "Bot-SG".to_owned()));
+        assert_eq!(homed(&plan, A, "203.0.113.1"), Some(remote("seoul")), "its address's home");
+        assert_eq!(homed(&plan, B, "203.0.113.65"), Some(remote("seoul")), "with its friend, not on sg1");
+        // A session mate counts as a friend does.
+        let key = sessions.create(A, 1, &[(3, 6), (7, 1)]).unwrap();
+        sessions.join(C, key).unwrap();
+        assert_eq!(plan.home(C, ip("203.0.113.66")), Some(remote("seoul")));
+        assert_eq!(homed(&plan, D, "203.0.113.200"), Some(NodeId::Local), "nobody's home: the default");
+        assert_eq!(homed(&plan, D, "198.51.100.77"), Some(NodeId::Local), "kept, as its game announces it");
+        // Forced, past the valve: by address, and by account name.
+        assert_eq!(plan.home(0x7e57_0606, ip("198.51.100.77")), Some(remote("sg1")));
+        assert_eq!(plan.home(E, ip("203.0.113.5")), Some(remote("sg1")));
+        // A player who can't use a remote node, forced or not.
+        assert_eq!(plan.home(0x7e57_0607, ip("192.168.1.7")), Some(NodeId::Local));
+        // Seoul goes down: A's home moves (to the next node up), and seoul forgets it.
+        let _ = plan.nodes().get_mut("seoul").unwrap().own(A, ip("203.0.113.1"));
+        let _ = plan.nodes().get_mut("seoul").unwrap().take_ops();
+        plan.nodes().get_mut("seoul").unwrap().heard = Instant::now().checked_sub(HEALTHY_FOR);
+        assert_eq!(homed(&plan, A, "203.0.113.1"), Some(remote("sg1")));
+        assert_eq!(plan.nodes().get("seoul").unwrap().port_of(A), None);
+        assert!(plan.nodes().get_mut("seoul").unwrap().take_ops().contains(&Op::Gone { pid: A }));
+    }
+
+    #[test]
+    fn with_relay_all_only_forced_players_leave_local() {
+        let (plan, _) = chosen(true);
+        assert_eq!(plan.home(0x7e57_0611, ip("203.0.113.1")), Some(NodeId::Local));
+        assert_eq!(plan.home(0x7e57_0612, ip("198.51.100.77")), Some(remote("sg1")), "forced");
+    }
+
+    #[test]
+    fn an_unpinned_pair_meets_where_both_are_homed_and_a_conflict_goes_to_the_host() {
+        const A: u32 = 0x7e57_0621;
+        const B: u32 = 0x7e57_0622;
+        const C: u32 = 0x7e57_0623;
+        let (plan, sessions) = chosen(false);
+        let now = Instant::now();
+        let seen = |s: &str| Some(ip(s));
+        // Neither pinned: the node both are homed on, else local.
+        assert_eq!(plan.pair(A, seen("203.0.113.1"), B, seen("203.0.113.2"), now), Some(remote("seoul")));
+        assert_eq!(plan.pair(A, seen("203.0.113.1"), C, seen("203.0.113.65"), now), Some(NodeId::Local));
+        assert_eq!(plan.pair(A, seen("203.0.113.1"), C, seen("192.168.1.3"), now), Some(NodeId::Local), "a LAN player");
+        assert!(!plan.conflicted(A, C));
+        // Seoul fills after A's port there is given: B's way to A is still through Seoul.
+        {
+            let mut nodes = plan.nodes();
+            let seoul = nodes.get_mut("seoul").unwrap();
+            assert!(seoul.introduce(A, B, ip("203.0.113.2")).is_some());
+            for owner in 0x7e57_0631..=0x7e57_0633 {
+                assert!(seoul.introduce(owner, A, ip("203.0.113.1")).is_some());
+            }
+            assert_eq!(seoul.room(), 0);
+        }
+        assert_eq!(plan.pair(B, seen("203.0.113.2"), A, seen("203.0.113.1"), now), Some(remote("seoul")), "kept for the pair");
+        assert_eq!(
+            plan.pair(B, seen("203.0.113.2"), 0x7e57_0634, seen("203.0.113.3"), now),
+            Some(remote("sg1")),
+            "a new pair: full"
+        );
+        // Pinned to different nodes: the host's, counted as a conflict.
+        plan.pin(A, remote("seoul"));
+        plan.pin(C, remote("sg1"));
+        let key = sessions.create(C, 1, &[(3, 6), (7, 1)]).unwrap();
+        sessions.join(A, key).unwrap();
+        assert_eq!(plan.pair(A, seen("203.0.113.1"), C, seen("203.0.113.65"), now), Some(remote("sg1")));
+        assert!(plan.conflicted(A, C) && plan.conflicted(C, A));
+        assert!(!plan.conflicted(A, B));
+        plan.gone(C);
+        assert!(!plan.conflicted(A, C), "forgotten as either signs out");
     }
 }
