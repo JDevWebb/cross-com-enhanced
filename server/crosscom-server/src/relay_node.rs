@@ -23,6 +23,14 @@
 //!   comes as a `Snapshot`, and its gens start again.
 //! - **Limits:** each port, and the node as a whole, forward only so many packets and bytes a
 //!   second (`[relay_role]`), lower than a full server's by default: a node shares its machine.
+//! - **Busy or not:** a port is in use while a match goes through it ([`IN_USE_FOR`] since its
+//!   last forwarded packet), and a player is relayed while its port forwarded within
+//!   [`RELAYED_FOR`]. The node reports both to the network's coordinator (`federation.rs`), which
+//!   never has it update while a port is in use, and answers `GET /api/info` with them and its
+//!   release on a loopback address (`relay_role.info_address`), for the root updater.
+//! - **Link protocol:** the node and MM link while the link protocols they speak meet
+//!   (`link.rs`); with none in common, both log why, and MM keeps the node's players on its own
+//!   relay.
 
 // The same file as the server's own relay's `relay::state`, compiled again here, as that module
 // is private to `relay`; the half of it only a full server uses (ports it gives out itself,
@@ -90,6 +98,12 @@ const MAX_PACKET: usize = 65_507;
 const PORT_STACK: usize = 256 * 1024;
 /// The node's epoch file, beside the key.
 const EPOCH_FILE: &str = "relay-link.epoch";
+/// A port is in use this long after a packet of a match went through it.
+pub const IN_USE_FOR: Duration = Duration::from_secs(120);
+/// A player is relayed this long after its port last forwarded.
+pub const RELAYED_FOR: Duration = Duration::from_secs(60);
+/// How long a request to `/api/info` may take to come in.
+const INFO_WAIT: Duration = Duration::from_secs(2);
 
 /// What a relay node runs with, from the settings (see `Config::relay_role`).
 pub struct Settings {
@@ -105,6 +119,11 @@ pub struct Settings {
     pub ports: Vec<u16>,
     pub limits: Limits,
     pub nearby: bool,
+    /// The link protocols spoken, oldest and newest: this build's (`link::OLDEST_PROTOCOL` to
+    /// `link::PROTOCOL`), or another release's in tests.
+    pub protocols: (u16, u16),
+    /// Where `/api/info` is answered (loopback only), if anywhere.
+    pub info: Option<SocketAddr>,
 }
 
 #[cfg(test)]
@@ -129,6 +148,8 @@ impl Settings {
                 node_bytes: 2_500_000,
             },
             nearby: false,
+            protocols: (link::OLDEST_PROTOCOL, link::PROTOCOL),
+            info: None,
         }
     }
 }
@@ -202,6 +223,17 @@ pub fn settings(config: &Config) -> Result<Settings, String> {
     if limits.node_packets == 0 || limits.node_bytes == 0 {
         return Err("relay_role.node_packets_per_second and node_bytes_per_second are above 0".into());
     }
+    let info = match role.info_address.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+        None => None,
+        Some(address) => {
+            let how = "relay_role.info_address is an address and port on this machine's loopback, such as 127.0.0.1:8091";
+            let address: SocketAddr = address.parse().map_err(|_| how)?;
+            if !address.ip().is_loopback() || address.port() == 0 {
+                return Err(how.into());
+            }
+            Some(address)
+        }
+    };
     let dir = config.data_dir();
     let key_file = dir.join(&role.key_file);
     let key = read_key(&key_file)?;
@@ -218,6 +250,8 @@ pub fn settings(config: &Config) -> Result<Settings, String> {
         ports,
         limits,
         nearby: role.nearby,
+        protocols: (link::OLDEST_PROTOCOL, link::PROTOCOL),
+        info,
     })
 }
 
@@ -257,6 +291,15 @@ pub(crate) fn boot_epoch(path: &Path) -> Result<u64, String> {
         .and_then(|()| std::fs::rename(&temporary, path))
         .map_err(|e| format!("couldn't keep the relay link's epoch in {}: {e}", path.display()))?;
     Ok(epoch)
+}
+
+/// Link protocols `oldest` to `newest`, for the log: `2` or `2-3`.
+pub(crate) fn span(oldest: u16, newest: u16) -> String {
+    if oldest == newest {
+        oldest.to_string()
+    } else {
+        format!("{oldest}-{newest}")
+    }
 }
 
 /// So many packets and bytes a second.
@@ -688,6 +731,22 @@ impl Node {
         None
     }
 
+    /// The ports a match goes through (forwarded within [`IN_USE_FOR`]), and the players relayed
+    /// (their ports forwarded within [`RELAYED_FOR`]).
+    pub fn load(&self, now: Instant) -> (u32, u32) {
+        let within = |port: &Port, window: Duration| port.traffic_at.is_some_and(|at| now.saturating_duration_since(at) < window);
+        let count = |window: Duration| {
+            let n = self
+                .info
+                .iter()
+                .zip(&self.state.owners)
+                .filter(|(port, owner)| owner.is_some() && within(port, window))
+                .count();
+            u32::try_from(n).unwrap_or(u32::MAX)
+        };
+        (count(IN_USE_FOR), count(RELAYED_FOR))
+    }
+
     /// The activity report: each port given out, or that dropped packets, since the last one.
     pub fn activity(&mut self, now: Instant, link_rejects: u64) -> Vec<Op> {
         let mut ports = Vec::new();
@@ -727,6 +786,8 @@ struct LinkEnd {
     hello_at: Option<Instant>,
     activity_at: Instant,
     rejects: u64,
+    /// The protocols MM last said it speaks, when none is one this node speaks (said once).
+    refused: Option<(u16, u16)>,
 }
 
 struct Shared {
@@ -738,6 +799,9 @@ struct Shared {
     stop: AtomicBool,
     hello: Op,
     logger: Logger,
+    node_id: String,
+    /// The newest link protocol the node speaks.
+    protocol: u16,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -856,10 +920,27 @@ impl Shared {
             match end.link.receive(datagram) {
                 Ok(received) => {
                     if end.heard.is_none() {
-                        info!(self.logger, "Linked to MM");
+                        let agreed = end.link.agreed().unwrap_or(link::PROTOCOL);
+                        info!(self.logger, "Linked to MM (relay link protocol {agreed})");
                     }
                     end.heard = Some(now);
+                    end.refused = None;
                     received
+                }
+                Err(link::Reject::Protocol { oldest, newest }) => {
+                    end.rejects += 1;
+                    if end.refused != Some((oldest, newest)) {
+                        end.refused = Some((oldest, newest));
+                        let ours = end.link.protocols();
+                        warn!(
+                            self.logger,
+                            "MM speaks relay link protocol {} and this node (release {}) speaks {}: they can't link, and MM carries this node's players on its own relay. Update the older of the two",
+                            span(oldest, newest),
+                            crate::clients::RELEASE,
+                            span(ours.0, ours.1)
+                        );
+                    }
+                    return;
                 }
                 Err(why) => {
                     end.rejects += 1;
@@ -922,6 +1003,84 @@ impl Running {
             let _ = thread.join();
         }
     }
+
+    /// What's needed to say how the node is, from other threads.
+    #[must_use]
+    pub fn handle(&self) -> Handle {
+        Handle(Arc::clone(&self.shared))
+    }
+}
+
+/// A running node, to ask how it is.
+#[derive(Clone)]
+pub struct Handle(Arc<Shared>);
+
+impl Handle {
+    /// What the node's heartbeat to the coordinator says of it.
+    #[must_use]
+    pub fn load(&self) -> crate::federation::Load {
+        let (ports, players) = lock(&self.0.node).load(Instant::now());
+        crate::federation::Load {
+            role: Some("relay"),
+            players,
+            relay_ports_in_use: ports,
+            protocol: Some(self.0.protocol),
+            relay_nodes: Vec::new(),
+        }
+    }
+
+    /// Linked to MM, and on which link protocol.
+    #[must_use]
+    pub fn linked(&self) -> Option<u16> {
+        let end = lock(&self.0.link);
+        end.heard.and(end.link.agreed())
+    }
+
+    /// `/api/info`'s answer: the release first (the root updater reads the first `version`).
+    #[must_use]
+    pub fn info(&self) -> String {
+        let load = self.load();
+        let linked = self.linked();
+        format!(
+            r#"{{"version":"{}","role":"relay","node":"{}","linked":{},"link_protocol":{},"relay_ports_in_use":{},"players_relayed":{}}}"#,
+            crate::clients::RELEASE,
+            self.0.node_id,
+            linked.is_some(),
+            linked.map_or("null".to_owned(), |p| p.to_string()),
+            load.relay_ports_in_use,
+            load.players
+        )
+    }
+}
+
+/// Answers `GET /api/info` on `listener` (on loopback) for good, one request at a time.
+pub fn serve_info(listener: &std::net::TcpListener, node: &Handle) {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        let _ = stream.set_read_timeout(Some(INFO_WAIT));
+        let _ = stream.set_write_timeout(Some(INFO_WAIT));
+        let mut request = [0u8; 1024];
+        let mut got = 0;
+        // The request line is all that matters.
+        while got < request.len() && !request[..got].contains(&b'\n') {
+            match stream.read(&mut request[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        let (status, body) = if request[..got].starts_with(b"GET /api/info ") || request[..got].starts_with(b"GET /api/info?") {
+            ("200 OK", node.info())
+        } else {
+            ("404 Not Found", r#"{"error":"only /api/info"}"#.to_owned())
+        };
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
 }
 
 /// Serves `sockets` (one per port of `settings.ports`, in order) and the link on `link_socket`.
@@ -949,17 +1108,20 @@ pub fn start(logger: &Logger, settings: &Settings, sockets: Vec<UdpSocket>, link
     let shared = Arc::new(Shared {
         node: Mutex::new(Node::new(settings.ports.clone(), settings.public_ip, settings.limits, settings.nearby)),
         link: Mutex::new(LinkEnd {
-            link: Link::new(key, &settings.node_id, Side::Node, epoch),
+            link: Link::new(key, &settings.node_id, Side::Node, epoch).with_protocols(settings.protocols.0, settings.protocols.1),
             heard: None,
             hello_at: None,
             activity_at: Instant::now() + ACTIVITY_EVERY,
             rejects: 0,
+            refused: None,
         }),
         link_socket,
         sockets,
         stop: AtomicBool::new(false),
         hello,
         logger: logger.new(slog::o!("service" => "relay node")),
+        node_id: settings.node_id.clone(),
+        protocol: settings.protocols.1,
     });
     let mut threads = Vec::new();
     for (i, port) in settings.ports.iter().enumerate().take(shared.sockets.len()) {
@@ -1041,13 +1203,13 @@ pub fn serve(config: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // HOOK (coordinator heartbeat, later): a relay node reports to the network's coordinator as a
-    // full server does (`federation::run`), with the players it relayed in the last minute as its
-    // player count, so a rollout waits for an idle node. Not started yet: the coordinator doesn't
-    // know the relay role.
-    if config.coordinator.is_some() {
-        warn!(logger, "A relay node doesn't report to the coordinator yet: coordinator is ignored");
-    }
+    let info = match settings.info.map(std::net::TcpListener::bind).transpose() {
+        Ok(info) => info,
+        Err(e) => {
+            slog::error!(logger, "relay_role.info_address couldn't be opened: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let running = match start(&logger, &settings, sockets, link_socket, epoch) {
         Ok(running) => running,
         Err(e) => {
@@ -1055,6 +1217,24 @@ pub fn serve(config: &Config) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let (Some(listener), Some(address)) = (info, settings.info) {
+        let node = running.handle();
+        std::thread::spawn(move || serve_info(&listener, &node));
+        info!(logger, "Release and load at http://{address}/api/info");
+    }
+    // A member of a network: reports how busy it is, so it's never updated under a match.
+    match crate::federation::settings(config) {
+        Ok(Some(_)) if cfg!(windows) => warn!(
+            logger,
+            "A Windows server isn't a member of a network (it updates itself as it starts): coordinator is ignored"
+        ),
+        Ok(Some(member)) => {
+            let (node, logger) = (running.handle(), logger.clone());
+            std::thread::spawn(move || crate::federation::run(&logger, member, move || node.load()));
+        }
+        Ok(None) => {}
+        Err(e) => slog::error!(logger, "{e}"),
+    }
     info!(
         logger,
         "Relay node {} on UDP {}-{} ({} ports), for MM at {}",
@@ -1398,6 +1578,58 @@ mod tests {
     }
 
     #[test]
+    fn a_port_is_in_use_while_a_match_goes_through_it() {
+        let t0 = Instant::now();
+        let mut n = introduced(t0);
+        assert_eq!(n.load(t0), (0, 0), "given out, but nothing went through yet");
+        send(&mut n, 1, A_AT, t0);
+        send(&mut n, 0, B_AT, t0);
+        assert_eq!(n.load(t0), (2, 2));
+        assert_eq!(n.load(t0 + RELAYED_FOR), (2, 0), "no player relayed lately, the ports still held for the match");
+        assert_eq!(n.load(t0 + IN_USE_FOR), (0, 0));
+        // A port taken back is free whatever went through it.
+        send(&mut n, 0, B_AT, t0 + IN_USE_FOR);
+        apply(&mut n, vec![Op::Release { port: P0, gen: 2 }], t0 + IN_USE_FOR);
+        assert_eq!(n.load(t0 + IN_USE_FOR).0, 1);
+    }
+
+    #[test]
+    fn info_says_the_release_first_and_how_busy_the_node_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mm = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let numbers = vec![port.local_addr().unwrap().port()];
+        let settings = Settings::loopback("t4", mm.local_addr().unwrap(), KEY, dir.path(), numbers);
+        let node = run(&settings, &[port]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let handle = node.handle();
+        std::thread::spawn(move || serve_info(&listener, &handle));
+        let ask = |request: &str| {
+            use std::io::Read as _;
+            use std::io::Write as _;
+            let mut stream = std::net::TcpStream::connect(at).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            answer
+        };
+        let answer = ask("GET /api/info HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        let body = answer.split("\r\n\r\n").nth(1).unwrap();
+        assert!(body.starts_with(&format!(r#"{{"version":"{}""#, crate::clients::RELEASE)), "{body}");
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            (&v["role"], &v["linked"], &v["relay_ports_in_use"], &v["players_relayed"]),
+            (&serde_json::json!("relay"), &serde_json::json!(false), &serde_json::json!(0), &serde_json::json!(0))
+        );
+        assert!(ask("GET /other HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+        let load = node.handle().load();
+        assert_eq!((load.role, load.protocol), (Some("relay"), Some(link::PROTOCOL)));
+        node.stop();
+    }
+
+    #[test]
     fn keys_and_epochs_from_their_files() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("k");
@@ -1529,6 +1761,8 @@ mod tests {
             ports: numbers.clone(),
             limits: limits(),
             nearby: false,
+            protocols: (link::OLDEST_PROTOCOL, link::PROTOCOL),
+            info: None,
         };
         let (pa, pb) = (numbers[0], numbers[1]);
         let to_a_port = SocketAddr::from((Ipv4Addr::LOCALHOST, pa));

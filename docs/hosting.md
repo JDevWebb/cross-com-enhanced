@@ -609,6 +609,50 @@ region = "Singapore"                  # optional, for the log
   with `relay_all = true`. The server must see the players at public addresses: a player at a
   private, loopback or VPN address can't use a node, forced or not. A player keeps the node it's
   given first until it signs out (or the node goes down).
+- **Releases:** a node and its matchmaking server may run different releases. They link while
+  the relay link protocols they speak meet (each release speaks its own and the one before). If
+  they have none in common, both logs say so (`... speaks relay link protocol ...: Update the
+  older of the two`), the node is down at once and its players use the server's own relay.
+
+#### Installing a relay node
+
+A relay node fits on a small Linux machine that already runs another service (x86-64, the GNU C
+library 2.35 or newer, 300 MB of memory free). `deploy/linux/install-relay.sh`, run as root from
+a checkout of the release, installs it next to that service and touches nothing of the
+service's:
+
+```sh
+sudo deploy/linux/install-relay.sh --id relay-1 --public-ip 203.0.113.10 \
+    --mm 203.0.113.1:21049 --release 0.2.0 \
+    --coordinator https://coordinator.example.org --token-file join-token
+```
+
+- It makes a `crosscom` user, downloads the release and installs it in `/opt/cross-com` only if
+  its signature matches the release key. It writes `/etc/cross-com.toml`, makes the link key
+  once (`/var/lib/cross-com/relay-link.key`) and installs `cross-com.service`
+  (`deploy/linux/cross-com-relay.service`).
+- **Limits:** the unit gives the node at most 128 MB of memory and a low CPU weight, and under
+  memory pressure the kernel stops it before the machine's own service. It runs with no
+  privileges and can write only `/var/lib/cross-com`.
+- **Output:** it prints the `[[relay_nodes.nodes]]` entry for the matchmaking server's settings,
+  with the key, and the coordinator commands that make the node a relay. Pass the key on over
+  SSH only.
+- **Firewall:** players need UDP `--ports` (21032-21047 by default). With ufw active, it adds
+  one rule and records it, and `--uninstall` removes it. Otherwise it changes no firewall and
+  prints the command to run. A node needs no HTTPS name, web server or reverse proxy, and the
+  script never touches their settings.
+- **Running it again** with the same options changes nothing. With new options it rewrites the
+  settings, keeps the old file beside them and keeps the key. Once the node has joined the
+  network, a new run removes the join token from the settings.
+- **Updates:** it installs the root updater (see "Updating itself"). The node reports to the
+  coordinator, and it is told about a new release before its matchmaking server is. It installs
+  that release only while no match goes through it: no relay port has carried a packet for two
+  minutes. The updater checks that the new release came up at `http://127.0.0.1:8091/api/info`,
+  which the node serves on loopback only (`info_address` in `[relay_role]`, `--info`).
+- `--uninstall` removes what it put there and keeps the key and membership. `--purge` removes
+  those and the user too.
+- `scripts/relay-node-selftest.sh` runs the whole install in a throw-away container with no
+  network, against a release signed with a throw-away key.
 
 ## Connection records
 
@@ -848,7 +892,21 @@ What a server is in the network (its role: `mm`, `relay` or `game`), its region,
 whether matchmaking may use it, and the one address it may report from are set by the network's
 admin on the coordinator, never by the server. A server pinned to an address is refused from any
 other. A relay's ports in use count as players for updates: a relay node isn't told to update
-while matches go through it, however long the rollout has run.
+while matches go through it, however long the rollout has run (and it checks again itself before
+it asks its updater).
+
+In a network with relay nodes, the relay nodes get a new release first and the matchmaking server
+gets it last. The matchmaking server is told only when every relay node that reports in and takes
+updates runs the release, or has failed it. It waits for that for two hours at most. After four
+hours it's told even with players on it. Each one still waits until it's empty. A node and the
+server always share a relay link protocol in this order, as long as no release skips one (see
+`docs/releasing.md`).
+
+Each heartbeat also says what the server thinks it is and the relay link protocol it speaks. A
+matchmaking server also says how it sees each relay node: up or down, and on which protocol.
+The coordinator only shows this; the admin's settings decide. `crosscom-coordinator status` lists
+each member as up or down (silent for three minutes), with its role, region, release, players,
+relay ports in use and how matchmaking sees it.
 
 The token only ever makes a new member: an id that has joined is taken again only with that
 server's own secret, however long it has been silent. A server that lost `coordinator-credentials`

@@ -1,0 +1,64 @@
+# A Cross-Com relay node (role = "relay"), for a machine that already runs another service:
+# installed as /etc/systemd/system/cross-com.service by install-relay.sh (the root updater restarts
+# cross-com.service). It's limited so that it never crowds the machine's own service out: little
+# memory and a low CPU weight, and under memory pressure the kernel takes it first.
+[Unit]
+Description=Cross-Com relay node
+Documentation=https://github.com/JDevWebb/cross-com-enhanced/blob/main/docs/hosting.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=crosscom
+Group=crosscom
+WorkingDirectory=/var/lib/cross-com
+ExecStart=/opt/cross-com/crosscom-server --config /etc/cross-com.toml
+Restart=always
+RestartSec=5
+
+# Small: a relay node holds a few tables of bounded size (tens of MB). Raise these only if its
+# measured peak (systemctl show cross-com -p MemoryPeak) comes near.
+MemoryHigh=96M
+MemoryMax=128M
+MemorySwapMax=0
+TasksMax=64
+# The machine's own service comes first when the CPU is short (its default weight is 100); a
+# weight, not a quota, so forwarding gets no added jitter when the CPU is free.
+CPUWeight=50
+# Under memory pressure, ours goes before the machine's own service.
+OOMScoreAdjust=500
+LimitNOFILE=1024
+
+# Hardening: no privileged port (nothing below 1024), nothing written outside its folder.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cross-com
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# AF_NETLINK: the C library's name lookup (for the coordinator's name) may ask the kernel for the
+# machine's addresses.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+LockPersonality=yes
+UMask=0077
+# Not the cloud's metadata service.
+IPAddressDeny=169.254.169.254
+
+[Install]
+WantedBy=multi-user.target

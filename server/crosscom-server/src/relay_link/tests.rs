@@ -296,6 +296,128 @@ fn a_restarted_node_gets_its_table_again() {
     assert_eq!(core.node_epoch("sg1"), Some(2_001));
 }
 
+/// A log whose lines are kept, to see what it said.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<String>>>);
+
+impl slog::Drain for Said {
+    type Ok = ();
+    type Err = slog::Never;
+
+    fn log(&self, record: &slog::Record<'_>, _: &slog::OwnedKVList) -> Result<(), slog::Never> {
+        self.0.lock().unwrap().push(record.msg().to_string());
+        Ok(())
+    }
+}
+
+impl Said {
+    fn logger(&self) -> Logger {
+        Logger::root(self.clone(), slog::o!())
+    }
+
+    fn lines(&self, containing: &str) -> Vec<String> {
+        self.0.lock().unwrap().iter().filter(|l| l.contains(containing)).cloned().collect()
+    }
+}
+
+#[test]
+fn a_node_of_another_release_links_while_they_share_a_protocol() {
+    let t0 = Instant::now();
+    let (plan, _) = plan(false);
+    let core = Core::new(plan, vec![conf(None)], 1_000, &logger());
+    // A node a release ahead, whose link protocol is one ahead too (it still speaks this one).
+    let mut node = node_link(2_000).with_protocols(link::PROTOCOL, link::PROTOCOL + 1);
+    let newer = Op::Hello {
+        version: "99.0.0".into(),
+        ports: vec![PORTS],
+        public_ip: ip(NODE_IP),
+    };
+    let got = say(&core, &mut node, vec![newer], t0);
+    assert_eq!(snapshot_of(&got), Some(Vec::new()), "registered and sent its table");
+    assert!(plan.nodes().is_up("sg1", t0));
+    assert_eq!(node.agreed(), Some(link::PROTOCOL), "this server's");
+}
+
+/// A node with no link protocol in common: refused, down at once, its players on this server's
+/// own relay, and both ends say why.
+#[test]
+fn a_node_with_no_protocol_in_common_is_refused_and_its_players_stay_local() {
+    let t0 = Instant::now();
+    let said = Said::default();
+    let (plan, sessions) = plan(true);
+    let core = Core::new(plan, vec![conf(None)], 1_000, &said.logger());
+    let mut node = node_link(2_000);
+    say(&core, &mut node, vec![hello()], t0);
+    assert!(plan.nodes().is_up("sg1", t0));
+    let health = |now| core.health(now).into_iter().map(|h| (h.id, h.up, h.protocol)).collect::<Vec<_>>();
+    assert_eq!(health(t0), vec![("sg1".to_owned(), true, Some(link::PROTOCOL))], "as the coordinator is told");
+    let template: StationURL = "udp:/address=203.0.113.1;port=3074;PID=1;RVCID=5".parse().unwrap();
+    let (a, b) = (0x7e57_0d01, 0x7e57_0d02);
+    sessions.set_urls(a, "prudp:/address=203.0.113.1;port=3074".parse().unwrap(), vec![template.clone()]);
+    plan.pin(a, NodeId::Remote("sg1".into()));
+    let viewer = ip("203.0.113.2");
+    assert_eq!(plan.url(a, b, viewer, viewer, &template).unwrap().node, NodeId::Remote("sg1".into()));
+
+    // The node restarts on a release two protocols ahead.
+    let far = link::PROTOCOL + 2;
+    let mut node = node_link(2_001).with_protocols(far, far);
+    let hello_again = node.send(vec![hello()], t0).unwrap().remove(0);
+    let out = core.receive(&hello_again, node_at(), t0);
+    assert!(!plan.nodes().is_up("sg1", t0), "down at once, not after its silence");
+    assert_eq!(health(t0), vec![("sg1".to_owned(), false, None)]);
+    assert_eq!(plan.url(a, b, viewer, viewer, &template).unwrap().node, NodeId::Local, "this server's own relay");
+    // It's told which protocols this server speaks, so it can say so too.
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        node.receive(&out[0].1).unwrap_err(),
+        link::Reject::Protocol {
+            oldest: link::OLDEST_PROTOCOL,
+            newest: link::PROTOCOL
+        }
+    );
+    // Said once, and told again only every few seconds.
+    let again = node.send(vec![hello()], t0).unwrap().remove(0);
+    assert!(core.receive(&again, node_at(), t0 + Duration::from_secs(1)).is_empty());
+    let later = node.send(vec![hello()], t0).unwrap().remove(0);
+    assert_eq!(core.receive(&later, node_at(), t0 + NOTICE_EVERY).len(), 1);
+    let lines = said.lines("speaks relay link protocol");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&format!("protocol {far} and")) && lines[0].contains("own relay"), "{}", lines[0]);
+    assert_eq!(said.lines("down: it can't link").len(), 1);
+}
+
+/// The real node and MM's link, on loopback, a protocol apart and two apart.
+#[test]
+fn the_real_node_and_mm_link_a_protocol_apart_but_not_two() {
+    for (ahead, links) in [(1, true), (2, false)] {
+        let (mm_said, node_said) = (Said::default(), Said::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mm_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let numbers = vec![port.local_addr().unwrap().port()];
+        let mut settings = crate::relay_node::Settings::loopback("t5", mm_socket.local_addr().unwrap(), KEY, dir.path(), numbers.clone());
+        let newest = link::PROTOCOL + ahead;
+        settings.protocols = (newest - 1, newest);
+        let (plan, _) = plan(true);
+        let conf = NodeConf::new("t5", IpAddr::V4(Ipv4Addr::LOCALHOST), Some(numbers), KEY, None);
+        let mm = start_on(&mm_said.logger(), plan, vec![conf], mm_socket, 1_000).unwrap();
+        let link = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node = crate::relay_node::start(&node_said.logger(), &settings, vec![port], link, 5_000).unwrap();
+        if links {
+            wait("the node a protocol ahead to be up", || plan.nodes().is_up("t5", Instant::now()));
+            assert!(node_said.lines("Linked to MM").iter().any(|l| l.contains(&format!("protocol {}", link::PROTOCOL))));
+        } else {
+            wait("both ends to say why they don't link", || {
+                !mm_said.lines("speaks relay link protocol").is_empty() && !node_said.lines("speaks relay link protocol").is_empty()
+            });
+            assert!(plan.nodes().is_empty(), "never used");
+            assert!(node_said.lines("Update the older of the two").len() == 1);
+        }
+        node.stop();
+        mm.stop();
+    }
+}
+
 #[test]
 fn reports_of_relayed_pairs_refusals_and_activity_reach_the_plan() {
     let t0 = Instant::now();

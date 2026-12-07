@@ -9,6 +9,12 @@
 //! that lost its secret is let in again once the network's admin runs `reset-server` for it. The
 //! secret is only ever sent over HTTPS, or to this machine.
 //!
+//! Each heartbeat says how busy the server is ([`Load`]): its players signed in, or for a relay
+//! node the ports a match goes through and the players relayed, so a release is never installed
+//! under a match (the coordinator waits, and so does the server, whose count is fresher); and what
+//! it thinks it is, the relay link protocol it speaks and, for a matchmaking server, how it sees
+//! its relay nodes, which the coordinator only shows its admin.
+//!
 //! Linux servers only: a Windows server isn't a member (it updates itself as it starts).
 
 use std::io::Read as _;
@@ -32,6 +38,8 @@ pub const EVERY: Duration = Duration::from_secs(30);
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(3600);
 /// The most of an answer that's read.
 const MAX_ANSWER: u64 = 4096;
+/// The most relay nodes a heartbeat tells of (as many as the coordinator takes).
+const MAX_NODES: usize = 32;
 
 /// What membership needs from the settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,10 +118,63 @@ pub fn told(answer: &str) -> Option<(String, bool)> {
     ))
 }
 
+/// How a relay node is, as its matchmaking server sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeHealth {
+    pub id: String,
+    /// Linked and heard lately.
+    pub up: bool,
+    /// The link protocol they speak, while linked.
+    pub protocol: Option<u16>,
+}
+
+/// What a heartbeat says of the server besides its release.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Load {
+    /// What it is: `mm` (a server with relay nodes), `relay` (a relay node), or not said.
+    pub role: Option<&'static str>,
+    /// Players signed in; on a relay node, the players relayed in the last minute.
+    pub players: u32,
+    /// Its relay's ports a match goes through.
+    pub relay_ports_in_use: u32,
+    /// The relay link protocol it speaks, if it has a link.
+    pub protocol: Option<u16>,
+    /// A matchmaking server's relay nodes.
+    pub relay_nodes: Vec<NodeHealth>,
+}
+
+impl Load {
+    /// Somebody plays on it, or a match goes through it.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.players > 0 || self.relay_ports_in_use > 0
+    }
+}
+
 /// What a heartbeat says.
 #[must_use]
-pub fn beat(auto_update: bool, players: u32, status: Option<&self_update::Status>) -> Value {
-    let mut beat = json!({ "version": clients::RELEASE, "auto_update": auto_update, "players_online": players });
+pub fn beat(auto_update: bool, load: &Load, status: Option<&self_update::Status>) -> Value {
+    let mut beat = json!({
+        "version": clients::RELEASE,
+        "auto_update": auto_update,
+        "players_online": load.players,
+        "relay_ports_in_use": load.relay_ports_in_use,
+    });
+    if let Some(role) = load.role {
+        beat["role"] = json!(role);
+    }
+    if let Some(protocol) = load.protocol {
+        beat["protocol"] = json!(protocol);
+    }
+    if !load.relay_nodes.is_empty() {
+        let nodes: Vec<Value> = load
+            .relay_nodes
+            .iter()
+            .take(MAX_NODES)
+            .map(|n| json!({ "id": n.id, "up": n.up, "protocol": n.protocol }))
+            .collect();
+        beat["relay_nodes"] = json!(nodes);
+    }
     if let Some(s) = status {
         beat["updater"] = json!({ "state": s.state, "version": s.version, "at": s.at });
     }
@@ -214,7 +275,7 @@ impl Member {
     }
 
     /// Reports in once (joining first when it has to), and acts on what it's told.
-    pub fn step(&mut self, logger: &Logger, players: u32) {
+    pub fn step(&mut self, logger: &Logger, load: &Load) {
         if self.secret.is_none() {
             if let Err(e) = self.join(logger) {
                 return self.problem(logger, e);
@@ -223,7 +284,7 @@ impl Member {
         let Some(secret) = self.secret.clone() else { return };
         let status = self_update::status(&self.settings.update_status);
         let url = format!("{}/v1/heartbeat", self.settings.url);
-        let (code, body) = match post(&self.agent, &url, Some(&secret), &beat(self.settings.auto_update, players, status.as_ref())) {
+        let (code, body) = match post(&self.agent, &url, Some(&secret), &beat(self.settings.auto_update, load, status.as_ref())) {
             Ok(r) => r,
             Err(e) => return self.problem(logger, format!("couldn't reach {}: {e}", self.settings.url)),
         };
@@ -231,7 +292,7 @@ impl Member {
             200 => {
                 self.trouble = None;
                 if let Some((version, rollback)) = told(&body) {
-                    self.told_to_update(logger, &version, rollback, players);
+                    self.told_to_update(logger, &version, rollback, load.busy());
                 }
             }
             // It doesn't take this secret (the admin reset or removed the server, or a new
@@ -246,13 +307,14 @@ impl Member {
         }
     }
 
-    fn told_to_update(&mut self, logger: &Logger, version: &str, rollback: bool, players: u32) {
+    fn told_to_update(&mut self, logger: &Logger, version: &str, rollback: bool, busy: bool) {
         if !self.settings.auto_update {
             return self.problem(logger, format!("told to move to {version}, but auto_update is off"));
         }
         // The coordinator's count is up to 30 s old: a rollback goes at once, an update waits for
-        // nobody to be on the server now (the next report asks again).
-        if players > 0 && !rollback {
+        // nobody to be on the server now and no match to go through its relay (the next report
+        // asks again).
+        if busy && !rollback {
             return;
         }
         if self.asked.as_ref().is_some_and(|(v, at)| v == version && at.elapsed() < ASK_AGAIN_AFTER) {
@@ -269,12 +331,12 @@ impl Member {
     }
 }
 
-/// Reports in for good, every [`EVERY`].
-pub fn run(logger: &Logger, settings: Settings, players: impl Fn() -> u32) {
+/// Reports in for good, every [`EVERY`], with the load `load` gives at each.
+pub fn run(logger: &Logger, settings: Settings, load: impl Fn() -> Load) {
     info!(logger, "Member of the network at {} as {}", settings.url, settings.id);
     let mut member = Member::new(settings);
     loop {
-        member.step(logger, players());
+        member.step(logger, &load());
         std::thread::sleep(EVERY);
     }
 }
@@ -321,6 +383,21 @@ mod tests {
 
     fn quiet() -> Logger {
         Logger::root(slog::Discard, slog::o!())
+    }
+
+    fn players(n: u32) -> Load {
+        Load { players: n, ..Load::default() }
+    }
+
+    /// A relay node's load: `ports` ports in use, and as many players.
+    fn relaying(ports: u32) -> Load {
+        Load {
+            role: Some("relay"),
+            players: ports,
+            relay_ports_in_use: ports,
+            protocol: Some(crate::link::PROTOCOL),
+            relay_nodes: Vec::new(),
+        }
     }
 
     /// A coordinator that answers the requests it gets, in turn, and keeps them.
@@ -382,9 +459,9 @@ mod tests {
         ]);
         let mut m = Member::new(settings(dir.path(), &url, Some("tok"), true));
         // It joins and reports in at its first step; nothing is asked of the updater yet.
-        m.step(&quiet(), 3);
+        m.step(&quiet(), &players(3));
         assert!(!dir.path().join("update-request").exists(), "nothing was asked yet");
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         let seen = seen.lock().unwrap();
         assert!(
             seen[0].starts_with("POST /v1/join") && seen[0].contains(r#""token":"tok""#) && seen[0].contains(r#""server_id":"eu1""#),
@@ -424,14 +501,14 @@ mod tests {
             (200, r#"{"update":{"version":"0.0.1","rollback":false}}"#),
         ]);
         let mut off = Member::new(settings(dir.path(), &url, Some("t"), false));
-        off.step(&quiet(), 0);
-        off.step(&quiet(), 0);
+        off.step(&quiet(), &players(0));
+        off.step(&quiet(), &players(0));
         assert!(!dir.path().join("update-request").exists(), "auto_update is off");
         let mut on = Member::new(Settings {
             auto_update: true,
             ..settings(dir.path(), &url, None, true)
         });
-        on.step(&quiet(), 0);
+        on.step(&quiet(), &players(0));
         assert!(!dir.path().join("update-request").exists(), "older than this one, and not a rollback");
     }
 
@@ -441,12 +518,12 @@ mod tests {
         let tell = r#"{"update":{"version":"99.0.0"}}"#;
         let (url, _) = fake(vec![(200, r#"{"secret":"s"}"#), (200, tell), (200, tell)]);
         let mut m = Member::new(settings(dir.path(), &url, Some("t"), true));
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         let request = dir.path().join("update-request");
         assert!(request.exists());
         // The updater takes it and fails; told again, it isn't asked again at once.
         std::fs::remove_file(&request).unwrap();
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         assert!(!request.exists());
     }
 
@@ -460,10 +537,10 @@ mod tests {
         save(&s, "old").unwrap();
         let mut m = Member::new(s.clone());
         assert_eq!(m.secret.as_deref(), Some("old"));
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         assert_eq!(m.secret, None);
         assert_eq!(load(&s).as_deref(), Some("old"), "kept until a join gives a new one");
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         assert_eq!(m.secret.as_deref(), Some("new"));
         assert_eq!(load(&s).as_deref(), Some("new"));
         {
@@ -477,7 +554,7 @@ mod tests {
             );
         }
         // An answer that isn't JSON changes nothing.
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         assert!(!dir.path().join("update-request").exists());
     }
 
@@ -490,22 +567,109 @@ mod tests {
             (200, r#"{"secret":"after-reset"}"#),
         ]);
         let mut m = Member::new(settings(dir.path(), &url, Some("t"), true));
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         assert_eq!(m.secret, None, "the token alone doesn't take the id back");
         assert!(m.trouble.as_deref().is_some_and(|t| t.contains("reset-server eu1")), "{:?}", m.trouble);
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         // The admin ran reset-server: the next try joins, with nothing done by hand here.
-        m.step(&quiet(), 0);
+        m.step(&quiet(), &players(0));
         assert_eq!(m.secret.as_deref(), Some("after-reset"));
         assert!(!seen.lock().unwrap()[0].to_lowercase().contains("authorization"), "no secret to send");
         // Without a token, it says what to ask for.
         let mut none = Member::new(settings(&dir.path().join("x"), &url, None, true));
-        none.step(&quiet(), 0);
+        none.step(&quiet(), &players(0));
         assert!(
             none.trouble.as_deref().is_some_and(|t| t.contains("coordinator_token") && t.contains("reset-server eu1")),
             "{:?}",
             none.trouble
         );
+    }
+
+    #[test]
+    fn a_relay_node_with_a_match_on_isnt_moved_even_when_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let tell = r#"{"update":{"version":"99.0.0"}}"#;
+        let (url, seen) = fake(vec![(200, r#"{"secret":"s"}"#), (200, tell), (200, tell)]);
+        let mut m = Member::new(settings(dir.path(), &url, Some("t"), true));
+        m.step(&quiet(), &relaying(1));
+        assert!(!dir.path().join("update-request").exists(), "a match goes through it");
+        let beat = seen.lock().unwrap()[1].clone();
+        for said in [r#""relay_ports_in_use":1"#, r#""players_online":1"#, r#""role":"relay""#, r#""protocol":"#] {
+            assert!(beat.contains(said), "{said} in {beat}");
+        }
+        assert!(!beat.contains("relay_nodes"), "{beat}");
+        m.step(&quiet(), &relaying(0));
+        assert!(dir.path().join("update-request").exists(), "empty: asked");
+    }
+
+    #[test]
+    fn a_matchmaking_server_tells_how_it_sees_its_relay_nodes() {
+        let load = Load {
+            role: Some("mm"),
+            players: 7,
+            relay_ports_in_use: 0,
+            protocol: Some(1),
+            relay_nodes: (0..40)
+                .map(|i| NodeHealth {
+                    id: format!("node-{i}"),
+                    up: i % 2 == 0,
+                    protocol: (i % 2 == 0).then_some(1),
+                })
+                .collect(),
+        };
+        let b = beat(true, &load, None);
+        assert_eq!(b["role"], "mm");
+        assert_eq!(b["relay_nodes"].as_array().unwrap().len(), MAX_NODES, "no more than the coordinator takes");
+        assert_eq!(b["relay_nodes"][1], json!({"id": "node-1", "up": false, "protocol": null}));
+        assert!(b.to_string().len() < 4096);
+        // A server that says nothing of the sort sends none of it.
+        let plain = beat(false, &players(2), None);
+        assert!(plain.get("role").is_none() && plain.get("protocol").is_none() && plain.get("relay_nodes").is_none());
+    }
+
+    /// The whole way: a real coordinator, and the relay node's membership reporting to it.
+    #[test]
+    fn a_real_coordinator_never_moves_a_relay_node_while_a_match_goes_through_it() {
+        use std::sync::atomic::AtomicI64;
+        use std::sync::atomic::Ordering;
+
+        use crosscom_coordinator::rollout;
+        use crosscom_coordinator::rollout::Role;
+        use crosscom_coordinator::store::Setting;
+
+        static CLOCK: AtomicI64 = AtomicI64::new(1_000_000);
+        // Heartbeats are taken a few seconds apart at least: each step is a minute later.
+        let step = |m: &mut Member, load: &Load| {
+            CLOCK.fetch_add(60, Ordering::Relaxed);
+            m.step(&quiet(), load);
+        };
+        let store = crosscom_coordinator::store::Store::memory().unwrap();
+        let token = store.new_join_token().unwrap();
+        let app = crosscom_coordinator::api::App::with_clock(store, crosscom_coordinator::proxy::Trusted::default(), || CLOCK.load(Ordering::Relaxed));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let coordinator = Arc::clone(&app);
+        std::thread::spawn(move || crosscom_coordinator::api::serve_blocking(listener, coordinator));
+        let dir = tempfile::tempdir().unwrap();
+        let mut node = Member::new(Settings {
+            id: "seoul".into(),
+            ..settings(dir.path(), &url, Some(&token), true)
+        });
+        step(&mut node, &relaying(0));
+        assert!(node.secret.is_some(), "joined: {:?}", node.trouble);
+        // The admin makes it a relay; a release is out, long since.
+        app.store.set("seoul", &Setting::Role(Role::Relay)).unwrap();
+        let since = CLOCK.load(Ordering::Relaxed) - 10 * rollout::QUIET_WAIT;
+        app.store.with_rollout(|r| rollout::release_found(r, "99.0.0", since)).unwrap();
+        let request = dir.path().join("update-request");
+        for _ in 0..3 {
+            step(&mut node, &relaying(2));
+            assert!(!request.exists(), "never while a match goes through it");
+        }
+        let m = &app.store.members().unwrap()[0];
+        assert_eq!((m.relay_ports, m.players, m.role_seen, m.protocol), (2, 2, Some(Role::Relay), Some(crate::link::PROTOCOL)));
+        step(&mut node, &relaying(0));
+        assert_eq!(std::fs::read_to_string(&request).unwrap(), "99.0.0\n", "told once it's empty: {:?}", node.trouble);
     }
 
     #[test]

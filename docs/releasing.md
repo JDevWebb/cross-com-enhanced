@@ -272,3 +272,22 @@ The coordinator (`crosscom-coordinator-linux-x86_64`) isn't a member of itself, 
 updates it: when a release changes it, download it with `SHA256SUMS` and `SHA256SUMS.sig`, check
 them with `verify-release.sh`, swap it in and restart its service
 ([hosting.md](hosting.md#running-a-coordinator)).
+
+### Relay nodes and the relay link protocol
+
+A network's coordinator gives a release to its relay nodes first and to the matchmaking server
+last ([hosting.md](hosting.md#being-part-of-a-network)). The two ends of the relay link don't
+need the same release. They need a link protocol in common. `PROTOCOL` and `OLDEST_PROTOCOL` in
+`server/crosscom-server/src/link.rs` set it. Each release speaks its own protocol and the one
+before. Two ends link when their ranges meet, so a node one protocol ahead of its server still
+links while the server waits its turn.
+
+- **Bump `PROTOCOL`** for any change to the link's datagrams that an older end can't read. Bump
+  `OLDEST_PROTOCOL` with it to the previous number. A compile-time check stops it from going
+  further.
+- **Never ship two bumps** in releases that a network could skip between. A server two protocols
+  behind its nodes can't link to them, and their players fall back to its own relay until it
+  updates. Both logs say so. Note a bump in the release notes, and tell anyone who runs relay
+  nodes without the coordinator to update the nodes first.
+- `scripts/relay-node-selftest.sh` checks the relay node's install script against a throw-away
+  release. Run it when the script, the unit or `install-updater.sh` changes.

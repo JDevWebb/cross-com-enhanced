@@ -1,7 +1,8 @@
 //! The Cross-Com network's coordinator. Member servers join it with a token and report in every
 //! so often (`api`); it looks for new signed releases on GitHub (`github`) and rolls them out to
 //! the members (`rollout`), telling each server in its heartbeat answer. What it keeps
-//! is in one SQLite file (`store`) that the admin's commands (`main`) share with the service.
+//! is in one SQLite file (`store`) that the admin's commands (`main`, `status`) share with the
+//! service.
 //!
 //! It never supplies code: a server's own root updater downloads the release and checks it against
 //! the release key. See `docs/private/plan-auto-update.md`.
@@ -10,6 +11,7 @@ pub mod api;
 pub mod github;
 pub mod proxy;
 pub mod rollout;
+pub mod status;
 pub mod store;
 
 /// Whether two byte strings are equal, in time that doesn't say where they differ.

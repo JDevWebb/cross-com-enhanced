@@ -5,9 +5,12 @@
 //!   current secret as `Authorization: Bearer` (it gets a new one), or an admin's `reset-server`
 //!   since, so the token alone can't take a member over.
 //! - `POST /v1/heartbeat` with `Authorization: Bearer <secret>` and `{"version", "auto_update",
-//!   "players_online", "relay_ports_in_use", "updater": {"state", "version", "at"}}` (all but
-//!   `version` optional; anything else, such as a role it claims, is ignored: the admin sets role,
-//!   region, ports and pinned address): every 30 seconds or so. The answer is
+//!   "players_online", "relay_ports_in_use", "updater": {"state", "version", "at"}, "role",
+//!   "protocol", "relay_nodes": [{"id", "up", "protocol"}]}` (all but `version` optional): every
+//!   30 seconds or so. `role` is what the server thinks it is and `protocol` the relay link
+//!   protocol it speaks: both shown to the admin, never taken for what it is (the admin sets role,
+//!   region, ports and pinned address). `relay_nodes` is how a matchmaking server sees its relay
+//!   nodes, taken only from a member the admin made `mm`, and only shown. The answer is
 //!   `{}`, or `{"update": {"version": "0.2.0", "rollback": false}}` when the server should move to
 //!   that release (it passes it to its root updater, which checks the release against the release
 //!   key: this only says which and when).
@@ -40,8 +43,10 @@ use serde_json::Value;
 use crate::proxy;
 use crate::proxy::Trusted;
 use crate::rollout;
+use crate::rollout::Role;
 use crate::rollout::Updater;
 use crate::store::JoinError;
+use crate::store::NodeView;
 use crate::store::Report;
 use crate::store::Store;
 
@@ -56,6 +61,8 @@ const JOINS_PER_MINUTE: usize = 10;
 const JOIN_ADDRESSES: usize = 4096;
 /// A server's heartbeats come this far apart at least (seconds).
 const MIN_GAP: i64 = 5;
+/// The most relay nodes a matchmaking server's heartbeat tells of (fits [`MAX_BODY`]).
+pub const MAX_NODES: usize = 32;
 
 pub struct App {
     pub store: Store,
@@ -106,6 +113,20 @@ impl App {
 /// calling comes from the connection.
 pub fn router(app: Arc<App>) -> Router {
     Router::new().route("/v1/join", post(join)).route("/v1/heartbeat", post(heartbeat)).with_state(app)
+}
+
+/// Serves the routes on `listener` (which it makes non-blocking) until the process ends, on a
+/// runtime of its own: for members' tests that talk to a real coordinator.
+///
+/// # Errors
+/// The runtime couldn't start or the listener failed.
+pub fn serve_blocking(listener: std::net::TcpListener, app: Arc<App>) -> std::io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await
+    })
 }
 
 type Reply = (StatusCode, Json<Value>);
@@ -213,6 +234,23 @@ struct Beat {
     relay_ports_in_use: u32,
     #[serde(default)]
     updater: Option<UpdaterIn>,
+    /// What it thinks it is (`none`, `mm`, `relay`, `game`).
+    #[serde(default)]
+    role: Option<String>,
+    /// The relay link protocol it speaks.
+    #[serde(default)]
+    protocol: Option<u16>,
+    /// A matchmaking server's view of its relay nodes.
+    #[serde(default)]
+    relay_nodes: Option<Vec<NodeIn>>,
+}
+
+#[derive(Deserialize)]
+struct NodeIn {
+    id: String,
+    up: bool,
+    #[serde(default)]
+    protocol: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -273,12 +311,27 @@ async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
     if !version_ok(&beat.version) || beat.players_online > 100_000 || beat.relay_ports_in_use > 65_535 {
         return error(StatusCode::BAD_REQUEST, "that version, player count or port count isn't one a server has");
     }
+    let role_seen = match beat.role.as_deref() {
+        None => None,
+        Some(r) => match Role::parse(r) {
+            Some(r) => Some(r),
+            None => return error(StatusCode::BAD_REQUEST, "a role is none, mm, relay or game"),
+        },
+    };
+    let nodes = match beat.relay_nodes {
+        Some(nodes) if nodes.len() > MAX_NODES || nodes.iter().any(|n| !crate::store::valid_id(&n.id)) => {
+            return error(StatusCode::BAD_REQUEST, "relay_nodes is a list of at most 32 nodes, by their server ids");
+        }
+        nodes => nodes,
+    };
     let report = Report {
         version: &beat.version,
         auto_update: beat.auto_update,
         players: beat.players_online,
         relay_ports: beat.relay_ports_in_use,
         updater: updater.as_ref(),
+        role_seen,
+        protocol: beat.protocol,
     };
     if app.store.heartbeat(&id, &report, now).is_err() {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't keep that");
@@ -287,7 +340,24 @@ async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
         (Ok(r), Ok(m)) => (r, m),
         _ => return error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read the rollout"),
     };
-    let update = members.iter().find(|m| m.id == id).and_then(|m| rollout::update_for(&rollout, m, now));
+    let me = members.iter().find(|m| m.id == id);
+    // How a matchmaking server sees its relay nodes: only from the one the admin made `mm`.
+    if let (Some(nodes), Some(m)) = (nodes, me) {
+        if m.role == Role::Mm {
+            let views: Vec<NodeView> = nodes
+                .into_iter()
+                .map(|n| NodeView {
+                    id: n.id,
+                    up: n.up,
+                    protocol: n.protocol,
+                })
+                .collect();
+            if let Err(e) = app.store.mm_view(&id, &views, now) {
+                eprintln!("couldn't keep {id}'s view of its relay nodes: {e}");
+            }
+        }
+    }
+    let update = me.and_then(|m| rollout::update_for(&rollout, m, &members, now));
     match update {
         Some(version) => (StatusCode::OK, Json(json!({ "update": { "version": version, "rollback": rollout.rollback } }))),
         None => (StatusCode::OK, Json(json!({}))),
@@ -301,7 +371,6 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
-    use crate::rollout::Role;
     use crate::rollout::Stage;
     use crate::store::Setting;
 
@@ -448,6 +517,72 @@ mod tests {
         app.last_beat.lock().unwrap().clear();
         let too_many = json!({"version": "0.1.9", "relay_ports_in_use": 70_000}).to_string();
         assert_eq!(call(&app, "/v1/heartbeat", Some(&secret), &too_many).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    /// A relay node's heartbeat, as `federation.rs` sends it.
+    fn relay_beat(version: &str, ports_in_use: u32) -> String {
+        json!({"version": version, "auto_update": true, "players_online": ports_in_use, "relay_ports_in_use": ports_in_use,
+               "role": "relay", "protocol": 1})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn relays_are_told_first_and_the_matchmaking_server_once_they_run_it() {
+        let (app, token) = app();
+        let (mm, relay) = (joined(&app, &token, "eu1").await, joined(&app, &token, "seoul").await);
+        app.store.set("eu1", &Setting::Role(Role::Mm)).unwrap();
+        app.store.set("seoul", &Setting::Role(Role::Relay)).unwrap();
+        let beat_as = |secret: &str, body: String| {
+            app.last_beat.lock().unwrap().clear();
+            let (app, secret) = (&app, secret.to_owned());
+            async move { call(app, "/v1/heartbeat", Some(&secret), &body).await }
+        };
+        assert_eq!(beat_as(&relay, relay_beat("0.1.9", 0)).await.0, StatusCode::OK);
+        app.store.with_rollout(|r| rollout::release_found(r, "0.2.0", 1_000_000)).unwrap();
+        let told = json!({"update": {"version": "0.2.0", "rollback": false}});
+        assert_eq!(beat_as(&mm, beat("0.1.9", 0)).await.1, json!({}), "the matchmaking server waits for its relay");
+        assert_eq!(beat_as(&relay, relay_beat("0.1.9", 1)).await.1, json!({}), "a match goes through the relay");
+        assert_eq!(beat_as(&relay, relay_beat("0.1.9", 0)).await.1, told, "empty: told");
+        assert_eq!(beat_as(&mm, beat("0.1.9", 0)).await.1, json!({}), "the relay hasn't moved yet");
+        assert_eq!(beat_as(&relay, relay_beat("0.2.0", 0)).await.1, json!({}));
+        assert_eq!(beat_as(&mm, beat("0.1.9", 0)).await.1, told, "its relay runs it: now the matchmaking server");
+    }
+
+    #[tokio::test]
+    async fn what_a_server_says_it_is_and_the_matchmaking_servers_view_are_only_shown() {
+        let (app, token) = app();
+        let (mm, relay, other) = (joined(&app, &token, "eu1").await, joined(&app, &token, "seoul").await, joined(&app, &token, "x").await);
+        app.store.set("eu1", &Setting::Role(Role::Mm)).unwrap();
+        app.store.set("seoul", &Setting::Role(Role::Relay)).unwrap();
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&relay), &relay_beat("0.1.9", 0)).await.0, StatusCode::OK);
+        let view = |up: bool| json!({"version": "0.1.9", "relay_nodes": [{"id": "seoul", "up": up, "protocol": 1}]}).to_string();
+        // From a member that isn't the matchmaking server: not kept.
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&other), &view(false)).await.0, StatusCode::OK);
+        let seoul = |app: &Arc<App>| app.store.members().unwrap().into_iter().find(|m| m.id == "seoul").unwrap();
+        assert_eq!(seoul(&app).link, None);
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&mm), &view(true)).await.0, StatusCode::OK);
+        let s = seoul(&app);
+        assert_eq!((s.role, s.role_seen, s.protocol), (Role::Relay, Some(Role::Relay), Some(1)));
+        assert_eq!(s.link.map(|l| (l.up, l.protocol)), Some((true, Some(1))));
+        // The most nodes fit a body; more, or a bad id or role, are refused.
+        app.last_beat.lock().unwrap().clear();
+        let many: Vec<Value> = (0..MAX_NODES)
+            .map(|i| json!({"id": format!("relay-node-number-{i:02}"), "up": true, "protocol": 65_535}))
+            .collect();
+        let full = json!({"version": "0.1.9-dev", "auto_update": true, "players_online": 100_000, "relay_ports_in_use": 65_535,
+                          "role": "relay", "protocol": 65_535, "relay_nodes": many,
+                          "updater": {"state": "rolled-back", "version": "0.1.10", "at": 1_999_999_999}})
+        .to_string();
+        assert!(full.len() <= MAX_BODY, "{} bytes", full.len());
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&mm), &full).await.0, StatusCode::OK);
+        for bad in [
+            json!({"version": "0.1.9", "relay_nodes": (0..=MAX_NODES).map(|i| json!({"id": format!("n{i}"), "up": true})).collect::<Vec<_>>()}),
+            json!({"version": "0.1.9", "relay_nodes": [{"id": "a b", "up": true}]}),
+            json!({"version": "0.1.9", "role": "admin"}),
+        ] {
+            app.last_beat.lock().unwrap().clear();
+            assert_eq!(call(&app, "/v1/heartbeat", Some(&mm), &bad.to_string()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
     }
 
     #[tokio::test]

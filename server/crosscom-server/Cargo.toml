@@ -40,3 +40,5 @@ toml = { workspace = true }
 tempfile = "3"
 # The client's address echo and reach packets, checked against what the server reads and sends.
 crosscom-client-net = { path = "../../client/net" }
+# A real coordinator, for what a member reports and is told (federation.rs).
+crosscom-coordinator = { path = "../../coordinator" }
