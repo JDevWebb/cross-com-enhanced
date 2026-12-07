@@ -559,12 +559,51 @@ region = "Singapore"                  # optional, for the log
 - **Restarts:** the server keeps `relay-link-mm.epoch` beside the database. After it restarts,
   each node forgets its table at its next report (within 5 seconds), so matches relayed by a
   node end with a restart of the matchmaking server, as they do through its own relay.
-- **Which node:** not chosen by region yet. While the matchmaking server has its own relay, it
-  carries every player and the nodes only link and report; with `relay_ports = "off"` there,
-  players who need a relay go to the first node up with room, and those who can't use a node (on
-  the server's machine, its LAN or a VPN, or on a relayed network such as WARP) aren't relayed.
-  Either way, a pair always meets on one node, and a player whose game was given its relay URL
-  stays on that URL's node.
+- **Which node:** each node lists the players it's the home of, by country. A player who needs
+  the relay is homed by the address the server sees it at, by the regional internet registries'
+  public statistics (built into the server, see `scripts/ipv4-countries.py`; nothing is looked
+  up as it runs):
+
+  ```toml
+  [relay_nodes]
+  default = "local"                     # the home of players no node takes (the default)
+
+  [[relay_nodes.nodes]]
+  id = "relay-1"
+  # ...
+  countries = ["KR", "JP", "TW"]        # ISO codes (the United Kingdom is GB)
+  registries = ["apnic"]                # and the rest of a registry's countries: afrinic, apnic,
+                                        # arin, lacnic, ripencc (a country another node names stays its)
+  except_countries = ["AU", "NZ"]       # but these (they go to the default)
+
+  [[relay_nodes.homes]]                 # before countries: a network placed in the wrong country
+  address = "198.51.100.0/24"
+  node = "local"                        # a node's id, or local
+  ```
+
+  The server refuses a country or registry two nodes name, a code the statistics don't have, or a
+  node that isn't listed; it logs whose home each node is as it starts.
+- **What can change it:**
+  - players on the server's machine, its LAN or a VPN, or on a relayed network such as WARP
+    always use the server's own relay (a node knows players only by the address the server sees);
+  - a player whose friend, squadmate or session mate is already on another node goes there
+    too, so a party plays through one node;
+  - a node that's down or full: the next node up with room, then the server's own relay;
+  - with `relay_all`, everyone uses the server's own relay.
+
+  A player stays on its node while that node is up, however often its game asks; it's logged
+  (`0x1234's relay home: relay-1 (country KR)`). Two players meet on one node: the one either was
+  homed on, or the host's when they were homed on different ones (logged as `relay_conflict`, and
+  counted in the connection records: one of them may then not reach the match). Two players
+  neither of whom was homed meet on the node both would be homed on, else the server's own relay.
+  Without a `countries`, `registries`, `default` or `homes` entry everyone stays on the server's
+  own relay and the nodes only link and report; with `relay_ports = "off"` there, players who
+  need a relay go to the first node up with room.
+- **Testing aid, not for players:** `[[relay_nodes.force]]` puts a player on a node whatever its
+  country, friends or `relay_all`, by account name (`account = "testbot-1"`) or address (`address
+  = "203.0.113.7"`), with `node = "relay-1"` or `"local"`; or from the environment,
+  `CROSSCOM_RELAY_FORCE="testbot-1=relay-1 203.0.113.7=local"`. A player who can't use a node at
+  all (above) still uses the server's own relay. Each one is logged as the server starts.
 
 ## Connection records
 
@@ -588,7 +627,8 @@ through). Records name players by account, with no addresses, and are kept in th
 players' games reached each other through a relay, the record names it (`local` for the
 server's own, else the relay node's id) and the summary counts joins by it; it's the relay
 their games last went through while both were signed in, so a join made directly between two
-players relayed earlier that evening may be counted as relayed.
+players relayed earlier that evening may be counted as relayed. A join between two players homed
+on different relay nodes is marked too, and the summary counts those and how many ended early.
 
 **Reading them:**
 
