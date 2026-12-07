@@ -164,9 +164,12 @@ pub fn pair_node(a: Player<'_>, b: Player<'_>, host: impl FnOnce() -> Option<u32
 /// pins) is pinned to another node, so a party doesn't end up split over two nodes. Else the
 /// node of such a player; with `relay_all` (testing), `local`.
 pub fn valve(wanted: &NodeId, all: bool, related: &[NodeId]) -> NodeId {
-    if all || *wanted == NodeId::Local {
+    if all {
         return NodeId::Local;
     }
+    // A player whose own choice is `local` follows a friend or session mate to a node too: the
+    // pair's games reconnect at the URLs they announced, so both must be homed on one node.
+    // (Players who can't use a node at all never get here: see `home`.)
     related.iter().find(|n| *n != wanted).unwrap_or(wanted).clone()
 }
 
@@ -876,7 +879,14 @@ impl Plan {
                 NodeId::Local => has_local,
                 NodeId::Remote(id) => self.nodes().is_up(id, now),
             };
-            if up {
+            // A pin from an earlier match is stale once someone in this player's session is
+            // pinned elsewhere: the games reconnect at the URLs they announce, so the pair must
+            // announce on one node. (A player forced onto a node, for testing, stays there.)
+            let stale = up && !matches!(self.wanted(pid, seen), Some((_, Why::Forced))) && {
+                let pins = lock(&self.pins);
+                self.sessions.mates(pid).iter().filter(|&&m| m != pid).filter_map(|m| pins.get(m)).any(|n| n != pinned)
+            };
+            if up && !stale {
                 return Some(pinned.clone());
             }
         }
@@ -1111,6 +1121,9 @@ mod tests {
         assert_eq!(valve(&seoul, false, &[seoul.clone(), sg.clone()]), sg, "a friend pinned elsewhere");
         assert_eq!(valve(&seoul, false, &[NodeId::Local]), NodeId::Local);
         assert_eq!(valve(&seoul, true, &[]), NodeId::Local, "relay_all");
+        assert_eq!(valve(&NodeId::Local, false, std::slice::from_ref(&seoul)), seoul, "a default-local player follows its mate");
+        assert_eq!(valve(&NodeId::Local, false, &[NodeId::Local]), NodeId::Local);
+        assert_eq!(valve(&NodeId::Local, false, &[]), NodeId::Local);
     }
 
     const NODE_IP: &str = "198.51.100.200";
@@ -1503,6 +1516,30 @@ mod tests {
         assert_eq!(homed(&plan, A, "203.0.113.1"), Some(remote("sg1")));
         assert_eq!(plan.nodes().get("seoul").unwrap().port_of(A), None);
         assert!(plan.nodes().get_mut("seoul").unwrap().take_ops().contains(&Op::Gone { pid: A }));
+    }
+
+    #[test]
+    fn a_stale_pin_follows_the_session_mates_so_a_pair_announces_on_one_node() {
+        const X: u32 = 0x7e57_0621;
+        const Y: u32 = 0x7e57_0622;
+        let (plan, sessions) = chosen(false);
+        // Each pinned on its own node by an earlier match, with others.
+        assert_eq!(homed(&plan, X, "203.0.113.1"), Some(remote("seoul")));
+        assert_eq!(homed(&plan, Y, "203.0.113.65"), Some(remote("sg1")));
+        let key = sessions.create(X, 1, &[(3, 6), (7, 1)]).unwrap();
+        sessions.join(Y, key).unwrap();
+        // Asked again for the new lobby, the first goes where the other is; the other stays.
+        assert_eq!(homed(&plan, X, "203.0.113.1"), Some(remote("sg1")), "follows its mate");
+        assert_eq!(homed(&plan, Y, "203.0.113.65"), Some(remote("sg1")));
+        assert_eq!(plan.nodes().get("seoul").unwrap().port_of(X), None, "seoul forgets it");
+        // Forced for testing: stays, whoever its mates are.
+        let (plan, sessions) = chosen(false);
+        let f = 0x7e57_0623;
+        assert_eq!(homed(&plan, f, "198.51.100.77"), Some(remote("sg1")));
+        assert_eq!(homed(&plan, X, "203.0.113.1"), Some(remote("seoul")));
+        let key = sessions.create(X, 1, &[(3, 6), (7, 1)]).unwrap();
+        sessions.join(f, key).unwrap();
+        assert_eq!(homed(&plan, f, "198.51.100.77"), Some(remote("sg1")));
     }
 
     #[test]
