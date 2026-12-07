@@ -39,3 +39,31 @@ trusted_proxies = []
 # relay_ports = "21032-21047"
 # Every player's matches through the relay, not only those who need it.
 # relay_all = false
+
+# What this server is: "server" (everything above), or "relay": a relay node that only forwards
+# match traffic between the players a matchmaking server introduces to it, with no database,
+# sign-in or HTTP (docs/hosting.md#relay-nodes). A relay node needs public_address as an IP
+# address, relay_ports and [relay_role] below.
+# role = "server"
+
+# [relay_role]
+# The matchmaking server's link port, as an IP address and port. The node opens the link.
+# mm_address = "203.0.113.1:21049"
+# This node's name on the link, as the matchmaking server knows it (1-32 letters, digits and
+# hyphens). Unset: server_id, else from public_address.
+# node_id = "relay-1"
+# The link's key: 32 random bytes (or 64 hex digits), the same as the matchmaking server's for
+# this node; in the folder of database when relative. Make one with
+#   head -c 32 /dev/urandom > relay-link.key && chmod 600 relay-link.key
+# key_file = "relay-link.key"
+# The relay ports as players reach them, when a port mapping makes them differ from relay_ports.
+# ports = "21032-21047"
+# The most a port, and the whole node, forward a second (a full server's ports take up to 2000
+# packets and 4 MiB a second each).
+# port_packets_per_second = 500
+# port_bytes_per_second = 1048576
+# node_packets_per_second = 5000
+# node_bytes_per_second = 2500000
+# Take a packet from another address of an introduced player's /24 or relayed network (WARP) for
+# that player's, when it's the only one there.
+# nearby = false

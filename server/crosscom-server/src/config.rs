@@ -90,6 +90,69 @@ pub struct Config {
     /// This server's name in the network: 1-64 letters, digits and hyphens; from `public_address`
     /// when unset.
     pub server_id: Option<String>,
+    /// What this server is: a full server (`server`, the default), or a relay node (`relay`) that
+    /// only forwards match traffic between the players a matchmaking server introduces to it (see
+    /// `relay_node.rs`), with no database, sign-in or HTTP.
+    pub role: Role,
+    /// A relay node's settings (`[relay_role]`); a full server ignores them.
+    pub relay_role: RelayRole,
+}
+
+/// What a server is (`role`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Sign-in, the game's online services, the relay and the rest.
+    #[default]
+    Server,
+    /// Only the relay's ports, for a matchmaking server that tells it whom to forward between.
+    Relay,
+}
+
+/// A relay node's settings: `[relay_role]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayRole {
+    /// The matchmaking server's link port, as an IP address and port (`203.0.113.1:21049`): the
+    /// node opens the link to it.
+    pub mm_address: Option<String>,
+    /// This node's name on the link, as the matchmaking server knows it: 1-32 letters, digits and
+    /// hyphens; unset, `server_id`, else from `public_address`.
+    pub node_id: Option<String>,
+    /// The link's key: 32 random bytes (or 64 hex digits), the same as in the matchmaking server's
+    /// entry for this node. A relative path is in the folder of `database`.
+    pub key_file: PathBuf,
+    /// The relay ports as players reach them, when a port mapping makes them differ from
+    /// `relay_ports` (as many ports, in the same order); unset, `relay_ports`.
+    pub ports: Option<String>,
+    /// The most a port forwards a second: packets, and bytes.
+    pub port_packets_per_second: u32,
+    pub port_bytes_per_second: u32,
+    /// The most the whole node forwards a second: packets, and bytes.
+    pub node_packets_per_second: u32,
+    pub node_bytes_per_second: u32,
+    /// Whether a packet from an address no introduced player is seen at is taken for the one
+    /// introduced player seen in the same /24 or relayed network (WARP). Off by default.
+    pub nearby: bool,
+}
+
+impl Default for RelayRole {
+    fn default() -> Self {
+        Self {
+            mm_address: None,
+            node_id: None,
+            key_file: "relay-link.key".into(),
+            ports: None,
+            // A quarter of a full server's per port: a match is a few dozen packets a second,
+            // with bursts as it loads.
+            port_packets_per_second: 500,
+            port_bytes_per_second: 1024 * 1024,
+            // 20 Mbit/s for the node, on a machine it shares.
+            node_packets_per_second: 5000,
+            node_bytes_per_second: 2_500_000,
+            nearby: false,
+        }
+    }
 }
 
 impl Default for Config {
@@ -124,6 +187,8 @@ impl Default for Config {
             coordinator: None,
             coordinator_token: None,
             server_id: None,
+            role: Role::Server,
+            relay_role: RelayRole::default(),
         }
     }
 }
@@ -142,7 +207,8 @@ impl Config {
     /// `CROSSCOM_PUBLIC_ADDRESS`, `CROSSCOM_LOG_LEVEL`, `CROSSCOM_SIGNUP` (`true` or `false`) and
     /// `CROSSCOM_SIGNUP_CODE` and `CROSSCOM_TRUSTED_PROXIES` (separated by commas or spaces),
     /// `CROSSCOM_ACCEPT_LOGS` (`true` or `false`), `CROSSCOM_LOGS_MAX_MB` and
-    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`, `CROSSCOM_AUTO_UPDATE`, `CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`. `var`
+    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`, `CROSSCOM_AUTO_UPDATE`, `CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`, `CROSSCOM_ROLE` (`server` or `relay`),
+    /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`. `var`
     /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
@@ -191,6 +257,22 @@ impl Config {
         if let Some(all) = var("CROSSCOM_RELAY_ALL") {
             self.relay_all = flag("CROSSCOM_RELAY_ALL", &all)?;
         }
+        if let Some(role) = var("CROSSCOM_ROLE") {
+            self.role = match role.trim() {
+                "server" => Role::Server,
+                "relay" => Role::Relay,
+                other => return Err(format!("CROSSCOM_ROLE is server or relay, not {other:?}")),
+            };
+        }
+        if let Some(address) = var("CROSSCOM_RELAY_MM_ADDRESS") {
+            self.relay_role.mm_address = Some(address.trim().into());
+        }
+        if let Some(id) = var("CROSSCOM_RELAY_NODE_ID") {
+            self.relay_role.node_id = Some(id.trim().into());
+        }
+        if let Some(file) = var("CROSSCOM_RELAY_KEY_FILE") {
+            self.relay_role.key_file = file.trim().into();
+        }
         if let Some(proxies) = var("CROSSCOM_TRUSTED_PROXIES") {
             self.trusted_proxies = proxies.split([',', ' ']).filter(|p| !p.is_empty()).map(str::to_owned).collect();
         }
@@ -224,8 +306,17 @@ impl Config {
         (dir.join("https-certificate.der"), dir.join("https-key.der"))
     }
 
-    /// Refuses a sign-up code short enough to guess, and proxies that aren't addresses.
+    /// The folder the server keeps its files in: that of `database`.
+    pub fn data_dir(&self) -> &Path {
+        self.database.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."))
+    }
+
+    /// Refuses a sign-up code short enough to guess, and proxies that aren't addresses; in relay
+    /// role, settings a relay node can't run with (see `relay_node::settings`).
     fn check(&self) -> Result<(), String> {
+        if self.role == Role::Relay {
+            crate::relay_node::settings(self)?;
+        }
         self.trusted_proxies()?;
         self.min_client()?;
         crate::federation::settings(self)?;
@@ -351,5 +442,53 @@ mod tests {
     #[test]
     fn refuses_unknown_settings() {
         assert!(toml::from_str::<Config>("auth_prot = 1").is_err());
+        assert!(toml::from_str::<Config>("[relay_role]\nmm = \"198.51.100.1:21049\"").is_err());
+    }
+
+    #[test]
+    fn a_full_server_by_default_and_a_relay_node_when_asked() {
+        assert_eq!(Config::default().role, Role::Server);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("relay-link.key"), [7u8; 32]).unwrap();
+        let text = format!(
+            "role = \"relay\"\npublic_address = \"203.0.113.10\"\ndatabase = {:?}\n[relay_role]\nmm_address = \"198.51.100.1:21049\"\n",
+            dir.path().join("crosscom.db").to_str().unwrap()
+        );
+        let config: Config = toml::from_str(&text).unwrap();
+        assert_eq!(config.role, Role::Relay);
+        let config = config.with_env(|_| None).unwrap();
+        assert_eq!(config.relay_role.port_packets_per_second, 500, "lower than a full server's by default");
+
+        // Each of these keeps a relay node from starting.
+        let refused = |change: &dyn Fn(&mut Config)| {
+            let mut c = config.clone();
+            change(&mut c);
+            c.with_env(|_| None).is_err()
+        };
+        assert!(refused(&|c| c.relay_role.mm_address = None), "no matchmaking server");
+        assert!(refused(&|c| c.relay_role.mm_address = Some("mm.example:21049".into())), "a name, not an address");
+        assert!(refused(&|c| c.relay_role.mm_address = Some("198.51.100.1".into())), "no port");
+        assert!(refused(&|c| c.public_address = "relay.example".into()), "a name, not an address");
+        assert!(refused(&|c| c.relay_role.key_file = "missing.key".into()), "no key");
+        assert!(refused(&|c| c.relay_ports = Some("off".into())), "no ports");
+        assert!(refused(&|c| c.relay_role.ports = Some("30000-30001".into())), "advertised ports of another count");
+        assert!(refused(&|c| c.relay_role.node_id = Some("a-name-far-too-long-for-the-relay-link".into())));
+        assert!(refused(&|c| c.relay_role.port_packets_per_second = 0));
+        assert!(refused(&|c| c.relay_role.port_bytes_per_second = 64 * 1024 * 1024), "above a full server's");
+        assert!(refused(&|c| c.relay_role.node_bytes_per_second = 0));
+
+        // From the environment, as a container is set up.
+        let key = dir.path().join("relay-link.key");
+        let env = |name: &str| match name {
+            "CROSSCOM_ROLE" => Some("relay".to_string()),
+            "CROSSCOM_PUBLIC_ADDRESS" => Some("203.0.113.10".to_string()),
+            "CROSSCOM_RELAY_MM_ADDRESS" => Some("198.51.100.1:21049".to_string()),
+            "CROSSCOM_RELAY_NODE_ID" => Some("seoul".to_string()),
+            "CROSSCOM_RELAY_KEY_FILE" => Some(key.to_str().unwrap().to_string()),
+            _ => None,
+        };
+        let config = Config::default().with_env(env).unwrap();
+        assert_eq!((config.role, config.relay_role.node_id.as_deref()), (Role::Relay, Some("seoul")));
+        assert!(Config::default().with_env(|n| (n == "CROSSCOM_ROLE").then(|| "proxy".into())).is_err());
     }
 }
