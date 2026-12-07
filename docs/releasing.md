@@ -162,8 +162,9 @@ By hand, the same steps are:
 The release workflow (`.github/workflows/release.yml`):
 - checks the tag matches `release.toml`, and that the tag's commit is on `main` (a tag anywhere
   else builds nothing);
-- builds the client DLLs and the launcher with them inside on a Windows runner, the server on
-  Linux, and `THIRD-PARTY-NOTICES.txt` (`scripts/notices.sh`, with cargo-about and `about.toml`);
+- builds the client DLLs and the launcher with them inside on a Windows runner, the server and
+  the network's coordinator (`crosscom-coordinator-linux-x86_64`) on Linux, and
+  `THIRD-PARTY-NOTICES.txt` (`scripts/notices.sh`, with cargo-about and `about.toml`);
 - writes `SHA256SUMS` and attests each file's build provenance;
 - scans the files with VirusTotal (`scripts/virustotal.sh`; needs the `VT_API_KEY` secret, a
   free VirusTotal account's key: without it, the notes link each file's report by its hash);
@@ -266,3 +267,8 @@ has two ignored tests (`cargo test -p crosscom-launcher -- --ignored live_`) for
 
 Update the community test network to the release's server image, by its digest from `IMAGE`, and
 check `/api/info` reports the new version.
+
+The coordinator (`crosscom-coordinator-linux-x86_64`) isn't a member of itself, so nothing
+updates it: when a release changes it, download it with `SHA256SUMS` and `SHA256SUMS.sig`, check
+them with `verify-release.sh`, swap it in and restart its service
+([hosting.md](hosting.md#running-a-coordinator)).

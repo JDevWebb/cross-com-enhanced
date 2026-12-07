@@ -740,6 +740,27 @@ kills the old secret and lets the next join with the token (put it back in the s
 taken out) take the id, once. The admin does the same when a server's host may have been
 compromised.
 
+### Running a coordinator
+
+Each release carries the coordinator for Linux x86_64, `crosscom-coordinator-linux-x86_64`,
+signed with the rest. Download it with `SHA256SUMS` and `SHA256SUMS.sig`, check them with
+`verify-release.sh` ([releasing.md](releasing.md#checking-a-download)), and install it. It isn't
+a member of itself, so nothing updates it: a new release is put in the same way, then its service
+restarted. It keeps everything in one SQLite file, and the admin's commands work on that file
+(`crosscom-coordinator` with no command lists them).
+
+```sh
+crosscom-coordinator --db /var/lib/cross-com-coordinator/coordinator.db serve \
+  --listen 127.0.0.1:8710 --trusted-proxies 127.0.0.1,::1
+crosscom-coordinator --db /var/lib/cross-com-coordinator/coordinator.db join-token --new
+```
+
+It listens on loopback, for a reverse proxy on the same machine to give it HTTPS. Name that proxy
+in `--trusted-proxies`, as for a server's `trusted_proxies`: the join limit, the log and pinned
+addresses then go by the caller's address from `X-Forwarded-For`, which is believed from those
+addresses only. A server on the same machine can reach it straight, at `http://127.0.0.1:8710`;
+pin that one to `127.0.0.1`.
+
 ### Older clients
 
 A server refuses launchers and game clients older than its own release (from 0.1.4: they say
