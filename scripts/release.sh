@@ -35,6 +35,19 @@ case "$VERSION" in *-dev*) die "a release can't be a -dev version" ;; esac
 prerelease=0
 case "$VERSION" in *-*) prerelease=1 ;; esac
 
+# Whether the files in the working tree (new files too, without ignored ones and Syncthing's
+# temporary copies) are exactly the tree of commit $1: the work was synced here as files, with the
+# commits coming through GitHub.
+same_files() {
+  local idx rc
+  idx=$(mktemp -u)
+  GIT_INDEX_FILE=$idx git read-tree "$1" && GIT_INDEX_FILE=$idx git add -A -- . ':(exclude,glob)**/.syncthing.*.tmp' >/dev/null 2>&1 &&
+    [ "$(GIT_INDEX_FILE=$idx git write-tree)" = "$(git rev-parse "$1^{tree}")" ]
+  rc=$?
+  rm -f "$idx"
+  return $rc
+}
+
 # The run of a workflow for a commit, once GitHub has started it, watched to the end. Fails if it
 # didn't succeed.
 wait_for() {
@@ -52,15 +65,35 @@ wait_for() {
 
 say "Checking main"
 [ "$(git rev-parse --abbrev-ref HEAD)" = main ] || die "not on main"
-[ -z "$(git status --porcelain)" ] || die "the working tree has changes; commit or stash them"
+# .git isn't shared between the machines (Syncthing ignores it): a lock left here is this
+# machine's own, from a git that died.
+[ ! -e "$(git rev-parse --git-path index.lock)" ] || die "$(git rev-parse --git-path index.lock) is left over: if no git is running, delete it"
 remote=""
 if git ls-remote --exit-code --heads "$PUSH_URL" main >/dev/null 2>&1; then
   git fetch -q "$PUSH_URL" main
   remote=$(git rev-parse FETCH_HEAD)
-  git merge-base --is-ancestor "$remote" HEAD || die "GitHub's main has commits this one hasn't; pull first"
+  if [ "$(git rev-parse HEAD)" != "$remote" ] && ! git merge-base --is-ancestor "$remote" HEAD; then
+    if git merge-base --is-ancestor HEAD "$remote"; then
+      # Behind GitHub: the usual case on the machine with the key when the work was done on another
+      # one (the working files sync, the commits come through GitHub). If the files here are exactly
+      # GitHub's, just move to its commits; anything else is for a person to look at.
+      behind=$(git rev-list --count "HEAD..$remote")
+      if same_files "$remote"; then
+        echo "This checkout is $behind commit(s) behind GitHub's main, and its files are exactly GitHub's."
+        ask "Move to GitHub's main (git reset --hard ${remote:0:7})?" || exit 1
+        git reset -q --hard "$remote"
+      else
+        die "GitHub's main is $behind commit(s) ahead, and this checkout's files differ from it (git status, git diff ${remote:0:7}): commit or stash them, then git pull"
+      fi
+    else
+      die "this main and GitHub's have diverged (each has commits the other hasn't): look at git log --oneline --left-right HEAD...${remote:0:7}"
+    fi
+  fi
 else
   ask "GitHub has no main yet: this is the first push. Go on?" || exit 1
 fi
+# (Syncthing's half-copied files, .syncthing.*.tmp, are not changes.)
+[ -z "$(git status --porcelain | grep -vE '^\?\? (.*/)?\.syncthing\..*\.tmp$' || true)" ] || die "the working tree has changes; commit or stash them"
 ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || die "$TAG already exists here"
 [ -z "$(git ls-remote --tags "$PUSH_URL" "refs/tags/$TAG" 2>/dev/null)" ] || die "$TAG already exists on GitHub"
 current=$(sed -n 's/^version = "\(.*\)"$/\1/p' release.toml)

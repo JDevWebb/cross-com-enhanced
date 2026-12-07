@@ -138,6 +138,15 @@ It checks `main` is clean, that nothing private is in any commit (`scripts/check
 again for the two version commits, or for a push that only changes release notes: the release
 workflow builds the tag itself.
 
+The work and the release key can be on different machines. The working files may be shared
+between them (Syncthing), but `.git` is not: the commits travel through GitHub. So push `main` from
+the machine where the work was done (`git push origin main`), then run `release.sh` on the key's
+machine. If that checkout is behind GitHub's `main` and its files are exactly GitHub's (the
+shared copy of those commits), the script says so and asks before moving to GitHub's commits
+(`git reset --hard`); if the files differ, or the two `main`s have diverged, it stops and says
+what to look at. It also stops on a `.git/index.lock` left behind by a git that died, and
+ignores Syncthing's half-copied `.syncthing.*.tmp` files.
+
 By hand, the same steps are:
 
 1. Drop the suffix in `release.toml` (e.g. `0.1.0`) and commit it.
