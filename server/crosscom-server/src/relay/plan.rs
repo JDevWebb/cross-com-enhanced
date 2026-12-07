@@ -703,7 +703,7 @@ impl Plan {
         } else {
             NodeId::Local
         };
-        let pairing = pair_node(pa, pb, || self.sessions.host_between(a, b), &unpinned);
+        let pairing = pair_node(pa, pb, || self.host_of(a, b), &unpinned);
         let node = self.nodes().settle(&pairing.node, pairing.strict, self.local.is_some(), &[a, b], now);
         if let (true, Some(node)) = (free, &node) {
             let mut kept = lock(&self.unpinned);
@@ -719,6 +719,21 @@ impl Plan {
             }
         }
         node
+    }
+
+    /// The host of a pair whose pins conflict: the one hosting a session the other is in, chose
+    /// or is invited to; else, when only one of them hosts a session a search offers, that one.
+    /// A search hands out the host's URLs before the searcher has chosen its session: without
+    /// the second rule that pair went to the lower pid's node then (a port there for nothing,
+    /// and the conflict logged as carried by it), and to the host's from the join on.
+    fn host_of(&self, a: u32, b: u32) -> Option<u32> {
+        self.sessions
+            .host_between(a, b)
+            .or_else(|| match (self.sessions.hosts_public(a), self.sessions.hosts_public(b)) {
+                (true, false) => Some(a),
+                (false, true) => Some(b),
+                _ => None,
+            })
     }
 
     /// Whether `url` is `pid`'s relay URL on any node.
@@ -1522,7 +1537,10 @@ mod tests {
         // Pinned to different nodes: the host's, counted as a conflict.
         plan.pin(A, remote("seoul"));
         plan.pin(C, remote("sg1"));
-        let key = sessions.create(C, 1, &[(3, 6), (7, 1)]).unwrap();
+        // C hosts a lobby a search offers: found by A's search, before A chose it, they already
+        // meet on C's node (not on the lower pid's).
+        let key = sessions.create(C, 1, &[(3, 6), (7, 0)]).unwrap();
+        assert_eq!(plan.pair(A, seen("203.0.113.1"), C, seen("203.0.113.65"), now), Some(remote("sg1")), "found by a search");
         sessions.join(A, key).unwrap();
         assert_eq!(plan.pair(A, seen("203.0.113.1"), C, seen("203.0.113.65"), now), Some(remote("sg1")));
         assert!(plan.conflicted(A, C) && plan.conflicted(C, A));
