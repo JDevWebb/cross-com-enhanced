@@ -534,6 +534,36 @@ key_file = "relay-link.key"           # CROSSCOM_RELAY_KEY_FILE
   table and is sent the new one. `crosscom-server` commands other than serving (`add-account`
   and the like) don't run on a relay node.
 
+**On the matchmaking server**, each node is listed in `[relay_nodes]`, with the UDP port their
+links come to. Without `link` (the default) the server uses no nodes, only its own relay.
+
+```toml
+[relay_nodes]
+link = "0.0.0.0:21049"                # UDP; CROSSCOM_RELAY_LINK
+
+[[relay_nodes.nodes]]
+id = "relay-1"                        # the node's node_id
+address = "203.0.113.10"              # its public_address: players reach it there, its link comes from it
+ports = "21032-21047"                 # optional: its relay ports must then be exactly these
+key_file = "relay-1.key"              # the node's key (or key = "64 hex digits")
+region = "Singapore"                  # optional, for the log
+```
+
+- **Firewall:** the link port takes UDP from the nodes' addresses only; nothing else is opened.
+  A datagram from another address, or not sealed with that node's key, is dropped.
+- **The log** says when a node links, says hello (its release and ports) and is up, and when it
+  goes down (`Relay node ... down`: silent for 15 seconds; new pairs then go to another node, or
+  to the server's own relay). A node whose address or ports aren't as configured is refused
+  (`... not used`). Every ten minutes, a node that did something gets a line of counters: packets
+  forwarded, pairs relayed, refusals, packets that came before their introduction.
+- **Restarts:** the server keeps `relay-link-mm.epoch` beside the database. After it restarts,
+  each node forgets its table at its next report (within 5 seconds), so matches relayed by a
+  node end with a restart of the matchmaking server, as they do through its own relay.
+- **Which node:** a pair always meets on one node, and a player whose game was given its relay
+  URL by the server stays on that node. A player on the server's own machine, its LAN or a VPN,
+  or on a relayed network (WARP), always uses the server's own relay. When a node has no port
+  left for a pair, the pair goes to the next node up, then to the server's own relay.
+
 ## Connection records
 
 Players' games connect to each other, and the game doesn't tell the server when they can't: a
@@ -552,7 +582,11 @@ seconds is recorded as `unreached`. Each record also has what both
 players' clients said about their routers: whether they forward the game's port, and how they map
 ports (consistent, or symmetric: a port per destination, which other players mostly can't punch
 through). Records name players by account, with no addresses, and are kept in the database for
-90 days. A join that ends early is also logged (`... ended after 33 s: left`).
+90 days. A join that ends early is also logged (`... ended after 33 s: left`). When the two
+players' games reached each other through a relay, the record names it (`local` for the
+server's own, else the relay node's id) and the summary counts joins by it; it's the relay
+their games last went through while both were signed in, so a join made directly between two
+players relayed earlier that evening may be counted as relayed.
 
 **Reading them:**
 
