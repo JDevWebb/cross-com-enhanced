@@ -18,7 +18,7 @@ use crosscom_coordinator::store::Store;
 
 const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
   serve [--listen ADDRESS] [--no-github] [--trusted-proxies LIST]
-                                           run the service (default 127.0.0.1:8700; put HTTPS in front). LIST: the
+                                           run the service (default 127.0.0.1:8710; put HTTPS in front). LIST: the
                                            reverse proxies (addresses or networks, such as 127.0.0.1,::1) whose
                                            X-Forwarded-For names the caller; none by default
   status                                   the rollout and the member servers
@@ -73,7 +73,7 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
     let t = now();
     match args {
         ["serve", rest @ ..] => {
-            let mut listen = "127.0.0.1:8700".to_owned();
+            let mut listen = "127.0.0.1:8710".to_owned();
             let mut github = true;
             let mut trusted = Trusted::default();
             let mut it = rest.iter();
