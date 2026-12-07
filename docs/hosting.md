@@ -559,10 +559,12 @@ region = "Singapore"                  # optional, for the log
 - **Restarts:** the server keeps `relay-link-mm.epoch` beside the database. After it restarts,
   each node forgets its table at its next report (within 5 seconds), so matches relayed by a
   node end with a restart of the matchmaking server, as they do through its own relay.
-- **Which node:** a pair always meets on one node, and a player whose game was given its relay
-  URL by the server stays on that node. A player on the server's own machine, its LAN or a VPN,
-  or on a relayed network (WARP), always uses the server's own relay. When a node has no port
-  left for a pair, the pair goes to the next node up, then to the server's own relay.
+- **Which node:** not chosen by region yet. While the matchmaking server has its own relay, it
+  carries every player and the nodes only link and report; with `relay_ports = "off"` there,
+  players who need a relay go to the first node up with room, and those who can't use a node (on
+  the server's machine, its LAN or a VPN, or on a relayed network such as WARP) aren't relayed.
+  Either way, a pair always meets on one node, and a player whose game was given its relay URL
+  stays on that URL's node.
 
 ## Connection records
 

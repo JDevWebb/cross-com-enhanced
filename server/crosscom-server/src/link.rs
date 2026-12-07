@@ -50,7 +50,7 @@
 //!   later without breaking older readers.
 //! - `gen` doesn't wrap: four billion reassignments of one port won't happen.
 
-// Not wired into the server yet: the relay role and MM's link server use it next.
+// Each end of the link uses only its half of this, and some of it only tests reach.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;

@@ -28,7 +28,7 @@
 //!   handed at once to the push hook when there is one ([`set_push`]), before the caller goes on.
 //! - Players are relayed after a failed join only while there is a relay (as before).
 
-// The remote side is reached only by the tests until nodes register (the link server).
+// Some of the remote side is reached only by tests until players are homed on nodes by region.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -376,11 +376,12 @@ impl Remote {
                     .peers
                     .iter()
                     .filter_map(|(pid, p)| {
+                        // At most `PEER_HOLDS` (600 s), as every hold the server gives.
                         let left = PEER_HOLDS.checked_sub(p.heard.elapsed())?;
                         Some(SnapPeer {
                             pid: *pid,
                             seen: p.seen,
-                            hold_left_s: u32::try_from(left.as_secs()).unwrap_or(u32::MAX).min(crate::link::MAX_HOLD_S),
+                            hold_left_s: u32::try_from(left.as_secs()).unwrap_or(u32::MAX),
                         })
                     })
                     .collect(),
