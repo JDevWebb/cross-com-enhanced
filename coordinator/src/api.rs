@@ -5,7 +5,9 @@
 //!   current secret as `Authorization: Bearer` (it gets a new one), or an admin's `reset-server`
 //!   since, so the token alone can't take a member over.
 //! - `POST /v1/heartbeat` with `Authorization: Bearer <secret>` and `{"version", "auto_update",
-//!   "players_online", "updater": {"state", "version", "at"}}`: every 30 seconds or so. The answer is
+//!   "players_online", "relay_ports_in_use", "updater": {"state", "version", "at"}}` (all but
+//!   `version` optional; anything else, such as a role it claims, is ignored: the admin sets role,
+//!   region, ports and pinned address): every 30 seconds or so. The answer is
 //!   `{}`, or `{"update": {"version": "0.2.0", "rollback": false}}` when the server should move to
 //!   that release (it passes it to its root updater, which checks the release against the release
 //!   key: this only says which and when).
@@ -121,6 +123,18 @@ fn caller(app: &App, req: &Request) -> Result<IpAddr, Reply> {
     })
 }
 
+/// Refuses a member's join or heartbeat from anywhere but the address the admin pinned it to.
+fn from_pinned(app: &App, id: &str, from: IpAddr) -> Result<(), Reply> {
+    match app.store.pinned_ip(id) {
+        Ok(Some(pinned)) if pinned != from => Err(error(StatusCode::FORBIDDEN, "this server is pinned to another address")),
+        Ok(_) => Ok(()),
+        Err(e) => {
+            eprintln!("{e}");
+            Err(error(StatusCode::INTERNAL_SERVER_ERROR, "couldn't read the server"))
+        }
+    }
+}
+
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(AUTHORIZATION)?
@@ -166,6 +180,10 @@ async fn join(State(app): State<Arc<App>>, req: Request) -> Reply {
         return error(StatusCode::FORBIDDEN, "that isn't this network's join token");
     }
     let id = ask.server_id.chars().take(64).collect::<String>().escape_debug().to_string();
+    if let Err(e) = from_pinned(&app, &ask.server_id, from) {
+        eprintln!("A join as {id} from {from}, not its pinned address: refused");
+        return e;
+    }
     match app.store.join(&ask.token, &ask.server_id, current.as_deref(), now) {
         Ok(secret) => {
             eprintln!("{id} joined from {from}");
@@ -190,6 +208,9 @@ struct Beat {
     auto_update: bool,
     #[serde(default)]
     players_online: u32,
+    /// Its relay's ports in use (a server that doesn't say has none).
+    #[serde(default)]
+    relay_ports_in_use: u32,
     #[serde(default)]
     updater: Option<UpdaterIn>,
 }
@@ -220,6 +241,10 @@ async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
         }
         return error(StatusCode::UNAUTHORIZED, "not a member: join first");
     };
+    if let Err(e) = from_pinned(&app, &id, from) {
+        eprintln!("A heartbeat for {id} from {from}, not its pinned address: refused");
+        return e;
+    }
     {
         let mut last = app.last_beat.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if last.get(&id).is_some_and(|t| now - t < MIN_GAP) {
@@ -245,13 +270,14 @@ async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
         }),
         None => None,
     };
-    if !version_ok(&beat.version) || beat.players_online > 100_000 {
-        return error(StatusCode::BAD_REQUEST, "that version or player count isn't one a server has");
+    if !version_ok(&beat.version) || beat.players_online > 100_000 || beat.relay_ports_in_use > 65_535 {
+        return error(StatusCode::BAD_REQUEST, "that version, player count or port count isn't one a server has");
     }
     let report = Report {
         version: &beat.version,
         auto_update: beat.auto_update,
         players: beat.players_online,
+        relay_ports: beat.relay_ports_in_use,
         updater: updater.as_ref(),
     };
     if app.store.heartbeat(&id, &report, now).is_err() {
@@ -275,7 +301,9 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
+    use crate::rollout::Role;
     use crate::rollout::Stage;
+    use crate::store::Setting;
 
     /// Behind a proxy on this machine.
     const PROXY: &str = "127.0.0.1";
@@ -362,6 +390,64 @@ mod tests {
         );
         let secret = joined(&app, &token, "eu1").await;
         assert!(!secret.is_empty(), "junk from elsewhere doesn't keep a real server out");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_member_is_taken_only_from_its_address() {
+        let (app, token) = app();
+        let secret = joined(&app, &token, "seoul").await;
+        app.store.set("seoul", &Setting::PinnedIp(Some("198.51.100.7".parse().unwrap()))).unwrap();
+        let beat_via = |peer: &'static str, forwarded: Option<&'static str>| {
+            app.last_beat.lock().unwrap().clear();
+            let (app, secret) = (&app, &secret);
+            async move { call_from(app, peer, forwarded, "/v1/heartbeat", Some(secret), &beat("0.1.9", 0)).await.0 }
+        };
+        assert_eq!(beat_via("198.51.100.7", None).await, StatusCode::OK, "straight");
+        assert_eq!(beat_via(PROXY, Some("198.51.100.7")).await, StatusCode::OK, "through the proxy");
+        assert_eq!(beat_via(SOMEONE, None).await, StatusCode::FORBIDDEN, "its secret, from elsewhere");
+        assert_eq!(beat_via(SOMEONE, Some("198.51.100.7")).await, StatusCode::FORBIDDEN, "claiming the address itself");
+        assert_eq!(beat_via(PROXY, None).await, StatusCode::FORBIDDEN, "the proxy's own address isn't the member's");
+        // After a reset, the token joins it again only from that address too.
+        app.store.reset_server("seoul").unwrap();
+        let ask = json!({"token": token, "server_id": "seoul"}).to_string();
+        assert_eq!(call_from(&app, SOMEONE, None, "/v1/join", None, &ask).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call_from(&app, PROXY, Some("198.51.100.7"), "/v1/join", None, &ask).await.0, StatusCode::OK);
+        // A member on the coordinator's own machine is pinned to loopback.
+        let eu1 = joined(&app, &token, "eu1").await;
+        app.store.set("eu1", &Setting::PinnedIp(Some("127.0.0.1".parse().unwrap()))).unwrap();
+        assert_eq!(call_from(&app, PROXY, None, "/v1/heartbeat", Some(&eu1), &beat("0.1.9", 0)).await.0, StatusCode::OK);
+        app.last_beat.lock().unwrap().clear();
+        assert_eq!(
+            call_from(&app, PROXY, Some("198.51.100.9"), "/v1/heartbeat", Some(&eu1), &beat("0.1.9", 0)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn a_member_reports_relay_ports_but_cant_set_what_it_is() {
+        let (app, token) = app();
+        let secret = joined(&app, &token, "seoul").await;
+        app.store.set("seoul", &Setting::Role(Role::Relay)).unwrap();
+        app.store.with_rollout(|r| rollout::release_found(r, "0.2.0", 1_000_000 - rollout::QUIET_WAIT)).unwrap();
+        let claims = json!({"version": "0.1.9", "players_online": 0, "relay_ports_in_use": 2, "auto_update": true,
+                            "role": "mm", "enabled": true, "region": "eu", "pinned_ip": "203.0.113.1"});
+        let (s, v) = call(&app, "/v1/heartbeat", Some(&secret), &claims.to_string()).await;
+        assert_eq!((s, v), (StatusCode::OK, json!({})), "ports in use on a relay: not told, even long into the rollout");
+        let m = &app.store.members().unwrap()[0];
+        assert_eq!(
+            (m.role, m.enabled, m.region.as_deref(), m.pinned_ip.as_deref(), m.relay_ports),
+            (Role::Relay, false, None, None, 2)
+        );
+        app.last_beat.lock().unwrap().clear();
+        let (_, v) = call(&app, "/v1/heartbeat", Some(&secret), &beat("0.1.9", 0)).await;
+        assert_eq!(
+            v,
+            json!({"update": {"version": "0.2.0", "rollback": false}}),
+            "an older server that doesn't say has none in use"
+        );
+        app.last_beat.lock().unwrap().clear();
+        let too_many = json!({"version": "0.1.9", "relay_ports_in_use": 70_000}).to_string();
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&secret), &too_many).await.0, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

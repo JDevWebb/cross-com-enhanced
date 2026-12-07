@@ -727,6 +727,12 @@ how many players are on it and how its updater did, every 30 seconds. The coordi
 the release and when: the updater checks it against the release key, so a coordinator can't have
 a server run anything unsigned. A Windows server isn't a member: it updates itself as it starts.
 
+What a server is in the network (its role: `mm`, `relay` or `game`), its region, its relay ports,
+whether matchmaking may use it, and the one address it may report from are set by the network's
+admin on the coordinator, never by the server. A server pinned to an address is refused from any
+other. A relay's ports in use count as players for updates: a relay node isn't told to update
+while matches go through it, however long the rollout has run.
+
 The token only ever makes a new member: an id that has joined is taken again only with that
 server's own secret, however long it has been silent. A server that lost `coordinator-credentials`
 says so in its log; the network's admin then runs `crosscom-coordinator reset-server ID`, which

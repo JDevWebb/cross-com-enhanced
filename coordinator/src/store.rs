@@ -3,6 +3,7 @@
 //! service and the admin's commands share the file, so a command takes effect at the service's next
 //! tick with no other channel.
 
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -14,6 +15,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::rollout::Member;
+use crate::rollout::Role;
 use crate::rollout::Rollout;
 use crate::rollout::Stage;
 use crate::rollout::Updater;
@@ -38,7 +40,22 @@ pub struct Report<'a> {
     pub version: &'a str,
     pub auto_update: bool,
     pub players: u32,
+    /// Its relay's ports in use.
+    pub relay_ports: u32,
     pub updater: Option<&'a Updater>,
+}
+
+/// What the admin sets for a member (never the member itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Setting {
+    Role(Role),
+    /// A region code ([`valid_region`]), or none.
+    Region(Option<String>),
+    /// The only address its joins and heartbeats are taken from, or none.
+    PinnedIp(Option<IpAddr>),
+    /// Its relay ports ([`port_range`]), or none.
+    Ports(Option<String>),
+    Enabled(bool),
 }
 
 #[must_use]
@@ -90,6 +107,7 @@ impl Store {
                note TEXT NOT NULL, rollback INTEGER NOT NULL);",
         )
         .map_err(|e| e.to_string())?;
+        add_columns(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -175,7 +193,7 @@ impl Store {
     pub fn heartbeat(&self, id: &str, report: &Report<'_>, now: i64) -> Result<(), String> {
         self.db()
             .execute(
-                "UPDATE servers SET version = ?2, auto_update = ?3, players = ?4, last_seen = ?5, updater_state = ?6, updater_version = ?7, updater_at = ?8 WHERE id = ?1",
+                "UPDATE servers SET version = ?2, auto_update = ?3, players = ?4, last_seen = ?5, updater_state = ?6, updater_version = ?7, updater_at = ?8, relay_ports = ?9 WHERE id = ?1",
                 params![
                     id,
                     report.version,
@@ -184,7 +202,8 @@ impl Store {
                     now,
                     report.updater.map(|u| u.state.as_str()),
                     report.updater.map(|u| u.version.as_str()),
-                    report.updater.map(|u| u.at)
+                    report.updater.map(|u| u.at),
+                    report.relay_ports
                 ],
             )
             .map(|_| ())
@@ -196,7 +215,10 @@ impl Store {
     pub fn members(&self) -> Result<Vec<Member>, String> {
         let db = self.db();
         let mut stmt = db
-            .prepare("SELECT id, version, auto_update, players, last_seen, updater_state, updater_version, updater_at, cleared_at FROM servers ORDER BY id")
+            .prepare(
+                "SELECT id, version, auto_update, players, last_seen, updater_state, updater_version, updater_at, cleared_at,
+                        relay_ports, role, region, pinned_ip, ports, enabled FROM servers ORDER BY id",
+            )
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -207,6 +229,7 @@ impl Store {
                     version: r.get(1)?,
                     auto_update: r.get(2)?,
                     players: r.get(3)?,
+                    relay_ports: r.get(9)?,
                     last_seen: r.get(4)?,
                     updater: state.zip(version).map(|(state, version)| Updater {
                         state,
@@ -214,6 +237,11 @@ impl Store {
                         at: r.get::<_, Option<i64>>(7).ok().flatten().unwrap_or(0),
                     }),
                     cleared: r.get(8)?,
+                    role: Role::parse(&r.get::<_, String>(10)?).unwrap_or_default(),
+                    region: r.get(11)?,
+                    pinned_ip: r.get(12)?,
+                    ports: r.get(13)?,
+                    enabled: r.get(14)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -229,6 +257,44 @@ impl Store {
                 params![id],
             )
             .map_err(|e| e.to_string())
+    }
+
+    /// The admin sets something for a member. Gives whether there's such a member.
+    pub fn set(&self, id: &str, setting: &Setting) -> Result<bool, String> {
+        let (column, value): (&str, rusqlite::types::Value) = match setting {
+            Setting::Role(r) => ("role", r.name().to_owned().into()),
+            Setting::Region(r) => {
+                if r.as_deref().is_some_and(|r| !valid_region(r)) {
+                    return Err("a region is 1-16 lower-case letters, digits and hyphens (such as eu or asia-ne)".into());
+                }
+                ("region", r.clone().into())
+            }
+            Setting::PinnedIp(ip) => ("pinned_ip", ip.map(|ip| ip.to_canonical().to_string()).into()),
+            Setting::Ports(p) => {
+                let kept = match p {
+                    Some(p) => Some(port_range(p).ok_or("ports are a range such as 21032-21047, or one port")?),
+                    None => None,
+                };
+                ("ports", kept.into())
+            }
+            Setting::Enabled(on) => ("enabled", i64::from(*on).into()),
+        };
+        self.db()
+            .execute(&format!("UPDATE servers SET {column} = ?2 WHERE id = ?1"), params![id, value])
+            .map(|n| n > 0)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The address a member's joins and heartbeats must come from, if the admin pinned one.
+    pub fn pinned_ip(&self, id: &str) -> Result<Option<IpAddr>, String> {
+        let kept: Option<Option<String>> = self
+            .db()
+            .query_row("SELECT pinned_ip FROM servers WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .map_err(|e| e.to_string())?;
+        kept.flatten()
+            .map(|ip| ip.parse().map_err(|_| format!("{id}'s pinned address {ip:?} isn't one")))
+            .transpose()
     }
 
     pub fn remove_server(&self, id: &str) -> Result<bool, String> {
@@ -270,6 +336,48 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())?;
         Ok(out)
     }
+}
+
+/// Columns added to `servers` since the first release, for files made before them: what the admin
+/// sets for a member, and its relay ports in use.
+const ADDED: [(&str, &str); 6] = [
+    ("role", "TEXT NOT NULL DEFAULT 'none'"),
+    ("region", "TEXT"),
+    ("pinned_ip", "TEXT"),
+    ("ports", "TEXT"),
+    ("enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("relay_ports", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn add_columns(conn: &Connection) -> Result<(), String> {
+    let have: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info('servers')").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    for (name, kind) in ADDED {
+        if !have.iter().any(|h| h == name) {
+            conn.execute_batch(&format!("ALTER TABLE servers ADD COLUMN {name} {kind}")).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// A region code: 1-16 lower-case letters, digits and hyphens (`eu`, `asia-ne`).
+#[must_use]
+pub fn valid_region(region: &str) -> bool {
+    (1..=16).contains(&region.len()) && region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A port range, `21032-21047` or one port, as kept: `None` if it isn't one.
+#[must_use]
+pub fn port_range(text: &str) -> Option<String> {
+    let port = |p: &str| p.trim().parse::<u16>().ok().filter(|&p| p > 0);
+    let (first, last) = match text.split_once('-') {
+        Some((a, b)) => (port(a)?, port(b)?),
+        None => (port(text)?, port(text)?),
+    };
+    (first <= last).then(|| if first == last { first.to_string() } else { format!("{first}-{last}") })
 }
 
 fn read_rollout(conn: &Connection) -> Result<Rollout, String> {
@@ -314,8 +422,99 @@ mod tests {
             version,
             auto_update: true,
             players: 2,
+            relay_ports: 0,
             updater: None,
         }
+    }
+
+    #[test]
+    fn the_admin_sets_role_region_address_ports_and_the_switch() {
+        let s = Store::memory().unwrap();
+        let token = s.new_join_token().unwrap();
+        s.join(&token, "seoul", None, 1).unwrap();
+        let m = &s.members().unwrap()[0];
+        assert_eq!(
+            (m.role, &m.region, &m.pinned_ip, &m.ports, m.enabled),
+            (Role::None, &None, &None, &None, false),
+            "nothing until the admin says"
+        );
+        assert!(s.set("seoul", &Setting::Role(Role::Relay)).unwrap());
+        assert!(s.set("seoul", &Setting::Region(Some("asia-ne".into()))).unwrap());
+        assert!(s.set("seoul", &Setting::PinnedIp(Some("::ffff:198.51.100.7".parse().unwrap()))).unwrap());
+        assert!(s.set("seoul", &Setting::Ports(Some(" 21032 - 21047".into()))).unwrap());
+        assert!(s.set("seoul", &Setting::Enabled(true)).unwrap());
+        assert!(!s.set("nobody", &Setting::Enabled(true)).unwrap());
+        assert!(s.set("seoul", &Setting::Region(Some("Asia NE".into()))).is_err());
+        assert!(s.set("seoul", &Setting::Ports(Some("21047-21032".into()))).is_err());
+        assert!(s.set("seoul", &Setting::Ports(Some("0".into()))).is_err());
+        let m = &s.members().unwrap()[0];
+        assert_eq!(
+            (m.role, m.region.as_deref(), m.pinned_ip.as_deref(), m.ports.as_deref(), m.enabled),
+            (Role::Relay, Some("asia-ne"), Some("198.51.100.7"), Some("21032-21047"), true)
+        );
+        assert_eq!(s.pinned_ip("seoul").unwrap(), Some("198.51.100.7".parse().unwrap()));
+        assert_eq!(s.pinned_ip("nobody").unwrap(), None);
+        // A heartbeat changes none of it, and keeps the relay's ports in use.
+        s.heartbeat(
+            "seoul",
+            &Report {
+                relay_ports: 3,
+                ..report("0.2.0")
+            },
+            5,
+        )
+        .unwrap();
+        let m = &s.members().unwrap()[0];
+        assert_eq!((m.role, m.enabled, m.relay_ports), (Role::Relay, true, 3));
+        // Taken off again.
+        s.set("seoul", &Setting::PinnedIp(None)).unwrap();
+        s.set("seoul", &Setting::Region(None)).unwrap();
+        assert_eq!(s.pinned_ip("seoul").unwrap(), None);
+        assert_eq!(s.members().unwrap()[0].region, None);
+        // A reset keeps them: it's the same member.
+        s.reset_server("seoul").unwrap();
+        s.join(&token, "seoul", None, 9).unwrap();
+        assert_eq!(s.members().unwrap()[0].role, Role::Relay);
+    }
+
+    #[test]
+    fn a_file_from_before_roles_gets_the_new_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE servers (
+                   id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, joined_at INTEGER NOT NULL,
+                   version TEXT NOT NULL DEFAULT '', auto_update INTEGER NOT NULL DEFAULT 0,
+                   players INTEGER NOT NULL DEFAULT 0, last_seen INTEGER NOT NULL DEFAULT 0,
+                   updater_state TEXT, updater_version TEXT, updater_at INTEGER, cleared_at INTEGER);
+                 INSERT INTO servers (id, secret_hash, joined_at, version) VALUES ('eu1', 'h', 1, '0.1.12');",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let m = &s.members().unwrap()[0];
+        assert_eq!(
+            (m.id.as_str(), m.version.as_str(), m.role, m.enabled, m.relay_ports),
+            ("eu1", "0.1.12", Role::None, false, 0)
+        );
+        drop(s);
+        // And opening it again changes nothing.
+        let s = Store::open(&path).unwrap();
+        assert!(s.set("eu1", &Setting::Role(Role::Mm)).unwrap());
+    }
+
+    #[test]
+    fn port_ranges_and_regions() {
+        assert_eq!(port_range("21032-21047").as_deref(), Some("21032-21047"));
+        assert_eq!(port_range("21032").as_deref(), Some("21032"));
+        assert_eq!(port_range("21032-21032").as_deref(), Some("21032"));
+        for bad in ["", "x", "1-", "-1", "0-5", "5-4", "1-70000", "1-2-3"] {
+            assert_eq!(port_range(bad), None, "{bad:?}");
+        }
+        assert!(valid_region("eu") && valid_region("asia-se"));
+        assert!(!valid_region("") && !valid_region("EU") && !valid_region("a b") && !valid_region(&"a".repeat(17)));
     }
 
     #[test]

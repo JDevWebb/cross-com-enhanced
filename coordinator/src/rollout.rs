@@ -98,6 +98,40 @@ impl Updater {
     }
 }
 
+/// What a member is for in the network. Only the admin sets it (`set-role`): a member's own word
+/// about itself is never taken.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Role {
+    /// Joined, and nothing more yet.
+    #[default]
+    None,
+    /// The matchmaking server: sign-in, lobbies, the players' own relay.
+    Mm,
+    /// A relay node: forwards matches' traffic for players the matchmaking server hands it.
+    Relay,
+    /// A game server of its own (its own players, not part of matchmaking).
+    Game,
+}
+
+impl Role {
+    pub const ALL: [Role; 4] = [Role::None, Role::Mm, Role::Relay, Role::Game];
+
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::None => "none",
+            Role::Mm => "mm",
+            Role::Relay => "relay",
+            Role::Game => "game",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.name() == text)
+    }
+}
+
 /// What the coordinator knows of a member server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
@@ -105,16 +139,33 @@ pub struct Member {
     pub version: String,
     /// Whether it takes updates (the server's `auto_update`).
     pub auto_update: bool,
+    /// Players signed in on it (its last heartbeat).
     pub players: u32,
+    /// Its relay's ports in use (its last heartbeat; 0 from a server that doesn't say).
+    pub relay_ports: u32,
     pub last_seen: i64,
     pub updater: Option<Updater>,
     /// The `at` of the failed report an admin said to retry past (see [`Updater::failed_for`]).
     pub cleared: Option<i64>,
+    /// What the admin set for it.
+    pub role: Role,
+    pub region: Option<String>,
+    /// The one address its joins and heartbeats are taken from, if pinned.
+    pub pinned_ip: Option<String>,
+    /// The relay ports it may hand out (`21032-21047`).
+    pub ports: Option<String>,
+    /// Whether the matchmaking server may use it.
+    pub enabled: bool,
 }
 
 impl Member {
     fn fresh(&self, now: i64) -> bool {
         now - self.last_seen <= FRESH
+    }
+
+    /// Nobody plays on it and nothing is relayed through it.
+    fn empty(&self) -> bool {
+        self.players == 0 && self.relay_ports == 0
     }
 }
 
@@ -234,8 +285,12 @@ pub fn update_for(r: &Rollout, m: &Member, now: i64) -> Option<String> {
     }
     // A server that comes in after the rollout was done is told as well.
     let allowed = matches!(r.stage, Stage::Rolling | Stage::Done);
-    // A rollback goes out at once; an update waits for the server to be empty.
-    let quiet = r.rollback || m.players == 0 || now - r.stage_since >= QUIET_WAIT;
+    // A rollback goes out at once; an update waits for the server to be empty: no players, no
+    // relay ports in use. After QUIET_WAIT it goes whatever, except to a relay node with ports in
+    // use: that would cut matches in progress, and a relay frees its ports by itself once they
+    // go quiet.
+    let waited = now - r.stage_since >= QUIET_WAIT && !(m.role == Role::Relay && m.relay_ports > 0);
+    let quiet = r.rollback || m.empty() || waited;
     (allowed && quiet).then(|| target.to_owned())
 }
 
@@ -251,10 +306,50 @@ mod tests {
             version: version.into(),
             auto_update: true,
             players,
+            relay_ports: 0,
             last_seen: T0,
             updater: None,
             cleared: None,
+            role: Role::None,
+            region: None,
+            pinned_ip: None,
+            ports: None,
+            enabled: false,
         }
+    }
+
+    #[test]
+    fn relay_ports_in_use_keep_an_update_back_and_a_relay_is_never_cut_off() {
+        let r = started("0.2.0");
+        let relaying = Member {
+            relay_ports: 2,
+            ..member("mm", "0.1.9", 0)
+        };
+        assert_eq!(update_for(&r, &relaying, T0), None, "no players, but matches go through its relay");
+        assert_eq!(
+            update_for(&r, &relaying, T0 + QUIET_WAIT),
+            Some("0.2.0".into()),
+            "a server of players is told after a while"
+        );
+        let relay = Member {
+            role: Role::Relay,
+            ..relaying.clone()
+        };
+        assert_eq!(update_for(&r, &relay, T0 + QUIET_WAIT * 10), None, "a relay node isn't, while ports are in use");
+        let idle = Member { relay_ports: 0, ..relay.clone() };
+        assert_eq!(update_for(&r, &idle, T0), Some("0.2.0".into()), "told as soon as it's quiet");
+        let mut back = r.clone();
+        back.rollback = true;
+        assert_eq!(update_for(&back, &relay, T0), Some("0.2.0".into()), "a rollback goes whatever");
+    }
+
+    #[test]
+    fn roles_by_name() {
+        for r in Role::ALL {
+            assert_eq!(Role::parse(r.name()), Some(r));
+        }
+        assert_eq!(Role::parse("admin"), None);
+        assert_eq!(Role::default(), Role::None);
     }
 
     fn started(version: &str) -> Rollout {

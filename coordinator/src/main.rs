@@ -1,6 +1,7 @@
 //! `crosscom-coordinator`: the service (`serve`) and the admin's commands, which work on the same
 //! database file, so they need no other channel to the service (it picks them up at its next tick).
 
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,6 +12,8 @@ use crosscom_coordinator::github;
 use crosscom_coordinator::now;
 use crosscom_coordinator::proxy::Trusted;
 use crosscom_coordinator::rollout;
+use crosscom_coordinator::rollout::Role;
+use crosscom_coordinator::store::Setting;
 use crosscom_coordinator::store::Store;
 
 const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
@@ -26,6 +29,12 @@ const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
   halt [WHY]                               stop where it is
   rollback                                 every server back to the release before, at once
   retry [ID]                               tell a server (or all) whose updater failed to move again (its updater still waits out its own hour)
+  set-role ID none|mm|relay|game           what a server is for (only the admin says; a server's own word isn't taken)
+  set-region ID CODE|none                  its region: lower-case letters, digits, hyphens (eu, asia-ne)
+  pin-ip ID IP|none                        take its joins and heartbeats only from this address (127.0.0.1 for a server
+                                           on this machine that calls without the proxy)
+  set-ports ID FIRST-LAST|none             the relay ports it may hand out (21032-21047)
+  enable ID | disable ID                   whether matchmaking may use it (off when it joins)
   reset-server ID                          forget a server's secret: it stops working, and the next join with the token takes the id (once)
   remove-server ID                         a server leaves";
 
@@ -101,6 +110,18 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
             println!("{n} server(s) had a failed update set aside.");
             Ok(())
         }
+        ["set-role", id, role] => {
+            let role = Role::parse(role).ok_or("a role is none, mm, relay or game")?;
+            set(&store, id, &Setting::Role(role))
+        }
+        ["set-region", id, region] => set(&store, id, &Setting::Region(none_or(region).map(str::to_owned))),
+        ["pin-ip", id, ip] => {
+            let ip = none_or(ip).map(|ip| ip.parse::<IpAddr>().map_err(|_| format!("{ip:?} isn't an IP address"))).transpose()?;
+            set(&store, id, &Setting::PinnedIp(ip))
+        }
+        ["set-ports", id, ports] => set(&store, id, &Setting::Ports(none_or(ports).map(str::to_owned))),
+        ["enable", id] => set(&store, id, &Setting::Enabled(true)),
+        ["disable", id] => set(&store, id, &Setting::Enabled(false)),
         ["reset-server", id] => {
             if store.reset_server(id)? {
                 eprintln!("{id}'s secret no longer works. It joins again with the join token (coordinator_token in its settings), once.");
@@ -123,6 +144,19 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
             println!("Done. The service picks it up at its next tick.");
         }
     })
+}
+
+/// `none` takes a setting off.
+fn none_or(value: &str) -> Option<&str> {
+    (value != "none").then_some(value)
+}
+
+fn set(store: &Store, id: &str, setting: &Setting) -> Result<(), String> {
+    if store.set(id, setting)? {
+        Ok(())
+    } else {
+        Err(format!("no server {id}"))
+    }
 }
 
 /// The rollout and the members, for the admin.
@@ -149,13 +183,24 @@ fn status(store: &Store, now: i64) -> Result<String, String> {
         let seen = if m.last_seen == 0 { "never".to_owned() } else { format!("{}s ago", now - m.last_seen) };
         let _ = writeln!(
             out,
-            "  {:<20} {:<12} players {:<3} updates {:<3} seen {}{}",
+            "  {:<20} {:<12} players {:<3} relay ports in use {:<3} updates {:<3} seen {}{}",
             m.id,
             if m.version.is_empty() { "-" } else { &m.version },
             m.players,
+            m.relay_ports,
             if m.auto_update { "on" } else { "off" },
             seen,
             m.updater.map(|u| format!("  updater: {} {}", u.state, u.version)).unwrap_or_default()
+        );
+        let _ = writeln!(
+            out,
+            "  {:<20} role {:<5} region {:<8} pinned to {:<16} ports {:<12} {}",
+            "",
+            m.role.name(),
+            m.region.as_deref().unwrap_or("-"),
+            m.pinned_ip.as_deref().unwrap_or("-"),
+            m.ports.as_deref().unwrap_or("-"),
+            if m.enabled { "enabled" } else { "disabled" }
         );
     }
     let _ = writeln!(out, "Signed releases seen: {}", store.releases()?.join(", "));
