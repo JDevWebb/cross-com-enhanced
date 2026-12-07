@@ -229,6 +229,10 @@ pub struct RelayRole {
     /// Whether a packet from an address no introduced player is seen at is taken for the one
     /// introduced player seen in the same /24 or relayed network (WARP). Off by default.
     pub nearby: bool,
+    /// Where the node answers `GET /api/info` with its release and how busy it is, for the root
+    /// updater's check that a new release came up: an address and port on this machine's loopback
+    /// (`127.0.0.1:8091`). Unset, nowhere.
+    pub info_address: Option<String>,
 }
 
 impl Default for RelayRole {
@@ -246,6 +250,7 @@ impl Default for RelayRole {
             node_packets_per_second: 5000,
             node_bytes_per_second: 2_500_000,
             nearby: false,
+            info_address: None,
         }
     }
 }
@@ -370,6 +375,9 @@ impl Config {
         }
         if let Some(file) = var("CROSSCOM_RELAY_KEY_FILE") {
             self.relay_role.key_file = file.trim().into();
+        }
+        if let Some(address) = var("CROSSCOM_RELAY_INFO_ADDRESS") {
+            self.relay_role.info_address = Some(address.trim().into());
         }
         if let Some(link) = var("CROSSCOM_RELAY_LINK") {
             self.relay_nodes.link = Some(link.trim().into());
@@ -593,6 +601,11 @@ mod tests {
         assert!(refused(&|c| c.relay_role.port_packets_per_second = 0));
         assert!(refused(&|c| c.relay_role.port_bytes_per_second = 64 * 1024 * 1024), "above a full server's");
         assert!(refused(&|c| c.relay_role.node_bytes_per_second = 0));
+        assert!(refused(&|c| c.relay_role.info_address = Some("0.0.0.0:8091".into())), "only on loopback");
+        assert!(refused(&|c| c.relay_role.info_address = Some("localhost:8091".into())), "an address, not a name");
+        let mut info = config.clone();
+        info.relay_role.info_address = Some("127.0.0.1:8091".into());
+        assert!(info.with_env(|_| None).is_ok());
 
         // From the environment, as a container is set up.
         let key = dir.path().join("relay-link.key");

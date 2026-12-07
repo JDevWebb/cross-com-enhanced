@@ -416,11 +416,16 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     );
     // Relay nodes, when this server is their matchmaking server (`[relay_nodes]`; checked as the
     // settings were read). Without the link, the server's own relay carries everyone.
-    if let (Ok(Some(settings)), Some(plan)) = (relay_link::settings(config), relay::plan::get()) {
-        if let Err(e) = relay_link::start(&logger, plan, settings) {
-            error!(logger, "{e}: no relay node is used");
-        }
-    }
+    let node_link = match (relay_link::settings(config), relay::plan::get()) {
+        (Ok(Some(settings)), Some(plan)) => match relay_link::start(&logger, plan, settings) {
+            Ok(running) => Some(Arc::clone(&running.core)),
+            Err(e) => {
+                error!(logger, "{e}: no relay node is used");
+                None
+            }
+        },
+        _ => None,
+    };
     if let Err(e) = announce::start(&logger, Arc::clone(&sessions)) {
         error!(logger, "couldn't start checking players' announced addresses: {e}");
     }
@@ -535,7 +540,15 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
         ),
         Ok(Some(settings)) => {
             let (online, logger) = (Arc::clone(&online), logger.clone());
-            std::thread::spawn(move || federation::run(&logger, settings, move || u32::try_from(online.count()).unwrap_or(u32::MAX)));
+            // With relay nodes, it's their matchmaking server, and says how it sees them.
+            let load = move || federation::Load {
+                role: node_link.is_some().then_some("mm"),
+                players: u32::try_from(online.count()).unwrap_or(u32::MAX),
+                relay_ports_in_use: 0,
+                protocol: node_link.is_some().then_some(link::PROTOCOL),
+                relay_nodes: node_link.as_ref().map(|core| core.health(std::time::Instant::now())).unwrap_or_default(),
+            };
+            std::thread::spawn(move || federation::run(&logger, settings, load));
         }
         Ok(None) => {}
         Err(e) => error!(logger, "{e}"),

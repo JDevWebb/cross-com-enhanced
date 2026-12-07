@@ -349,6 +349,8 @@ fn a_node_with_no_protocol_in_common_is_refused_and_its_players_stay_local() {
     let mut node = node_link(2_000);
     say(&core, &mut node, vec![hello()], t0);
     assert!(plan.nodes().is_up("sg1", t0));
+    let health = |now| core.health(now).into_iter().map(|h| (h.id, h.up, h.protocol)).collect::<Vec<_>>();
+    assert_eq!(health(t0), vec![("sg1".to_owned(), true, Some(link::PROTOCOL))], "as the coordinator is told");
     let template: StationURL = "udp:/address=203.0.113.1;port=3074;PID=1;RVCID=5".parse().unwrap();
     let (a, b) = (0x7e57_0d01, 0x7e57_0d02);
     sessions.set_urls(a, "prudp:/address=203.0.113.1;port=3074".parse().unwrap(), vec![template.clone()]);
@@ -362,6 +364,7 @@ fn a_node_with_no_protocol_in_common_is_refused_and_its_players_stay_local() {
     let hello_again = node.send(vec![hello()], t0).unwrap().remove(0);
     let out = core.receive(&hello_again, node_at(), t0);
     assert!(!plan.nodes().is_up("sg1", t0), "down at once, not after its silence");
+    assert_eq!(health(t0), vec![("sg1".to_owned(), false, None)]);
     assert_eq!(plan.url(a, b, viewer, viewer, &template).unwrap().node, NodeId::Local, "this server's own relay");
     // It's told which protocols this server speaks, so it can say so too.
     assert_eq!(out.len(), 1);

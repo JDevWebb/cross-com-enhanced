@@ -220,8 +220,6 @@ struct Peer {
     at: Option<SocketAddr>,
     /// Its last `Hello` was taken: it's in the plan.
     registered: bool,
-    /// The release its last `Hello` named.
-    version: Option<String>,
     /// The link protocols it last spoke, when none is one this server speaks (logged once), and
     /// when it was last told so.
     refused: Option<(u16, u16)>,
@@ -282,7 +280,6 @@ impl Core {
                 conf,
                 at: None,
                 registered: false,
-                version: None,
                 refused: None,
                 notice_at: None,
                 up: false,
@@ -462,7 +459,6 @@ impl Core {
         );
         self.plan.nodes().register(id, peer.conf.address, ports);
         peer.registered = true;
-        peer.version = Some(version.to_owned());
         true
     }
 
@@ -639,6 +635,24 @@ impl Core {
             counts.expired,
             counts.rejects
         );
+    }
+
+    /// How each node is, for the coordinator's admin: linked and heard lately, and on which link
+    /// protocol.
+    pub fn health(&self, now: Instant) -> Vec<crate::federation::NodeHealth> {
+        let peers = lock(&self.peers);
+        let nodes = self.plan.nodes();
+        peers
+            .iter()
+            .map(|peer| {
+                let up = peer.registered && nodes.is_up(&peer.conf.id, now);
+                crate::federation::NodeHealth {
+                    id: peer.conf.id.clone(),
+                    up,
+                    protocol: if up { peer.link.agreed() } else { None },
+                }
+            })
+            .collect()
     }
 
     /// When [`Core::tick`] next has a resend to make.
