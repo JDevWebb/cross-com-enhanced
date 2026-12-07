@@ -31,6 +31,7 @@ mod here;
 mod imports;
 mod invitations;
 mod leaderboard;
+mod link;
 mod logs;
 mod maps;
 mod menu;
