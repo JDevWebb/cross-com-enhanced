@@ -6,6 +6,8 @@
 //! - the auth server, where the game signs in and gets a ticket for the secure server;
 //! - the secure server, where the game's online services are.
 //!
+//! With `role = "relay"`, only a relay node instead (`relay_node.rs`).
+//!
 //! ```text
 //! crosscom-server [--config crosscom-server.toml]
 //! crosscom-server [--config crosscom-server.toml] add-account NAME [PASSWORD | -]
@@ -46,6 +48,7 @@ mod proxy;
 mod rate_limit;
 mod reach;
 mod relay;
+mod relay_node;
 mod secure;
 mod self_update;
 mod sessions;
@@ -218,6 +221,14 @@ fn main() -> ExitCode {
             return if worked { ExitCode::SUCCESS } else { ExitCode::FAILURE };
         }
         Command::Serve | Command::AddAccount { .. } | Command::Connections(_) | Command::ListImports | Command::UndoImport(_) => {}
+    }
+    // A relay node opens no database at all.
+    if config.role == config::Role::Relay {
+        if matches!(command, Command::Serve) {
+            return relay_node::serve(&config);
+        }
+        eprintln!("this server is a relay node (role = \"relay\"): it keeps no accounts or records");
+        return ExitCode::FAILURE;
     }
     let accounts = match Accounts::open(&config.database) {
         Ok(accounts) => Arc::new(accounts),

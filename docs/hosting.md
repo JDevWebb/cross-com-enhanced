@@ -498,6 +498,42 @@ packets on. No setting is needed on the players' side; it works with any client.
   once a minute, when players needed a port while every one was in use (`Relay full: ...`): more
   ports are the answer.
 
+### Relay nodes
+
+A relay node is the same program with `role = "relay"`: it only forwards match traffic, near
+players who are far from the network's main server, for the players that server (the
+matchmaking server) introduces to it. It has no database, sign-in, HTTP or game services, and
+nothing to back up.
+
+```toml
+role = "relay"                        # CROSSCOM_ROLE
+public_address = "203.0.113.10"       # the node's public IP address (not a name)
+relay_ports = "21032-21047"
+
+[relay_role]
+mm_address = "203.0.113.1:21049"      # the matchmaking server's link port; CROSSCOM_RELAY_MM_ADDRESS
+node_id = "relay-1"                   # its name there; CROSSCOM_RELAY_NODE_ID
+key_file = "relay-link.key"           # CROSSCOM_RELAY_KEY_FILE
+```
+
+- **The key:** 32 random bytes (`head -c 32 /dev/urandom > relay-link.key && chmod 600
+  relay-link.key`), in the folder of `database` unless the path says otherwise. The matchmaking
+  server's entry for the node has the same key. The node also keeps `relay-link.epoch` there.
+- **Ports:** only `relay_ports` (UDP) open to players. The link to the matchmaking server is
+  opened by the node, so nothing else needs to be open; the matchmaking server's link port must
+  take it from the node's address.
+- **Limits:** a node forwards less than a full server by default, as it often shares its machine:
+  500 packets and 1 MiB a second per port, 5000 packets and 2.5 MB (20 Mbit/s) a second for the
+  node (`port_packets_per_second`, `port_bytes_per_second`, `node_packets_per_second`,
+  `node_bytes_per_second` in `[relay_role]`). Its memory is a few MB plus 64 KiB per port.
+- **What it knows:** the players it's told of, by account number and the address the matchmaking
+  server sees them at, in memory only, for as long as they play through it. Its log names
+  accounts, not addresses.
+- **If it restarts,** it tells the matchmaking server, which sends its table again; a match
+  through it loses well under a second. If the matchmaking server restarts, the node forgets its
+  table and is sent the new one. `crosscom-server` commands other than serving (`add-account`
+  and the like) don't run on a relay node.
+
 ## Connection records
 
 Players' games connect to each other, and the game doesn't tell the server when they can't: a
