@@ -108,6 +108,10 @@ pub struct Record {
     /// server's own) or a relay node's id. None for a direct connection, and in records from
     /// before it was kept.
     pub relay_node: Option<String>,
+    /// The two were pinned to different relay nodes when they met (`relay_conflict` in the log):
+    /// one relay carried both, the host's, and the other's game may not have reached it. False
+    /// in records from before it was kept.
+    pub relay_conflict: bool,
 }
 
 impl Record {
@@ -142,7 +146,7 @@ impl Connections {
             .prepare("SELECT name FROM pragma_table_info('connection_joins')")?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        for (column, kind) in [("open", "INTEGER"), ("host_open", "INTEGER"), ("relay_node", "TEXT")] {
+        for (column, kind) in [("open", "INTEGER"), ("host_open", "INTEGER"), ("relay_node", "TEXT"), ("relay_conflict", "INTEGER")] {
             if !columns.iter().any(|c| c == column) {
                 db.execute_batch(&format!("ALTER TABLE connection_joins ADD COLUMN {column} {kind}"))?;
             }
@@ -297,6 +301,7 @@ impl Connections {
             open: crate::announce::open(pid),
             host_open: crate::announce::open(o.host),
             relay_node: crate::relay::carrier(pid, o.host),
+            relay_conflict: crate::relay::conflicted(pid, o.host),
         };
         if record.early() {
             info!(
@@ -306,7 +311,7 @@ impl Connections {
                 "forwarded" => record.forwarded, "host_forwarded" => record.host_forwarded,
                 "nat" => &record.nat, "host_nat" => &record.host_nat,
                 "player_in" => sessions.standing(pid), "host_in" => sessions.standing(o.host),
-                "relay" => record.relay_node.as_deref().unwrap_or("none"),
+                "relay" => record.relay_node.as_deref().unwrap_or("none"), "relay_conflict" => record.relay_conflict,
                 "members" => sessions.get(key).map_or(0, |s| s.participants.len())
             );
         }
@@ -323,8 +328,8 @@ impl Connections {
         let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         db.execute("DELETE FROM connection_joins WHERE at < ?1", params![r.at.saturating_sub(KEPT_FOR)])?;
         db.execute(
-            "INSERT INTO connection_joins (at, player, host, seconds, probes, outcome, same_network, forwarded, host_forwarded, nat, host_nat, open, host_open, relay_node)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO connection_joins (at, player, host, seconds, probes, outcome, same_network, forwarded, host_forwarded, nat, host_nat, open, host_open, relay_node, relay_conflict)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 r.at,
                 r.player,
@@ -339,7 +344,8 @@ impl Connections {
                 r.host_nat,
                 r.open,
                 r.host_open,
-                r.relay_node
+                r.relay_node,
+                r.relay_conflict
             ],
         )?;
         Ok(())
@@ -349,7 +355,7 @@ impl Connections {
     pub fn since(&self, since: u64) -> rusqlite::Result<Vec<Record>> {
         let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut statement = db.prepare(
-            "SELECT at, player, host, seconds, probes, outcome, same_network, forwarded, host_forwarded, nat, host_nat, open, host_open, relay_node
+            "SELECT at, player, host, seconds, probes, outcome, same_network, forwarded, host_forwarded, nat, host_nat, open, host_open, relay_node, relay_conflict
              FROM connection_joins WHERE at >= ?1 ORDER BY at",
         )?;
         let rows = statement.query_map(params![since], |row| {
@@ -372,6 +378,7 @@ impl Connections {
                 open: row.get(11)?,
                 host_open: row.get(12)?,
                 relay_node: row.get(13)?,
+                relay_conflict: row.get::<_, Option<bool>>(14)?.unwrap_or(false),
             })
         })?;
         rows.collect()
@@ -518,6 +525,15 @@ pub fn summary(records: &[Record], days: u64, name: impl Fn(u32) -> String) -> S
         Some("local") => "this server's own".to_owned(),
         Some(node) => format!("relay node {node}"),
     });
+    let conflicts: Vec<&&Record> = counted.iter().filter(|r| r.relay_conflict).collect();
+    if !conflicts.is_empty() {
+        let early = conflicts.iter().filter(|r| r.early()).count();
+        let _ = writeln!(
+            out,
+            "\nPinned to different relay nodes when they met (relay_conflict): {} joins, {early} ended early",
+            conflicts.len()
+        );
+    }
     let mut by_player: HashMap<u32, (usize, usize)> = HashMap::new();
     for r in &counted {
         let entry = by_player.entry(r.player).or_default();
@@ -662,6 +678,7 @@ mod tests {
             open: None,
             host_open: Some(true),
             relay_node: None,
+            relay_conflict: false,
         };
         let records = [
             record("left", false, "symmetric", "symmetric"),
@@ -708,14 +725,23 @@ mod tests {
         c.store(&new).unwrap();
         new.at = 3;
         new.relay_node = Some("local".into());
+        new.relay_conflict = true;
         c.store(&new).unwrap();
         let records = c.since(0).unwrap();
         assert_eq!(records.iter().map(|r| r.relay_node.as_deref()).collect::<Vec<_>>(), vec![None, Some("sg1"), Some("local")]);
+        assert_eq!(
+            records.iter().map(|r| r.relay_conflict).collect::<Vec<_>>(),
+            vec![false, false, true],
+            "none in older records"
+        );
         let text = summary(&records, 30, |p| format!("player{p}"));
         assert!(text.contains("By the relay their games went through"), "{text}");
         assert!(text.contains("relay node sg1"), "{text}");
         assert!(text.contains("this server's own"), "{text}");
         assert!(text.contains("none (directly, or not known)"), "{text}");
+        assert!(text.contains("(relay_conflict): 1 joins, 1 ended early"), "{text}");
+        let before = summary(&records[..2], 30, |p| format!("player{p}"));
+        assert!(!before.contains("relay_conflict"), "{before}");
     }
 
     #[test]
@@ -735,6 +761,7 @@ mod tests {
             open: None,
             host_open: Some(true),
             relay_node: None,
+            relay_conflict: false,
         };
         let mut records = Vec::new();
         // Player 10: 4 joins, 1 early. Player 11: 3 joins, all early. Player 12: 2 joins, both early.
