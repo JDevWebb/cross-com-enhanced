@@ -46,9 +46,9 @@ pub fn hash(secret: &str) -> String {
     Sha256::digest(secret.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A member that hasn't reported in for this long (seconds) may be joined again with just the
-/// token: heartbeats come every 30 s, so a server that's still reporting is never taken over.
-pub const SILENT_FOR: i64 = 300;
+/// The secret hash of a member an admin has reset (`reset-server`): no secret hashes to it, and
+/// the next join with the token takes the id, once.
+const RESET: &str = "";
 
 /// 32 random bytes in hex: a secret or a token.
 #[must_use]
@@ -121,7 +121,9 @@ impl Store {
     }
 
     /// A server joins with the token and gets its secret. Joining again with an id that exists
-    /// needs that server's current secret (`current`), so the token alone can't take over a member.
+    /// needs that server's current secret (`current`), or an admin's `reset-server` since, so the
+    /// token alone never takes over a member, however long it has been silent: a member may be a
+    /// relay that is handed players' addresses.
     pub fn join(&self, token: &str, id: &str, current: Option<&str>, now: i64) -> Result<String, JoinError> {
         if !valid_id(id) {
             return Err(JoinError::Id);
@@ -131,24 +133,33 @@ impl Store {
         }
         let secret = random_secret();
         let db = self.db();
-        let existing: Option<(String, i64)> = db
-            .query_row("SELECT secret_hash, MAX(last_seen, joined_at) FROM servers WHERE id = ?1", [id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-            })
+        let existing: Option<String> = db
+            .query_row("SELECT secret_hash FROM servers WHERE id = ?1", [id], |r| r.get(0))
             .optional()
             .map_err(|_| JoinError::Taken)?;
         match existing {
             None => db
                 .execute("INSERT INTO servers (id, secret_hash, joined_at) VALUES (?1, ?2, ?3)", params![id, hash(&secret), now])
                 .map_err(|_| JoinError::Taken)?,
-            // Its own secret, or the token once it has been silent long enough that it can't be
-            // using its secret: a server that lost its credentials joins again by itself.
-            Some((old, seen)) if now - seen >= SILENT_FOR || current.is_some_and(|c| crate::same(old.as_bytes(), hash(c).as_bytes())) => db
+            // Reset by an admin (a server that lost its secret), or its own secret (a new one for
+            // the old). What an admin set for the member stays.
+            Some(old) if old == RESET || current.is_some_and(|c| crate::same(old.as_bytes(), hash(c).as_bytes())) => db
                 .execute("UPDATE servers SET secret_hash = ?2 WHERE id = ?1", params![id, hash(&secret)])
                 .map_err(|_| JoinError::Taken)?,
             Some(_) => return Err(JoinError::Taken),
         };
         Ok(secret)
+    }
+
+    /// An admin forgets a member's secret: the secret stops working at once, and the next join
+    /// with the token takes the id (once), keeping what the admin set for it. For a server that
+    /// lost its secret, or one whose host may have been compromised. Gives whether there's such a
+    /// member.
+    pub fn reset_server(&self, id: &str) -> Result<bool, String> {
+        self.db()
+            .execute("UPDATE servers SET secret_hash = ?2 WHERE id = ?1", params![id, RESET])
+            .map(|n| n > 0)
+            .map_err(|e| e.to_string())
     }
 
     /// The id of the server that has this secret.
@@ -324,13 +335,19 @@ mod tests {
         let new = s.join(&token, "eu1", Some(&secret), 2).unwrap();
         assert_eq!(s.server_for(&secret), None, "the old secret is gone");
         assert_eq!(s.server_for(&new).as_deref(), Some("eu1"));
-        // A member that has gone silent (it lost its secret) joins again with the token alone;
-        // one that's reporting in can't be taken over.
+        // However long a member has been silent, the token alone doesn't take it over.
         s.heartbeat("eu1", &report("0.2.0"), 100).unwrap();
-        assert_eq!(s.join(&token, "eu1", None, 100 + SILENT_FOR - 1), Err(JoinError::Taken));
-        let again = s.join(&token, "eu1", None, 100 + SILENT_FOR).unwrap();
-        assert_eq!(s.server_for(&new), None, "the lost secret is dead");
+        assert_eq!(s.join(&token, "eu1", None, 100 + 86_400 * 30), Err(JoinError::Taken));
+        assert_eq!(s.server_for(&new).as_deref(), Some("eu1"), "its secret still works");
+        // An admin's reset kills its secret and lets one join with the token through.
+        assert!(!s.reset_server("nobody").unwrap());
+        assert!(s.reset_server("eu1").unwrap());
+        assert_eq!(s.server_for(&new), None, "the reset secret is dead");
+        assert_eq!(s.server_for(""), None, "nothing is the reset member's secret");
+        let again = s.join(&token, "eu1", None, 200).unwrap();
         assert_eq!(s.server_for(&again).as_deref(), Some("eu1"));
+        assert_eq!(s.join(&token, "eu1", None, 201), Err(JoinError::Taken), "once");
+        assert_eq!(s.members().unwrap()[0].version, "0.2.0", "the member is the same one");
         // A new token ends the old one.
         let newer = s.new_join_token().unwrap();
         assert_eq!(s.join(&token, "na1", None, 400), Err(JoinError::Token));

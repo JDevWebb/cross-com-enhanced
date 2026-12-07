@@ -5,8 +5,9 @@
 //!
 //! Joining happens once. The secret it gives is kept in `coordinator-credentials` beside the
 //! database, with the coordinator's address and this server's id, readable by the server alone;
-//! the token isn't needed again (unless the coordinator forgets this server). The secret is only
-//! ever sent over HTTPS, or to this machine.
+//! the token isn't needed again. The token alone never takes back an id that has joined: a server
+//! that lost its secret is let in again once the network's admin runs `reset-server` for it. The
+//! secret is only ever sent over HTTPS, or to this machine.
 //!
 //! Linux servers only: a Windows server isn't a member (it updates itself as it starts).
 
@@ -154,6 +155,9 @@ pub struct Member {
     settings: Settings,
     agent: ureq::Agent,
     secret: Option<String>,
+    /// The secret the coordinator last refused, kept (and in the file) until a join replaces it:
+    /// a join sends it, so if the refusal was a passing one the secret still proves who this is.
+    refused: Option<String>,
     asked: Option<(String, Instant)>,
     /// What went wrong last, so a steady failure is said once.
     trouble: Option<String>,
@@ -167,6 +171,7 @@ impl Member {
             settings,
             agent: agent(),
             secret,
+            refused: None,
             asked: None,
             trouble: None,
         }
@@ -179,16 +184,23 @@ impl Member {
         }
     }
 
+    /// Joins with the token, and the secret the coordinator last refused if there is one: a
+    /// coordinator that still knows it gives a new one for it; otherwise the id can be taken
+    /// again only after the network's admin resets it.
     fn join(&mut self, logger: &Logger) -> Result<(), String> {
-        let token = self
-            .settings
-            .token
-            .as_deref()
-            .ok_or("this server hasn't joined and has no join token (coordinator_token)")?;
+        let id = &self.settings.id;
+        let token = self.settings.token.as_deref().ok_or_else(|| {
+            format!("this server has no secret the coordinator takes and no join token (coordinator_token): ask the network's admin for the token, and to run `crosscom-coordinator reset-server {id}` if {id} joined before")
+        })?;
         let url = format!("{}/v1/join", self.settings.url);
-        let (status, body) = post(&self.agent, &url, None, &json!({ "token": token, "server_id": self.settings.id }))?;
+        let (status, body) = post(&self.agent, &url, self.refused.as_deref(), &json!({ "token": token, "server_id": id }))?;
+        if status == 409 {
+            return Err(format!(
+                "joining as {id} was refused: that id is a member already, and this server hasn't its secret. If this is that server, ask the network's admin to run `crosscom-coordinator reset-server {id}` (it joins again by itself after that)"
+            ));
+        }
         if status != 200 {
-            return Err(format!("joining as {} was refused ({status}): {}", self.settings.id, error_of(&body)));
+            return Err(format!("joining as {id} was refused ({status}): {}", error_of(&body)));
         }
         let secret = serde_json::from_str::<Value>(&body)
             .ok()
@@ -197,6 +209,7 @@ impl Member {
         save(&self.settings, &secret)?;
         info!(logger, "Joined the network at {} as {}", self.settings.url, self.settings.id);
         self.secret = Some(secret);
+        self.refused = None;
         Ok(())
     }
 
@@ -221,11 +234,12 @@ impl Member {
                     self.told_to_update(logger, &version, rollback, players);
                 }
             }
-            // It doesn't know this server (removed, or a new database): join again, if there's a token.
+            // It doesn't take this secret (the admin reset or removed the server, or a new
+            // database): join again, if there's a token. The secret is kept until a join gives a
+            // new one.
             401 => {
-                self.secret = None;
-                let _ = std::fs::remove_file(&self.settings.credentials);
-                self.problem(logger, "the coordinator doesn't know this server: joining again".into());
+                self.refused = self.secret.take();
+                self.problem(logger, "the coordinator doesn't take this server's secret: joining again".into());
             }
             429 => {}
             c => self.problem(logger, format!("the heartbeat was refused ({c}): {}", error_of(&body))),
@@ -448,13 +462,50 @@ mod tests {
         assert_eq!(m.secret.as_deref(), Some("old"));
         m.step(&quiet(), 0);
         assert_eq!(m.secret, None);
-        assert!(!s.credentials.exists());
+        assert_eq!(load(&s).as_deref(), Some("old"), "kept until a join gives a new one");
         m.step(&quiet(), 0);
         assert_eq!(m.secret.as_deref(), Some("new"));
-        assert!(seen.lock().unwrap()[1].starts_with("POST /v1/join"));
+        assert_eq!(load(&s).as_deref(), Some("new"));
+        {
+            let seen = seen.lock().unwrap();
+            // The join sends the refused secret too: a coordinator that still knows it swaps it
+            // for a new one, so a passing refusal doesn't strand the server.
+            assert!(
+                seen[1].starts_with("POST /v1/join") && seen[1].to_lowercase().contains("authorization: bearer old"),
+                "{}",
+                seen[1]
+            );
+        }
         // An answer that isn't JSON changes nothing.
         m.step(&quiet(), 0);
         assert!(!dir.path().join("update-request").exists());
+    }
+
+    #[test]
+    fn a_server_that_lost_its_secret_says_how_to_get_back_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = fake(vec![
+            (409, r#"{"error":"that server id is in use"}"#),
+            (409, r#"{"error":"that server id is in use"}"#),
+            (200, r#"{"secret":"after-reset"}"#),
+        ]);
+        let mut m = Member::new(settings(dir.path(), &url, Some("t"), true));
+        m.step(&quiet(), 0);
+        assert_eq!(m.secret, None, "the token alone doesn't take the id back");
+        assert!(m.trouble.as_deref().is_some_and(|t| t.contains("reset-server eu1")), "{:?}", m.trouble);
+        m.step(&quiet(), 0);
+        // The admin ran reset-server: the next try joins, with nothing done by hand here.
+        m.step(&quiet(), 0);
+        assert_eq!(m.secret.as_deref(), Some("after-reset"));
+        assert!(!seen.lock().unwrap()[0].to_lowercase().contains("authorization"), "no secret to send");
+        // Without a token, it says what to ask for.
+        let mut none = Member::new(settings(&dir.path().join("x"), &url, None, true));
+        none.step(&quiet(), 0);
+        assert!(
+            none.trouble.as_deref().is_some_and(|t| t.contains("coordinator_token") && t.contains("reset-server eu1")),
+            "{:?}",
+            none.trouble
+        );
     }
 
     #[test]

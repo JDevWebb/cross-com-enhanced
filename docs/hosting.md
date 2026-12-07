@@ -727,6 +727,13 @@ how many players are on it and how its updater did, every 30 seconds. The coordi
 the release and when: the updater checks it against the release key, so a coordinator can't have
 a server run anything unsigned. A Windows server isn't a member: it updates itself as it starts.
 
+The token only ever makes a new member: an id that has joined is taken again only with that
+server's own secret, however long it has been silent. A server that lost `coordinator-credentials`
+says so in its log; the network's admin then runs `crosscom-coordinator reset-server ID`, which
+kills the old secret and lets the next join with the token (put it back in the settings if it was
+taken out) take the id, once. The admin does the same when a server's host may have been
+compromised.
+
 ### Older clients
 
 A server refuses launchers and game clients older than its own release (from 0.1.4: they say

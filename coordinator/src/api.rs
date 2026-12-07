@@ -2,7 +2,8 @@
 //!
 //! - `POST /v1/join` with `{"token", "server_id"}`: the join token makes a new member and gives
 //!   its secret, `{"secret"}`, shown once. Joining again with an id that exists needs that server's
-//!   current secret as `Authorization: Bearer`, so the token alone can't take a member over.
+//!   current secret as `Authorization: Bearer` (it gets a new one), or an admin's `reset-server`
+//!   since, so the token alone can't take a member over.
 //! - `POST /v1/heartbeat` with `Authorization: Bearer <secret>` and `{"version", "auto_update",
 //!   "players_online", "updater": {"state", "version", "at"}}`: every 30 seconds or so. The answer is
 //!   `{}`, or `{"update": {"version": "0.2.0", "rollback": false}}` when the server should move to
@@ -125,7 +126,7 @@ async fn join(State(app): State<Arc<App>>, req: Request) -> Reply {
         Err(JoinError::Token) => error(StatusCode::FORBIDDEN, "that isn't this network's join token"),
         Err(JoinError::Taken) => error(
             StatusCode::CONFLICT,
-            "that server id is in use: a server joins again with its own secret, or with the token once it has been silent for 5 minutes",
+            "that server id is in use: a server joins again with its own secret, or once the network's admin has reset it (reset-server)",
         ),
         Err(JoinError::Id) => error(StatusCode::BAD_REQUEST, "a server id is 1-64 letters, digits and hyphens"),
     }
@@ -262,7 +263,16 @@ mod tests {
         assert_eq!(call(&app, "/v1/join", None, &again).await.0, StatusCode::CONFLICT);
         let (s, v) = call(&app, "/v1/join", Some(&secret), &again).await;
         assert_eq!(s, StatusCode::OK);
-        assert_ne!(v["secret"].as_str().unwrap(), secret);
+        let rotated = v["secret"].as_str().unwrap().to_owned();
+        assert_ne!(rotated, secret);
+        // Silent or not, a wrong secret with the token is refused; after an admin's reset, the
+        // token joins it once.
+        assert_eq!(call(&app, "/v1/join", Some(&secret), &again).await.0, StatusCode::CONFLICT);
+        assert!(app.store.reset_server("eu1").unwrap());
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&rotated), &beat("0.1.9", 0)).await.0, StatusCode::UNAUTHORIZED);
+        let (s, v) = call(&app, "/v1/join", Some(&rotated), &again).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(call(&app, "/v1/join", None, &again).await.0, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

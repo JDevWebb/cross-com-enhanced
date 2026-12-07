@@ -21,6 +21,7 @@ const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
   halt [WHY]                               stop where it is
   rollback                                 every server back to the release before, at once
   retry [ID]                               tell a server (or all) whose updater failed to move again (its updater still waits out its own hour)
+  reset-server ID                          forget a server's secret: it stops working, and the next join with the token takes the id (once)
   remove-server ID                         a server leaves";
 
 /// How often the rollout is moved along.
@@ -92,6 +93,14 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
             let n = store.retry(args.get(1).copied())?;
             println!("{n} server(s) had a failed update set aside.");
             Ok(())
+        }
+        ["reset-server", id] => {
+            if store.reset_server(id)? {
+                eprintln!("{id}'s secret no longer works. It joins again with the join token (coordinator_token in its settings), once.");
+                Ok(())
+            } else {
+                Err(format!("no server {id}"))
+            }
         }
         ["remove-server", id] => {
             if store.remove_server(id)? {
