@@ -168,6 +168,7 @@ fn logger(level: &str) -> Logger {
 }
 
 fn main() -> ExitCode {
+    compat81::keep();
     // Before the settings are read: the updater's installer asks which release this is.
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
         println!("crosscom-server {}", clients::RELEASE);

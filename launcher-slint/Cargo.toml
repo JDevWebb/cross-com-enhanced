@@ -14,7 +14,15 @@ path = "src/main.rs"
 
 [workspace]
 
+# Slint's winit backend, with one change: it linked `SystemParametersInfoForDpi` (Windows 10 1607
+# and later) directly, so the launcher would not start on Windows 8.1 ("entry point not found").
+# The copy looks the function up at run time (see vendor/README.md). Drop this when Slint does.
+[patch.crates-io]
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit-1.18.1" }
+
 [dependencies]
+# Starts on Windows 8.1 too: replaces the std's Windows 10-only ProcessPrng (compat81/src/lib.rs).
+compat81 = { path = "../compat81" }
 # Slint's royalty-free licence for desktop apps: this project's code is MIT. winit for the
 # window's own title bar (dragging, maximising); OpenGL (femtovg), with the software renderer
 # where there's no OpenGL 2 (a virtual machine without its driver), and for the screenshots.

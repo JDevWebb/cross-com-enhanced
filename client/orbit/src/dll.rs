@@ -10,6 +10,7 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
 #[unsafe(no_mangle)]
 extern "system" fn DllMain(module: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
+    compat81::keep();
     if reason == DLL_PROCESS_ATTACH {
         unsafe { DisableThreadLibraryCalls(module) };
         crate::start();
