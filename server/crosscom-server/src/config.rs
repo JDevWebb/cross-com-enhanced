@@ -72,6 +72,24 @@ pub struct Config {
     /// players whose direct connections mostly fail. Off by default. Each player in Multiplayer
     /// then takes a relay port, and the server carries all their match traffic.
     pub relay_all: bool,
+    /// Whether this server updates itself (see `self_update.rs`). On Linux, whether it may ask its
+    /// root updater to move it to a newer release: off by default, it needs the updater installed
+    /// (`deploy/linux`). On Windows, whether it looks for a newer release as it starts and
+    /// installs it: on by default.
+    pub auto_update: bool,
+    /// The folder the update request is written in (the updater watches it); the server's own
+    /// folder by default.
+    pub update_dir: PathBuf,
+    /// Where the updater leaves how an update went.
+    pub update_status: PathBuf,
+    /// The coordinator of the network this server is a member of (`https://…`), for rolling releases
+    /// out to it (see `federation.rs`). Linux only; none by default.
+    pub coordinator: Option<String>,
+    /// The network's join token, to join the first time (not needed again).
+    pub coordinator_token: Option<String>,
+    /// This server's name in the network: 1-64 letters, digits and hyphens; from `public_address`
+    /// when unset.
+    pub server_id: Option<String>,
 }
 
 impl Default for Config {
@@ -98,6 +116,14 @@ impl Default for Config {
             reason_trace: true,
             relay_ports: None,
             relay_all: false,
+            // On Windows the server looks for a newer release as it starts (no root updater to
+            // ask there); on Linux it needs the updater installed.
+            auto_update: cfg!(windows),
+            update_dir: ".".into(),
+            update_status: crate::self_update::STATUS.into(),
+            coordinator: None,
+            coordinator_token: None,
+            server_id: None,
         }
     }
 }
@@ -116,7 +142,7 @@ impl Config {
     /// `CROSSCOM_PUBLIC_ADDRESS`, `CROSSCOM_LOG_LEVEL`, `CROSSCOM_SIGNUP` (`true` or `false`) and
     /// `CROSSCOM_SIGNUP_CODE` and `CROSSCOM_TRUSTED_PROXIES` (separated by commas or spaces),
     /// `CROSSCOM_ACCEPT_LOGS` (`true` or `false`), `CROSSCOM_LOGS_MAX_MB` and
-    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`. `var`
+    /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`, `CROSSCOM_AUTO_UPDATE`, `CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`. `var`
     /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
@@ -149,6 +175,18 @@ impl Config {
         }
         if let Some(ports) = var("CROSSCOM_RELAY_PORTS") {
             self.relay_ports = Some(ports.trim().into());
+        }
+        if let Some(url) = var("CROSSCOM_COORDINATOR") {
+            self.coordinator = Some(url.trim().into());
+        }
+        if let Some(token) = var("CROSSCOM_COORDINATOR_TOKEN") {
+            self.coordinator_token = Some(token.trim().into());
+        }
+        if let Some(id) = var("CROSSCOM_SERVER_ID") {
+            self.server_id = Some(id.trim().into());
+        }
+        if let Some(auto) = var("CROSSCOM_AUTO_UPDATE") {
+            self.auto_update = flag("CROSSCOM_AUTO_UPDATE", &auto)?;
         }
         if let Some(all) = var("CROSSCOM_RELAY_ALL") {
             self.relay_all = flag("CROSSCOM_RELAY_ALL", &all)?;
@@ -190,6 +228,7 @@ impl Config {
     fn check(&self) -> Result<(), String> {
         self.trusted_proxies()?;
         self.min_client()?;
+        crate::federation::settings(self)?;
         let relay = self.relay_ports()?;
         if [self.auth_port, self.secure_port].iter().any(|p| relay.contains(p)) {
             return Err("relay_ports can't include auth_port or secure_port".into());

@@ -23,6 +23,7 @@ mod clients;
 mod config;
 mod connections;
 mod dares;
+mod federation;
 mod fixed;
 mod friends;
 mod game_session;
@@ -45,6 +46,7 @@ mod rate_limit;
 mod reach;
 mod relay;
 mod secure;
+mod self_update;
 mod sessions;
 mod signup;
 mod social;
@@ -67,6 +69,7 @@ use quazal::secretbox;
 use quazal::Context;
 use slog::error;
 use slog::info;
+use slog::warn;
 use slog::Logger;
 use sloggers::terminal::Destination;
 use sloggers::terminal::TerminalLoggerBuilder;
@@ -93,9 +96,14 @@ enum Command {
     ListImports,
     /// Puts an account's statistics back as they were before its import (`imports undo NAME`).
     UndoImport(String),
+    /// Asks the root updater for a release, or says how the last update went (`update`).
+    Update {
+        version: Option<String>,
+        rollback: bool,
+    },
 }
 
-const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT] | connections [DAYS] | imports [list | undo NAME]]";
+const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT] | connections [DAYS] | imports [list | undo NAME] | update [VERSION [--rollback]]]";
 
 fn parse_args() -> Result<(PathBuf, Command), String> {
     parse(std::env::args().skip(1))
@@ -130,6 +138,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Command), S
         [cmd] if cmd == "imports" => Command::ListImports,
         [cmd, sub] if cmd == "imports" && sub == "list" => Command::ListImports,
         [cmd, sub, name] if cmd == "imports" && sub == "undo" => Command::UndoImport(name.clone()),
+        [cmd] if cmd == "update" => Command::Update { version: None, rollback: false },
+        [cmd, version] if cmd == "update" => Command::Update {
+            version: Some(version.clone()),
+            rollback: false,
+        },
+        [cmd, version, flag] if cmd == "update" && flag == "--rollback" => Command::Update {
+            version: Some(version.clone()),
+            rollback: true,
+        },
         _ => return Err(USAGE.into()),
     };
     Ok((config, command))
@@ -145,6 +162,11 @@ fn logger(level: &str) -> Logger {
 }
 
 fn main() -> ExitCode {
+    // Before the settings are read: the updater's installer asks which release this is.
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        println!("crosscom-server {}", clients::RELEASE);
+        return ExitCode::SUCCESS;
+    }
     let (config_path, command) = match parse_args() {
         Ok(args) => args,
         Err(e) => {
@@ -159,6 +181,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if cfg!(windows) && config.auto_update && matches!(command, Command::Serve) && self_update::update_on_start(&logger(&config.log_level)) {
+        return ExitCode::SUCCESS;
+    }
+    // The server an update started leaves the old program (`.old`) alone: the old one is still
+    // running, watching whether this one stays up, and is deleted at the next ordinary start.
+    if cfg!(windows) && std::env::var_os(self_update::JUST_UPDATED).is_none() {
+        std::thread::spawn(crosscom_release::clean_up);
+    }
     match &command {
         Command::ListLogs => {
             print!("{}", logs::listing(&logs::list(&config.logs_dir)));
@@ -180,6 +210,11 @@ fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             };
+        }
+        Command::Update { version, rollback } => {
+            let (said, worked) = self_update::command(config.auto_update, &config.update_dir, &config.update_status, version.as_deref(), *rollback);
+            print!("{said}");
+            return if worked { ExitCode::SUCCESS } else { ExitCode::FAILURE };
         }
         Command::Serve | Command::AddAccount { .. } | Command::Connections(_) | Command::ListImports | Command::UndoImport(_) => {}
     }
@@ -221,7 +256,7 @@ fn main() -> ExitCode {
             }
         }
         Command::ListImports | Command::UndoImport(_) => imports(&config, &accounts, &command),
-        Command::ListLogs | Command::ShowLog(_) => ExitCode::SUCCESS,
+        Command::ListLogs | Command::ShowLog(_) | Command::Update { .. } => ExitCode::SUCCESS,
     }
 }
 
@@ -405,7 +440,8 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
             .with_stats(Arc::clone(&stats))
             .with_sessions(Arc::clone(&sessions))
             .with_udp_ports(vec![config.auth_port, config.secure_port])
-            .with_reason_trace(config.reason_trace),
+            .with_reason_trace(config.reason_trace)
+            .with_updates(config.auto_update.then(|| config.update_status.clone())),
         // Checked as the settings were read.
         proxies: config.trusted_proxies().unwrap_or_default(),
         logs: logs::Logs::new(config.logs(), Arc::clone(&accounts), Arc::clone(&online)),
@@ -455,6 +491,19 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     if let Some((port, front)) = config.https_port.zip(front.clone()).filter(|(port, _)| *port != config.http_port) {
         let listen = SocketAddr::new(config.listen_ip, port);
         spawn("https", logger.clone(), move |logger| tls::serve(&logger, listen, front).map_err(std::io::Error::other));
+    }
+    // A member of a network: reports to its coordinator, which says when to update (Linux).
+    match federation::settings(config) {
+        Ok(Some(_)) if cfg!(windows) => warn!(
+            logger,
+            "A Windows server isn't a member of a network (it updates itself as it starts): coordinator is ignored"
+        ),
+        Ok(Some(settings)) => {
+            let (online, logger) = (Arc::clone(&online), logger.clone());
+            std::thread::spawn(move || federation::run(&logger, settings, move || u32::try_from(online.count()).unwrap_or(u32::MAX)));
+        }
+        Ok(None) => {}
+        Err(e) => error!(logger, "{e}"),
     }
     let threads = [
         spawn("online config", logger.clone(), move |logger| online_config::serve(&logger, http_listen, http)),

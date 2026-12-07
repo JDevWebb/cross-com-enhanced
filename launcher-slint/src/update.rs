@@ -90,8 +90,50 @@ fn show(w: &AppWindow) {
     }
 }
 
-/// The bar's Update: installs the newer release and restarts into it.
-pub fn now(w: &AppWindow) {
+/// What the bar asks before updating while the launcher hosts a running server.
+fn confirm_text(players: u32) -> String {
+    let who = match players {
+        0 => "Nobody is playing on it now".to_owned(),
+        1 => "1 player is on it now and would be disconnected".to_owned(),
+        n => format!("{n} players are on it now and would be disconnected"),
+    };
+    format!("Your hosted server is running, and updating restarts the launcher and the server. {who}.")
+}
+
+/// The bar's Update: installs the newer release and restarts into it. While the launcher hosts
+/// a running server, it asks first (the server stops with the launcher): never forced.
+pub fn now(w: &AppWindow, l: &std::sync::Arc<crate::core::Launcher>) {
+    if w.get_playing() {
+        return;
+    }
+    if l.host.is_on() {
+        let (l, weak) = (l.clone(), w.as_weak());
+        std::thread::spawn(move || {
+            let said = confirm_text(l.host.status().players);
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                // Only if the bar still offers it (not dismissed, not already updating).
+                if w.get_update_state() == "offer" {
+                    w.set_update_said(said.into());
+                    w.set_update_state("confirm".into());
+                }
+            });
+        });
+        return;
+    }
+    install(w, l);
+}
+
+/// The bar's "Update and restart the server".
+pub fn confirmed(w: &AppWindow, l: &std::sync::Arc<crate::core::Launcher>) {
+    install(w, l);
+}
+
+/// The bar's "Not now" on that question: the offer again.
+pub fn cancelled(w: &AppWindow) {
+    w.set_update_state("offer".into());
+}
+
+fn install(w: &AppWindow, l: &std::sync::Arc<crate::core::Launcher>) {
     if w.get_playing() {
         return;
     }
@@ -108,12 +150,17 @@ pub fn now(w: &AppWindow) {
     };
     w.set_update_state("updating".into());
     let weak = w.as_weak();
+    let l = l.clone();
     std::thread::spawn(move || {
         let result = update::update_self(&latest, core::RELEASE);
         state().updating = false;
         match result {
-            // The new launcher has started: this one goes.
-            Ok(()) => std::process::exit(0),
+            // The new launcher has started: this one goes, and its server with it (stopped here so
+            // its ports and router forwards are let go; exiting alone would leave it running).
+            Ok(()) => {
+                l.host.stop();
+                std::process::exit(0)
+            }
             Err(e) => {
                 let _ = weak.upgrade_in_event_loop(move |w| {
                     w.set_update_state("failed".into());
@@ -175,4 +222,17 @@ pub fn check(w: &AppWindow) {
             show(&w);
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirm_text;
+
+    #[test]
+    fn the_question_says_who_would_be_disconnected() {
+        assert!(confirm_text(0).contains("Nobody is playing"));
+        assert!(confirm_text(1).contains("1 player is on it now and would be disconnected"));
+        assert!(confirm_text(3).contains("3 players"));
+        assert!(confirm_text(0).starts_with("Your hosted server is running"));
+    }
 }

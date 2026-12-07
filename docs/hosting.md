@@ -650,6 +650,18 @@ cargo run -p crosscom-testbot -- SERVER_ADDRESS NAME PASSWORD             # an a
 cargo run -p crosscom-testbot -- SERVER_ADDRESS NEWNAME x --signup CODE    # a new identity's account
 ```
 
+**Updates:** the Windows server looks for a newer release each time it starts, checks it against
+the release key as the launcher does (the signature names the version, the file matches
+`SHA256SUMS`), puts it in its own place and starts it with the same arguments. The old server waits 20
+seconds to see that the new one stays up: if it stops (or doesn't start), the old exe is put
+back, the server goes on as it was, and that release isn't tried again (a `.update-failed` file
+beside the exe names it; a newer release is). The old exe stays beside the new one as `.old`
+until the next ordinary start. It's on by default; `auto_update = false`
+(`CROSSCOM_AUTO_UPDATE=false`) turns it off, and so does a build between releases. It never
+updates while it runs, so nobody is dropped: restart it when you want the new release. The
+server the launcher hosts is the launcher's own copy and doesn't look: it moves with the
+launcher.
+
 Two bots, or a bot and the game, test matchmaking: one runs with `--host 60`, the other with
 `--join`. `--reach` checks what the client does about players' routers: the address echo on both
 UDP ports, the router report and the reach packet (run it on the server's own machine, at
@@ -663,6 +675,57 @@ docker compose -f docker/compose.yaml up -d --build
 ```
 
 Accounts and statistics stay in the volume.
+
+## Updating itself
+
+A server on Linux can move itself to each new release, checked against the release key. It stays
+unprivileged: a small root service, the updater, does the installing, so a flaw in the server
+can't have it run anything but a release the key signed.
+
+1. Install the updater, from a checkout of the release you run (as root; the server is
+   `/opt/cross-com/crosscom-server`, run by `cross-com.service`):
+   ```sh
+   sudo deploy/linux/install-updater.sh --config /etc/cross-com.toml
+   ```
+2. Set `auto_update = true` (`CROSSCOM_AUTO_UPDATE`), and `update_dir` to the server's own folder
+   if that isn't where it runs from (`/var/lib/cross-com` there).
+3. Ask for a release, or see how the last one went:
+   ```sh
+   sudo -u crosscom crosscom-server --config /etc/cross-com.toml update 0.2.0
+   sudo -u crosscom crosscom-server --config /etc/cross-com.toml update
+   ```
+
+The server writes the release to `update-request`; the updater takes it, downloads that release
+from GitHub, and checks `SHA256SUMS.sig` against the release key (the signature names the
+version) and the program against `SHA256SUMS`. It keeps the running program in
+`/opt/cross-com/previous/`, swaps in the new one, restarts the service and waits 90 seconds for
+`/api/info` to say the new release. If it doesn't, the old program goes back and the release isn't
+tried again for an hour. It never installs an older release than the one running, except the kept
+copy for 14 days (`update 0.1.9 --rollback`), and never one below `/etc/cross-com/min-release`
+(the release before the last update). `/api/info` shows `updates` with how the last one went.
+`scripts/updater-test.sh` checks all of this against fake releases.
+
+### Being part of a network
+
+A Linux server can join a network's coordinator, which then rolls each new signed release out to
+the network's servers. A server is told to move when nobody is playing on it (or two hours into
+the rollout, whatever); one whose updater failed or went back isn't told the same release again.
+An admin can pause, halt or roll back (every server back to the release before). This needs the
+updater above and `auto_update = true`; without them the server still reports in, and says it
+wasn't able to.
+
+```toml
+coordinator = "https://coordinator.example"   # https only (or this machine): the server's secret goes there
+coordinator_token = "…"                       # the network's join token, from its admin; needed once
+server_id = "eu1"                             # 1-64 letters, digits, hyphens; from public_address if unset
+```
+
+(`CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`.) The server joins as
+it starts and keeps the secret it's given in `coordinator-credentials` beside its database, so the
+token can come out of the settings afterwards. It reports its release, whether it takes updates,
+how many players are on it and how its updater did, every 30 seconds. The coordinator only names
+the release and when: the updater checks it against the release key, so a coordinator can't have
+a server run anything unsigned. A Windows server isn't a member: it updates itself as it starts.
 
 ### Older clients
 

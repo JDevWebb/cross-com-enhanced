@@ -45,15 +45,15 @@ jobs:
       # Windows-only: the Windows job has them).
       - name: Formatting
         run: |
-          cargo fmt --check -p quazal -p crosscom-server -p crosscom-testbot -p crosscom-launcher -p crosscom-client-common -p crosscom-client-net
+          cargo fmt --check -p quazal -p crosscom-server -p crosscom-testbot -p crosscom-launcher -p crosscom-client-common -p crosscom-client-net -p crosscom-release -p crosscom-coordinator
           cargo fmt --manifest-path launcher-slint/Cargo.toml --check
       - name: Lints
         run: |
-          cargo clippy --locked -p quazal -p crosscom-server -p crosscom-testbot -p crosscom-launcher -p crosscom-client-common -p crosscom-client-net --all-targets -- -D warnings
+          cargo clippy --locked -p quazal -p crosscom-server -p crosscom-testbot -p crosscom-launcher -p crosscom-client-common -p crosscom-client-net -p crosscom-release -p crosscom-coordinator --all-targets -- -D warnings
           cargo clippy --locked --manifest-path launcher-slint/Cargo.toml --all-targets -- -D warnings
       - name: Tests
         run: |
-          cargo test --locked -p quazal -p crosscom-server -p crosscom-testbot -p crosscom-launcher -p crosscom-client-common -p crosscom-client-net
+          cargo test --locked -p quazal -p crosscom-server -p crosscom-testbot -p crosscom-launcher -p crosscom-client-common -p crosscom-client-net -p crosscom-release -p crosscom-coordinator
           cargo test --locked --manifest-path launcher-slint/Cargo.toml
       - name: Test players against a fresh server
         run: |
@@ -86,7 +86,7 @@ jobs:
       - name: The game's Orbit imports are exported by their exact names (link.exe)
         run: python scripts/check-exports.py target/i686-pc-windows-msvc/debug/ubiorbitapi_r2_loader.dll
       - name: Client tests
-        run: cargo test --locked -p crosscom-orbit -p crosscom-client-common -p crosscom-client-net --target i686-pc-windows-msvc
+        run: cargo test --locked -p crosscom-orbit -p crosscom-client-common -p crosscom-client-net -p crosscom-release -p crosscom-coordinator --target i686-pc-windows-msvc
       - name: Launcher tests, with the Windows parts (firewall rules, the game's folder)
         run: cargo test --locked -p crosscom-launcher
       - name: Launcher with the client inside
