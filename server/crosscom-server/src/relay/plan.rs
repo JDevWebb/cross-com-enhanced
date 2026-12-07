@@ -529,6 +529,9 @@ pub struct Plan {
     failed: Mutex<HashMap<u32, Instant>>,
     /// Pairs whose pins conflicted, told once each.
     conflicts: Mutex<HashSet<(u32, u32)>>,
+    /// The node each pair neither of whom is pinned meets on, by the pair with the lower pid
+    /// first.
+    unpinned: Mutex<HashMap<(u32, u32), NodeId>>,
     /// The relay each pair's games last reached each other through, and when (for the
     /// connection records), by the pair with the lower pid first.
     carriers: Mutex<HashMap<(u32, u32), (NodeId, Instant)>>,
@@ -580,6 +583,7 @@ impl Plan {
             pins: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             conflicts: Mutex::new(HashSet::new()),
+            unpinned: Mutex::new(HashMap::new()),
             carriers: Mutex::new(HashMap::new()),
             push: OnceLock::new(),
             choice: OnceLock::new(),
@@ -674,8 +678,23 @@ impl Plan {
             pin: pin_b.as_ref(),
             local_only: Self::local_only(b, b_seen),
         };
-        // Neither pinned: the node both would be homed on, else `local`.
-        let unpinned = if pa.pin.is_none() && pb.pin.is_none() && !pa.local_only && !pb.local_only {
+        // Neither pinned: the node both would be homed on, else `local`; the same for the pair
+        // while that node is up, so a node filling between the two directions doesn't split it.
+        let key = (a.min(b), a.max(b));
+        let free = pa.pin.is_none() && pb.pin.is_none() && !pa.local_only && !pb.local_only;
+        if free {
+            let kept = lock(&self.unpinned).get(&key).cloned();
+            if let Some(kept) = kept {
+                let up = match &kept {
+                    NodeId::Local => self.local.is_some(),
+                    NodeId::Remote(id) => self.nodes().is_up(id, now),
+                };
+                if up {
+                    return Some(kept);
+                }
+            }
+        }
+        let unpinned = if free {
             let wanted = |pid: u32, seen: Option<IpAddr>| seen.and_then(|ip| self.wanted(pid, ip)).map(|(node, _)| node);
             match (wanted(a, a_seen), wanted(b, b_seen)) {
                 (Some(x), Some(y)) if x == y => x,
@@ -686,8 +705,14 @@ impl Plan {
         };
         let pairing = pair_node(pa, pb, || self.sessions.host_between(a, b), &unpinned);
         let node = self.nodes().settle(&pairing.node, pairing.strict, self.local.is_some(), &[a, b], now);
+        if let (true, Some(node)) = (free, &node) {
+            let mut kept = lock(&self.unpinned);
+            if kept.len() >= MAX_CARRIERS {
+                kept.clear();
+            }
+            kept.insert(key, node.clone());
+        }
         if let Some((x, y)) = &pairing.conflict {
-            let key = (a.min(b), a.max(b));
             if lock(&self.conflicts).insert(key) {
                 let carried = node.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
                 info!(self.logger, "relay_conflict {:#x} {:#x} {x} {y}: carried by {carried}", key.0, key.1);
@@ -926,6 +951,7 @@ impl Plan {
             return;
         }
         lock(&self.conflicts).retain(|&(a, b)| a != pid && b != pid);
+        lock(&self.unpinned).retain(|&(a, b), _| a != pid && b != pid);
         self.nodes().gone(pid);
         self.flush();
     }
@@ -1477,6 +1503,22 @@ mod tests {
         assert_eq!(plan.pair(A, seen("203.0.113.1"), C, seen("203.0.113.65"), now), Some(NodeId::Local));
         assert_eq!(plan.pair(A, seen("203.0.113.1"), C, seen("192.168.1.3"), now), Some(NodeId::Local), "a LAN player");
         assert!(!plan.conflicted(A, C));
+        // Seoul fills after A's port there is given: B's way to A is still through Seoul.
+        {
+            let mut nodes = plan.nodes();
+            let seoul = nodes.get_mut("seoul").unwrap();
+            assert!(seoul.introduce(A, B, ip("203.0.113.2")).is_some());
+            for owner in 0x7e57_0631..=0x7e57_0633 {
+                assert!(seoul.introduce(owner, A, ip("203.0.113.1")).is_some());
+            }
+            assert_eq!(seoul.room(), 0);
+        }
+        assert_eq!(plan.pair(B, seen("203.0.113.2"), A, seen("203.0.113.1"), now), Some(remote("seoul")), "kept for the pair");
+        assert_eq!(
+            plan.pair(B, seen("203.0.113.2"), 0x7e57_0634, seen("203.0.113.3"), now),
+            Some(remote("sg1")),
+            "a new pair: full"
+        );
         // Pinned to different nodes: the host's, counted as a conflict.
         plan.pin(A, remote("seoul"));
         plan.pin(C, remote("sg1"));

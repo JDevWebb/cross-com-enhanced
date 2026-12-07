@@ -595,15 +595,20 @@ region = "Singapore"                  # optional, for the log
   (`0x1234's relay home: relay-1 (country KR)`). Two players meet on one node: the one either was
   homed on, or the host's when they were homed on different ones (logged as `relay_conflict`, and
   counted in the connection records: one of them may then not reach the match). Two players
-  neither of whom was homed meet on the node both would be homed on, else the server's own relay.
-  Without a `countries`, `registries`, `default` or `homes` entry everyone stays on the server's
-  own relay and the nodes only link and report; with `relay_ports = "off"` there, players who
-  need a relay go to the first node up with room.
+  neither of whom was homed meet on the node both would be homed on (kept for the pair while it's
+  up), else the server's own relay. When no entry names a node (`countries`, `registries`,
+  `default`, `homes` or `force`) everyone stays on the server's own relay and the nodes only link
+  and report; with `relay_ports = "off"` there, players who need a relay go to the first node up
+  with room.
 - **Testing aid, not for players:** `[[relay_nodes.force]]` puts a player on a node whatever its
   country, friends or `relay_all`, by account name (`account = "testbot-1"`) or address (`address
   = "203.0.113.7"`), with `node = "relay-1"` or `"local"`; or from the environment,
-  `CROSSCOM_RELAY_FORCE="testbot-1=relay-1 203.0.113.7=local"`. A player who can't use a node at
-  all (above) still uses the server's own relay. Each one is logged as the server starts.
+  `CROSSCOM_RELAY_FORCE="testbot-1=relay-1 203.0.113.7=local"`. Each one is logged as the server
+  starts. Forcing chooses the node only: a player is relayed at all only with `relay_all`, after a
+  failed join, when its client reports a router that needs it, or on WARP, so a test rig runs
+  with `relay_all = true`. The server must see the players at public addresses: a player at a
+  private, loopback or VPN address can't use a node, forced or not. A player keeps the node it's
+  given first until it signs out (or the node goes down).
 
 ## Connection records
 
