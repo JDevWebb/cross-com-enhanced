@@ -452,6 +452,7 @@ dependencies = [
  "quazal",
  "rand",
  "rcgen",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",
