@@ -29,6 +29,7 @@ mod federation;
 mod fixed;
 mod friends;
 mod game_session;
+mod geo;
 mod here;
 mod imports;
 mod invitations;
@@ -502,6 +503,20 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Choosing relay nodes: a player's friends and squadmates are kept on one node with it, and
+    // players forced onto a node for tests are known by their account names.
+    if let Some(plan) = relay::plan::get() {
+        let (friends, clans) = (Arc::clone(&friends), Arc::clone(&clans));
+        plan.set_related(move |pid| {
+            let mut related = friends.list(pid, friends::FRIEND, false).unwrap_or_default();
+            if let Some(clan) = clans.clan_of(pid).ok().filter(|&c| c != 0) {
+                related.extend(clans.members(clan).unwrap_or_default().into_iter().map(|m| m.pid));
+            }
+            related
+        });
+        let accounts = Arc::clone(&accounts);
+        plan.set_names(move |pid| accounts.name(pid).ok().flatten());
+    }
     let news = config.news.clone();
     // The DLC packs players say they have (at sign-in, on the auth server) and their lobbies use
     // (on the secure server): searches go by them.

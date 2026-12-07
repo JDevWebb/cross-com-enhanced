@@ -110,6 +110,39 @@ pub struct RelayNodes {
     pub link: Option<String>,
     /// The nodes (`[[relay_nodes.nodes]]`).
     pub nodes: Vec<RelayNodeEntry>,
+    /// The node for a player whose country no node takes: a node's id, or `local` (the server's
+    /// own relay, the default).
+    pub default: Option<String>,
+    /// Players' homes by address, before their countries (`[[relay_nodes.homes]]`): for a
+    /// network the registries place in another country than its players are.
+    pub homes: Vec<RelayHome>,
+    /// Testing aid: players put on a node whatever their country, friends or `relay_all`
+    /// (`[[relay_nodes.force]]`), by account name or address.
+    pub force: Vec<RelayForce>,
+}
+
+/// A home by address: `[[relay_nodes.homes]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayHome {
+    /// An address or a network (`203.0.113.0/24`).
+    pub address: String,
+    /// A node's id, or `local`.
+    pub node: String,
+}
+
+/// A player forced onto a node, for tests: `[[relay_nodes.force]]`, with one of `account` and
+/// `address`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayForce {
+    #[serde(default)]
+    pub account: Option<String>,
+    /// An address or a network.
+    #[serde(default)]
+    pub address: Option<String>,
+    /// A node's id, or `local`.
+    pub node: String,
 }
 
 /// One relay node, as the matchmaking server knows it.
@@ -132,6 +165,16 @@ pub struct RelayNodeEntry {
     /// Where it is, for the log (`"Singapore"`).
     #[serde(default)]
     pub region: Option<String>,
+    /// The countries whose players it's the home of, by ISO code (`["KR", "JP"]`).
+    #[serde(default)]
+    pub countries: Vec<String>,
+    /// The registries whose countries it's the home of, unless another node names the country
+    /// (`["apnic"]`; of `afrinic`, `apnic`, `arin`, `lacnic`, `ripencc`).
+    #[serde(default)]
+    pub registries: Vec<String>,
+    /// Countries of its registries it isn't the home of (`["AU", "NZ"]`).
+    #[serde(default)]
+    pub except_countries: Vec<String>,
 }
 
 // Without the key.
@@ -143,6 +186,9 @@ impl std::fmt::Debug for RelayNodeEntry {
             .field("ports", &self.ports)
             .field("key_file", &self.key_file)
             .field("region", &self.region)
+            .field("countries", &self.countries)
+            .field("registries", &self.registries)
+            .field("except_countries", &self.except_countries)
             .finish_non_exhaustive()
     }
 }
@@ -259,7 +305,9 @@ impl Config {
     /// `CROSSCOM_ACCEPT_LOGS` (`true` or `false`), `CROSSCOM_LOGS_MAX_MB` and
     /// `CROSSCOM_LOGS_KEEP_DAYS`, `CROSSCOM_HTTPS_PORT`, `CROSSCOM_MIN_CLIENT_VERSION`, `CROSSCOM_RELAY_PORTS`, `CROSSCOM_RELAY_ALL`, `CROSSCOM_AUTO_UPDATE`, `CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`, `CROSSCOM_ROLE` (`server` or `relay`),
     /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`,
-    /// `CROSSCOM_RELAY_LINK` (`relay_nodes.link`). `var` looks one up.
+    /// `CROSSCOM_RELAY_LINK` (`relay_nodes.link`), `CROSSCOM_RELAY_FORCE` (more of
+    /// `relay_nodes.force`, for tests: `ACCOUNT=NODE` or `ADDRESS=NODE`, separated by commas or
+    /// spaces). `var` looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
         if let Some(address) = var("CROSSCOM_PUBLIC_ADDRESS") {
@@ -325,6 +373,19 @@ impl Config {
         }
         if let Some(link) = var("CROSSCOM_RELAY_LINK") {
             self.relay_nodes.link = Some(link.trim().into());
+        }
+        if let Some(force) = var("CROSSCOM_RELAY_FORCE") {
+            for entry in force.split([',', ' ']).filter(|e| !e.is_empty()) {
+                let (who, node) = entry
+                    .split_once('=')
+                    .ok_or_else(|| format!("CROSSCOM_RELAY_FORCE is entries of ACCOUNT=NODE or ADDRESS=NODE, not {entry:?}"))?;
+                let address = who.parse::<crate::proxy::Network>().is_ok();
+                self.relay_nodes.force.push(RelayForce {
+                    account: (!address).then(|| who.to_owned()),
+                    address: address.then(|| who.to_owned()),
+                    node: node.to_owned(),
+                });
+            }
         }
         if let Some(proxies) = var("CROSSCOM_TRUSTED_PROXIES") {
             self.trusted_proxies = proxies.split([',', ' ']).filter(|p| !p.is_empty()).map(str::to_owned).collect();

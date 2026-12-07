@@ -50,6 +50,8 @@ use crate::link::Op;
 use crate::link::PeerChange;
 use crate::link::Side;
 use crate::link::Totals;
+use crate::relay::choice::Choice;
+use crate::relay::choice::NodeRules;
 use crate::relay::plan;
 use crate::relay::plan::NodeId;
 use crate::relay::plan::Plan;
@@ -104,6 +106,8 @@ pub struct Settings {
     pub listen: SocketAddr,
     pub nodes: Vec<NodeConf>,
     pub epoch_file: PathBuf,
+    /// Which node is whose home.
+    pub choice: Choice,
 }
 
 /// The link's settings, checked; `None` when there's no link (the default).
@@ -172,10 +176,22 @@ pub fn settings(config: &Config) -> Result<Option<Settings>, String> {
         }
         nodes.push(NodeConf::new(id, address, ports, key, region.map(str::to_owned)));
     }
+    let rules: Vec<NodeRules<'_>> = section
+        .nodes
+        .iter()
+        .map(|entry| NodeRules {
+            id: entry.id.trim(),
+            countries: &entry.countries,
+            registries: &entry.registries,
+            except_countries: &entry.except_countries,
+        })
+        .collect();
+    let choice = Choice::from_settings(&rules, section.default.as_deref(), &section.homes, &section.force, |c| crate::geo::table().knows(c))?;
     Ok(Some(Settings {
         listen,
         nodes,
         epoch_file: config.data_dir().join(EPOCH_FILE),
+        choice,
     }))
 }
 
@@ -695,6 +711,13 @@ pub fn start(logger: &Logger, plan: &'static Plan, settings: Settings) -> Result
     let epoch = crate::relay_node::boot_epoch(&settings.epoch_file)?;
     let socket = UdpSocket::bind(settings.listen).map_err(|e| format!("the relay link's port {} couldn't be opened: {e}", settings.listen))?;
     let names: Vec<String> = settings.nodes.iter().map(NodeConf::name).collect();
+    for line in settings.choice.describe() {
+        info!(logger, "{line}");
+    }
+    if settings.choice.by_place() {
+        info!(logger, "Players' countries from the registries' statistics: {}", crate::geo::table().source);
+    }
+    plan.set_choice(settings.choice);
     let running = start_on(logger, plan, settings.nodes, socket, epoch).map_err(|e| format!("the relay link couldn't start: {e}"))?;
     info!(
         logger,

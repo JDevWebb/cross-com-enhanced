@@ -31,6 +31,7 @@
 //! - A port goes back to the pool when its player signs out, or has been quiet a while and
 //!   another player needs one; packets over a port's limits are dropped.
 
+pub mod choice;
 pub mod plan;
 mod state;
 
@@ -408,6 +409,13 @@ pub fn gone(pid: u32) {
 #[must_use]
 pub fn carrier(a: u32, b: u32) -> Option<String> {
     plan::get()?.carrier(a, b).map(|node| node.to_string())
+}
+
+/// Whether `a` and `b` were pinned to different relay nodes when they met, since both signed in
+/// (the `relay_conflict` log line; see [`plan::pair_node`]).
+#[must_use]
+pub fn conflicted(a: u32, b: u32) -> bool {
+    plan::get().is_some_and(|plan| plan.conflicted(a, b))
 }
 
 /// A relay of the server's own on `ports` loopback ports nobody sends to, for tests.
