@@ -2,9 +2,11 @@
 //! and finds, joins and leaves. The sessions themselves are in `sessions`.
 
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use grfs_protocols::game_session_service::game_session_protocol::*;
@@ -85,9 +87,33 @@ pub(crate) fn heard_lately(pid: u32) -> bool {
     quazal::last_heard(pid).is_some_and(|t| t.elapsed() < OFFERED_WHILE_HEARD)
 }
 
-/// Sets what the settings ask for (`[session]`): the takeover threshold.
+/// Whether searches leave out sessions their host closed, or whose member just left
+/// (`session.hide_closed`), and the properties that mean closed (`session.closed_properties`).
+static HIDE_CLOSED: AtomicBool = AtomicBool::new(false);
+static CLOSED_PROPERTIES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+fn closed_properties() -> Vec<(u32, u32)> {
+    CLOSED_PROPERTIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// Whether a search leaves `s` out for being closed to joiners (see
+/// [`sessions::Session::hidden_from_search`]); never without `session.hide_closed`.
+fn hidden(s: &sessions::Session) -> bool {
+    HIDE_CLOSED.load(Ordering::Relaxed) && s.hidden_from_search(&closed_properties())
+}
+
+/// Whether a lobby is listed in `/api/info` and offered to searches as far as its host goes: heard
+/// lately, and not closed (see [`hidden`]).
+pub(crate) fn offerable(s: &sessions::Session) -> bool {
+    heard_lately(s.host) && !hidden(s)
+}
+
+/// Sets what the settings ask for (`[session]`): the takeover threshold, and what a search
+/// leaves out.
 pub fn configure(tuning: &crate::config::SessionTuning) {
     GONE_AFTER_SECS.store(tuning.gone_after_secs, Ordering::Relaxed);
+    HIDE_CLOSED.store(tuning.hide_closed, Ordering::Relaxed);
+    *CLOSED_PROPERTIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tuning.closed().unwrap_or_default();
 }
 
 /// Results a search returns at most, and players one invitation may go to.
@@ -317,7 +343,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
 
     fn update_session(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: UpdateSessionRequest,
@@ -329,7 +355,19 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         match self.sessions.update(pid, key(&update.session_key), &properties(&update.attributes)) {
             // The game updates a match once more as it leaves it, after the session ended with
             // its last player: there's nothing left to update, and that's not an error.
-            Ok(_) | Err(sessions::Error::NotFound) => Ok(UpdateSessionResponse),
+            Err(sessions::Error::NotFound) => Ok(UpdateSessionResponse),
+            // With `session.hide_closed`, what changed is told: that is how the property a host
+            // sets when it stops taking joiners is found (`session.closed_properties`).
+            Ok(changed) => {
+                if HIDE_CLOSED.load(Ordering::Relaxed) && !changed.is_empty() {
+                    let list: Vec<String> = changed
+                        .iter()
+                        .map(|(id, before, after)| format!("{id}: {} -> {after}", before.map_or_else(|| "unset".to_owned(), |b| b.to_string())))
+                        .collect();
+                    info!(logger, "{pid:#x} updated session {:?}: {}", key(&update.session_key), list.join(", "));
+                }
+                Ok(UpdateSessionResponse)
+            }
             Err(e) => Err(error(e)),
         }
     }
@@ -430,7 +468,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         let pid = player(ci)?;
         let query = &request.game_session_query;
         // Only lobbies the player's game can load: their packs and their mode's (see `packs`).
-        let playable = |s: &crate::sessions::Session| s.host != pid && heard_lately(s.host) && self.packs.offer(pid, s.host, s.attribute(crate::packs::MODE));
+        let playable = |s: &crate::sessions::Session| s.host != pid && offerable(s) && self.packs.offer(pid, s.host, s.attribute(crate::packs::MODE));
         // A player who can't punch through (a symmetric NAT, no forward) only to hosts that can
         // be reached from anywhere: a lobby whose host can't be would end in a failed join, and
         // with none found the game hosts its own (see `announce`).

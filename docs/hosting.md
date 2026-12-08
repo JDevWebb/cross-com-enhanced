@@ -529,6 +529,15 @@ environment).
   session over. The game pings every 10 s, so 8 can take a healthy quiet host's session; 25 cannot.
   Above 15, a member that asks too early is told no and may ask again after 5 s instead of a minute.
   Lobbies stop being offered to searches after 20 s of silence whatever this is.
+- **`session.hide_closed`** (`CROSSCOM_SESSION_HIDE_CLOSED`, off) and
+  **`session.closed_properties`** (`CROSSCOM_SESSION_CLOSED_PROPERTIES`, `ID=VALUE` entries, none):
+  a host's game that has closed its lobby (or whose match started) refuses a joiner with a code the
+  joiner reports as "reason 10". With `hide_closed`, searches and the waiting list leave out a session
+  with one of `closed_properties` set to its value, and one a member went out of less than 5 s ago
+  (the host's own count of free places comes back as it notices the leave). The server cannot add
+  the joiner to a session itself, so only offering is held back. `closed_properties` is empty
+  because which property carries "closed" (or the match having started) is not known to the server: with `hide_closed` on, each
+  `UpdateSession` that changes properties is logged (`updated session ...: ID: before -> after`).
 
 ### Relay nodes
 

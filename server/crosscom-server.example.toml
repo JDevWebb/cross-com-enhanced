@@ -83,3 +83,10 @@ trusted_proxies = []
 # How many seconds a host's game may be silent (it sends something at least every 10 s) before a
 # member of its session may take the session over. 8 by default; 25 is safe for a quiet host.
 # gone_after_secs = 8
+# Leave out of searches (and the waiting list in /api/info) a session whose host set one of
+# closed_properties, and one a member went out of in the last 5 s. With this on, the log also says
+# which properties each UpdateSession changed. Off by default.
+# hide_closed = false
+# Properties (ID=VALUE) the host's game sets when it stops taking joiners. Not known yet: turn
+# hide_closed on, close a lobby in the game and read the "updated session" line.
+# closed_properties = []

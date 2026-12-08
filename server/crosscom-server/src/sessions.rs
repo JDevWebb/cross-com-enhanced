@@ -31,6 +31,11 @@ const REACHABILITY_HOLDS: Duration = Duration::from_secs(35 * 60);
 /// How long a player refused hosting a session waits before it may ask again.
 pub(crate) const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long after a member went out of a session its host's game may still be counting the
+/// member's place as taken: a joiner arriving then may be refused for want of a place (the
+/// host's own count comes back as it notices the leave).
+pub(crate) const LEAVE_SETTLES_IN: Duration = Duration::from_secs(5);
+
 /// A session's key: its type and its ID.
 pub type Key = (u32, u32);
 
@@ -65,6 +70,8 @@ pub struct Session {
     removed: Vec<u32>,
     /// When it was made, in order: IDs are random, so they don't tell.
     created: u64,
+    /// When a member last went out of it (left, or was taken out).
+    left_at: Option<Instant>,
 }
 
 /// Session properties the game sets: public slots (4 is private, invite-only, slots), and whether
@@ -205,6 +212,13 @@ impl Session {
         })
     }
 
+    /// Whether a search should leave this session out for now though it would otherwise offer it:
+    /// its host set one of the `closed` properties (the host's game has stopped taking joiners),
+    /// or a member went out of it less than [`LEAVE_SETTLES_IN`] ago.
+    pub fn hidden_from_search(&self, closed: &[(u32, u32)]) -> bool {
+        closed.iter().any(|&(id, value)| self.attribute(id) == Some(value)) || self.left_at.is_some_and(|at| at.elapsed() < LEAVE_SETTLES_IN)
+    }
+
     pub fn has(&self, pid: u32) -> bool {
         self.participants.contains(&pid)
     }
@@ -336,16 +350,11 @@ impl Sessions {
     }
 
     /// The lobbies other players can join from a search, oldest first (at most [`MAX_WAITING`]).
-    /// Only those whose host's game is still `heard` from: a host that closed its game without
-    /// a goodbye keeps its listing (for host migration), and a search isn't sent to it either.
-    pub fn waiting(&self, heard: impl Fn(u32) -> bool) -> Vec<Waiting> {
+    /// Only those `shown` takes: a host whose game closed without a goodbye keeps its listing
+    /// (for host migration), and a search isn't sent to it either.
+    pub fn waiting(&self, shown: impl Fn(&Session) -> bool) -> Vec<Waiting> {
         let inner = self.lock();
-        let mut open: Vec<(u64, Waiting)> = inner
-            .sessions
-            .values()
-            .filter(|s| heard(s.host))
-            .filter_map(|s| s.waiting().map(|w| (s.created, w)))
-            .collect();
+        let mut open: Vec<(u64, Waiting)> = inner.sessions.values().filter(|s| shown(s)).filter_map(|s| s.waiting().map(|w| (s.created, w))).collect();
         open.sort_by_key(|(created, _)| *created);
         open.into_iter().take(MAX_WAITING).map(|(_, w)| w).collect()
     }
@@ -652,17 +661,26 @@ impl Sessions {
                 refused: Vec::new(),
                 removed: Vec::new(),
                 created,
+                left_at: None,
             },
         );
         Ok(key)
     }
 
-    pub fn update(&self, pid: u32, key: Key, attributes: &[(u32, u32)]) -> Result<(), Error> {
+    /// The host changes the session's properties: those that changed, as (id, before, after).
+    pub fn update(&self, pid: u32, key: Key, attributes: &[(u32, u32)]) -> Result<Vec<(u32, Option<u32>, u32)>, Error> {
         let mut inner = self.lock();
         let session = inner.sessions.get_mut(&key).ok_or(Error::NotFound)?;
         if session.host != pid {
             return Err(Error::NotHost);
         }
+        let changed: Vec<(u32, Option<u32>, u32)> = attributes
+            .iter()
+            .filter_map(|&(id, value)| {
+                let before = session.attribute(id);
+                (before != Some(value)).then_some((id, before, value))
+            })
+            .collect();
         set_attributes(&mut session.attributes, attributes);
         // No longer one a search may offer (made invite-only, or full of private slots): the
         // players it was offered to, or who chose it, lose that.
@@ -670,7 +688,7 @@ impl Sessions {
             session.offered.clear();
             session.wanting.clear();
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub fn delete(&self, pid: u32, key: Key) -> Result<(), Error> {
@@ -847,6 +865,9 @@ impl Sessions {
     pub fn remove(&self, key: Key, pids: &[u32]) -> Result<(), Error> {
         let mut inner = self.lock();
         let session = inner.sessions.get_mut(&key).ok_or(Error::NotFound)?;
+        if session.participants.iter().any(|p| pids.contains(p)) {
+            session.left_at = Some(Instant::now());
+        }
         session.participants.retain(|p| !pids.contains(p));
         session.private.retain(|p| !pids.contains(p));
         session.offered.retain(|p| !pids.contains(p));
@@ -1148,6 +1169,36 @@ mod tests {
         assert!(!sessions.take_over_after(key, 11, |_| true, Duration::from_millis(30)), "too soon");
         std::thread::sleep(Duration::from_millis(40));
         assert!(sessions.take_over_after(key, 11, |_| true, Duration::from_millis(30)), "its host has gone by now");
+    }
+
+    #[test]
+    fn an_update_says_what_changed() {
+        let sessions = Sessions::default();
+        let key = sessions.create(10, 1, &[(3, 12), (117, 0)]).unwrap();
+        assert_eq!(sessions.update(10, key, &[(3, 12), (117, 1), (118, 5)]), Ok(vec![(117, Some(0), 1), (118, None, 5)]));
+        assert_eq!(sessions.update(10, key, &[(117, 1)]), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_search_leaves_out_a_closed_session_and_one_a_member_has_just_left() {
+        let sessions = Sessions::default();
+        let key = sessions.create(10, 1, &[(3, 12), (117, 0)]).unwrap();
+        sessions.join(11, key).unwrap();
+        let closed = [(117, 1)];
+        assert!(!sessions.get(key).unwrap().hidden_from_search(&closed));
+        assert!(!sessions.get(key).unwrap().hidden_from_search(&[]));
+        sessions.update(10, key, &[(117, 1)]).unwrap();
+        assert!(sessions.get(key).unwrap().hidden_from_search(&closed), "its host closed it");
+        assert!(!sessions.get(key).unwrap().hidden_from_search(&[]), "no property named closed: nothing is");
+        sessions.update(10, key, &[(117, 0)]).unwrap();
+        assert!(!sessions.get(key).unwrap().hidden_from_search(&closed));
+        sessions.remove(key, &[11]).unwrap();
+        assert!(sessions.get(key).unwrap().hidden_from_search(&[]), "a member just went out");
+        sessions.lock().sessions.get_mut(&key).unwrap().left_at = Instant::now().checked_sub(LEAVE_SETTLES_IN * 2);
+        assert!(!sessions.get(key).unwrap().hidden_from_search(&[]), "and has settled");
+        // Hidden or not, it still matches: a player who already chose it keeps reaching its members.
+        sessions.remove(key, &[11]).ok();
+        assert_eq!(sessions.find(1, &[], 10).len(), 1);
     }
 
     #[test]
@@ -1715,8 +1766,8 @@ mod tests {
         assert_eq!(sessions.waiting(|_| true).len(), 1, "a custom match isn't offered to searches");
         let json = serde_json::to_string(&sessions.waiting(|_| true)).unwrap();
         assert_eq!(json, r#"[{"kind":"Quick Match","mode":"Conflict","players":1}]"#, "no names");
-        assert!(sessions.waiting(|host| host != 10).is_empty(), "its host's game is gone: not listed");
-        assert_eq!(sessions.waiting(|host| host == 10).len(), 1);
+        assert!(sessions.waiting(|s| s.host != 10).is_empty(), "its host's game is gone: not listed");
+        assert_eq!(sessions.waiting(|s| s.host == 10).len(), 1);
     }
 
     #[test]
