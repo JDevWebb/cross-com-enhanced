@@ -610,6 +610,18 @@ impl State {
         }
     }
 
+    /// Looks for pairs gone quiet now, not only when the next packet comes.
+    #[allow(dead_code)] // The relay node uses it; the server's own relay shares this file.
+    pub(super) fn sweep_now(&mut self) {
+        self.sweep(Instant::now());
+    }
+
+    /// The counters of the pairs still going.
+    #[allow(dead_code)] // The relay node uses it; the server's own relay shares this file.
+    pub(super) fn running(&self) -> Vec<PairSummary> {
+        self.pairs.iter().map(|(k, p)| p.summary(k.0, k.1)).collect()
+    }
+
     /// The pairs that ended (their players signed out, or both fell quiet) since the last call.
     pub(super) fn take_ended(&mut self) -> Vec<PairSummary> {
         std::mem::take(&mut self.ended)

@@ -731,6 +731,18 @@ impl Node {
         None
     }
 
+    /// The pairs that ended by now (quiet for a minute, or signed out), without waiting for the
+    /// next packet to look.
+    fn sweep_ended(&mut self) -> Vec<state::PairSummary> {
+        self.state.sweep_now();
+        self.state.take_ended()
+    }
+
+    /// The counters of the pairs still going.
+    fn running_pairs(&self) -> Vec<state::PairSummary> {
+        self.state.running()
+    }
+
     /// The pairs of players that ended since the last call (see `State::take_ended`).
     fn take_ended(&mut self) -> Vec<state::PairSummary> {
         self.state.take_ended()
@@ -908,6 +920,22 @@ impl Shared {
                 end.activity_at = now + ACTIVITY_EVERY;
             }
             rejects = end.rejects;
+        }
+        for pair in lock(&self.node).sweep_ended() {
+            info!(self.logger, "{pair}");
+        }
+        // Every half minute, the counters of the pairs still going, so a log has them even when
+        // the node is stopped before a pair ends.
+        {
+            use std::sync::atomic::AtomicU64;
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            if secs.saturating_sub(LAST.load(Ordering::Relaxed)) >= 30 {
+                LAST.store(secs, Ordering::Relaxed);
+                for pair in lock(&self.node).running_pairs() {
+                    info!(self.logger, "(still going) {pair}");
+                }
+            }
         }
         for datagram in send {
             let _ = self.link_socket.send(&datagram);
