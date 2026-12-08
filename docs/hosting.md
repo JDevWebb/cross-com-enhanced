@@ -524,6 +524,11 @@ environment).
 - **Fragments:** the relay's sockets allow datagrams to be fragmented (Linux's default sets the
   "don't fragment" flag on what fits the path), as the game's packets go up to 2048 bytes. Nothing
   to switch; the pair line above has the largest datagram.
+- **`session.gone_after_secs`** (`CROSSCOM_SESSION_GONE_AFTER_SECS`, 8): how long a host's game may be
+  silent (any packet, pings included, counts as hearing it) before another member may take its
+  session over. The game pings every 10 s, so 8 can take a healthy quiet host's session; 25 cannot.
+  Above 15, a member that asks too early is told no and may ask again after 5 s instead of a minute.
+  Lobbies stop being offered to searches after 20 s of silence whatever this is.
 
 ### Relay nodes
 

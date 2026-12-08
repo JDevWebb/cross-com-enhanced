@@ -2,7 +2,10 @@
 //! and finds, joins and leaves. The sessions themselves are in `sessions`.
 
 use std::net::IpAddr;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use grfs_protocols::game_session_service::game_session_protocol::*;
 use grfs_protocols::game_session_service::types::GameSessionInvitationReceived;
@@ -33,28 +36,58 @@ use crate::sessions;
 use crate::sessions::Sessions;
 use crate::ticket::player;
 
-/// How long a host's game has been silent when another player may take over hosting. A game asks
-/// about 10 s after losing its host, and pings every 10 s: so a live host may now and then have
-/// been quiet this long too. That's accepted, and bounded: only a player in the match may, once
-/// a minute (`Sessions::take_over`). What it gains is the session's listing here (its settings and
-/// who is listed in it), not the match itself, which the players' games run between them.
-const GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long a host's game has been silent when another player may take over hosting, unless
+/// `session.gone_after_secs` says another. A game asks about 10 s after losing its host, and
+/// pings every 10 s: so with this old value a live host may now and then have been quiet this
+/// long too. That's accepted, and bounded: only a player in the match may, once a minute
+/// (`Sessions::take_over`). What it gains is the session's listing here (its settings and who is
+/// listed in it), not the match itself, which the players' games run between them.
+const GONE_AFTER_DEFAULT: u64 = 8;
+static GONE_AFTER_SECS: AtomicU64 = AtomicU64::new(GONE_AFTER_DEFAULT);
 
-/// Whether `pid`'s game has gone (not heard from for [`GONE_AFTER`], or never).
-fn gone(pid: u32) -> bool {
-    quazal::last_heard(pid).is_none_or(|t| t.elapsed() > GONE_AFTER)
+/// A host quiet longer than this is not a live one: the game pings every 10 s, so even a late
+/// ping keeps it below. With a takeover threshold above this, refusing a member that asks too
+/// early costs nothing but a short wait, instead of the minute that keeps a quiet-but-live
+/// host's listing from being taken by a spammer.
+const LIVE_HOST_QUIET_MAX: Duration = Duration::from_secs(15);
+
+/// The takeover threshold.
+fn gone_after() -> Duration {
+    Duration::from_secs(GONE_AFTER_SECS.load(Ordering::Relaxed))
 }
 
-/// How long a host's game may have been silent and its lobby still be offered. Longer than
-/// [`GONE_AFTER`]: a search mustn't miss a live host between two pings (every 10 s, so two of
-/// them fit). A host whose game has gone (it crashed, or its PC lost the connection) keeps its
-/// listing for host migration, until its connection expires, but nobody new is sent to it.
-const OFFERED_WHILE_HEARD: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a member refused a takeover waits before asking again (see `Sessions::take_over`).
+fn takeover_retry() -> Duration {
+    if gone_after() > LIVE_HOST_QUIET_MAX {
+        Duration::from_secs(5)
+    } else {
+        sessions::RETRY_AFTER
+    }
+}
+
+/// Whether `pid`'s game has gone: not heard from for the takeover threshold, or never. Heard
+/// from is any packet of its connections to the server, pings included (`quazal::last_heard`), so
+/// a host whose link is alive is never gone, however quiet its match.
+fn gone(pid: u32) -> bool {
+    quazal::last_heard(pid).is_none_or(|t| t.elapsed() > gone_after())
+}
+
+/// How long a host's game may have been silent and its lobby still be offered. A search mustn't
+/// miss a live host between two pings (every 10 s, so two of them fit). A host whose game has
+/// gone (it crashed, or its PC lost the connection) keeps its listing for host migration, until
+/// its connection expires, but nobody new is sent to it. (With a takeover threshold above this,
+/// a lobby stops being offered a while before its host may be replaced.)
+const OFFERED_WHILE_HEARD: Duration = Duration::from_secs(20);
 
 /// Whether `pid`'s game was heard from lately enough for its lobby to be offered (to a search,
 /// and in `/api/info`'s waiting lobbies).
 pub(crate) fn heard_lately(pid: u32) -> bool {
     quazal::last_heard(pid).is_some_and(|t| t.elapsed() < OFFERED_WHILE_HEARD)
+}
+
+/// Sets what the settings ask for (`[session]`): the takeover threshold.
+pub fn configure(tuning: &crate::config::SessionTuning) {
+    GONE_AFTER_SECS.store(tuning.gone_after_secs, Ordering::Relaxed);
 }
 
 /// Results a search returns at most, and players one invitation may go to.
@@ -296,7 +329,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         match self.sessions.update(pid, key(&update.session_key), &properties(&update.attributes)) {
             // The game updates a match once more as it leaves it, after the session ended with
             // its last player: there's nothing left to update, and that's not an error.
-            Ok(()) | Err(sessions::Error::NotFound) => Ok(UpdateSessionResponse),
+            Ok(_) | Err(sessions::Error::NotFound) => Ok(UpdateSessionResponse),
             Err(e) => Err(error(e)),
         }
     }
@@ -331,7 +364,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         let pid = player(ci)?;
         let k = key(&request.game_session_key);
         let before = self.sessions.get(k).map(|s| s.host);
-        if self.sessions.take_over(k, pid, gone) {
+        if self.sessions.take_over_after(k, pid, gone, takeover_retry()) {
             if before != Some(pid) {
                 info!(logger, "{pid:#x} hosts session {k:?} now, after {:#x}", before.unwrap_or_default());
             }

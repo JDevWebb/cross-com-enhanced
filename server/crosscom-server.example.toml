@@ -78,3 +78,8 @@ trusted_proxies = []
 # Keep a player's relay port while it lives, give it the same one again if it signs in again
 # within 35 s, and give a just-freed port to nobody else for 35 s while another is free. Off by default.
 # sticky_ports = false
+#
+# [session]
+# How many seconds a host's game may be silent (it sends something at least every 10 s) before a
+# member of its session may take the session over. 8 by default; 25 is safe for a quiet host.
+# gone_after_secs = 8

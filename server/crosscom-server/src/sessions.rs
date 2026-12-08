@@ -29,7 +29,7 @@ pub(crate) const MAX_URLS: usize = 8;
 const REACHABILITY_HOLDS: Duration = Duration::from_secs(35 * 60);
 
 /// How long a player refused hosting a session waits before it may ask again.
-const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A session's key: its type and its ID.
 pub type Key = (u32, u32);
@@ -867,10 +867,16 @@ impl Sessions {
     /// `pid` takes over hosting `key` (the game's host migration): a player who joined it, once
     /// `gone(host)` says its host has gone. The game's players ask about 10 s after losing their
     /// host, so `gone` must say so sooner than that while a live host is never silent that long
-    /// (see `game_session`). A player refused may not ask again for [`RETRY_AFTER`], so it
+    /// (see `game_session`). A player refused may not ask again for `retry_after`, so it
     /// can't keep asking until a live host happens to have been quiet long enough.
     /// True if `pid` hosts it now (or did).
+    #[cfg(test)]
     pub fn take_over(&self, key: Key, pid: u32, gone: impl Fn(u32) -> bool) -> bool {
+        self.take_over_after(key, pid, gone, RETRY_AFTER)
+    }
+
+    /// As [`Sessions::take_over`], a refused player asking again after `retry_after`.
+    pub fn take_over_after(&self, key: Key, pid: u32, gone: impl Fn(u32) -> bool, retry_after: Duration) -> bool {
         let mut inner = self.lock();
         let Some(session) = inner.sessions.get_mut(&key) else {
             return false;
@@ -878,7 +884,7 @@ impl Sessions {
         if session.host == pid {
             return true;
         }
-        session.refused.retain(|(_, at)| at.elapsed() < RETRY_AFTER);
+        session.refused.retain(|(_, at)| at.elapsed() < retry_after);
         if !session.joined(pid) || session.refused.iter().any(|(p, _)| *p == pid) {
             return false;
         }
@@ -1131,6 +1137,17 @@ mod tests {
         // Both players of a lobby restart, the joiner signing in first: the lobby ends all the same.
         assert_eq!(sessions.remove_everywhere(11), 1);
         assert!(sessions.get(shared).is_none(), "nobody left in it");
+    }
+
+    #[test]
+    fn a_refused_takeover_may_be_asked_again_after_the_retry_time_given() {
+        let sessions = Sessions::default();
+        let key = sessions.create(10, 1, &[(3, 12)]).unwrap();
+        sessions.join(11, key).unwrap();
+        assert!(!sessions.take_over_after(key, 11, |_| false, Duration::from_millis(30)), "the host is there");
+        assert!(!sessions.take_over_after(key, 11, |_| true, Duration::from_millis(30)), "too soon");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(sessions.take_over_after(key, 11, |_| true, Duration::from_millis(30)), "its host has gone by now");
     }
 
     #[test]

@@ -101,6 +101,8 @@ pub struct Config {
     pub relay_nodes: RelayNodes,
     /// Netcode behaviours the rig can switch one at a time (`[relay]`); all off by default.
     pub relay: RelayTuning,
+    /// Session-handling behaviours the rig can switch one at a time (`[session]`).
+    pub session: SessionTuning,
 }
 
 /// Relay behaviours that are off until proven: `[relay]`. A relay node reads the same table from
@@ -114,6 +116,23 @@ pub struct RelayTuning {
     /// Keep a player's relay port while it lives, give it the same one again if it signs in
     /// again within 35 s, and do not give a just-freed port to another player for 35 s.
     pub sticky_ports: bool,
+}
+
+/// Session behaviours that are off until proven (or, for the takeover threshold, at the old
+/// value): `[session]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionTuning {
+    /// How many seconds a host's game must be silent (no packet of any kind, pings included)
+    /// before a session member may take its session over. 8 by default; the game's own idle ping
+    /// is every 10 s, so 25 is safe for a quiet healthy host.
+    pub gone_after_secs: u64,
+}
+
+impl Default for SessionTuning {
+    fn default() -> Self {
+        Self { gone_after_secs: 8 }
+    }
 }
 
 /// The relay nodes a matchmaking server serves: `[relay_nodes]`.
@@ -306,6 +325,7 @@ impl Default for Config {
             relay_role: RelayRole::default(),
             relay_nodes: RelayNodes::default(),
             relay: RelayTuning::default(),
+            session: SessionTuning::default(),
         }
     }
 }
@@ -328,7 +348,7 @@ impl Config {
     /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`,
     /// `CROSSCOM_RELAY_LINK` (`relay_nodes.link`), `CROSSCOM_RELAY_FORCE` (more of
     /// `relay_nodes.force`, for tests: `ACCOUNT=NODE` or `ADDRESS=NODE`, separated by commas or
-    /// spaces), and the netcode switches `CROSSCOM_RELAY_FORWARD_EARLY`, `CROSSCOM_RELAY_STICKY_PORTS`. `var`
+    /// spaces), and the netcode switches `CROSSCOM_RELAY_FORWARD_EARLY`, `CROSSCOM_RELAY_STICKY_PORTS`, `CROSSCOM_SESSION_GONE_AFTER_SECS`. `var`
     /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
@@ -382,6 +402,12 @@ impl Config {
         }
         if let Some(v) = var("CROSSCOM_RELAY_STICKY_PORTS") {
             self.relay.sticky_ports = flag("CROSSCOM_RELAY_STICKY_PORTS", &v)?;
+        }
+        if let Some(v) = var("CROSSCOM_SESSION_GONE_AFTER_SECS") {
+            self.session.gone_after_secs = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("CROSSCOM_SESSION_GONE_AFTER_SECS is a number of seconds, not {v:?}"))?;
         }
         if let Some(role) = var("CROSSCOM_ROLE") {
             self.role = match role.trim() {
@@ -467,6 +493,9 @@ impl Config {
         }
         self.trusted_proxies()?;
         self.min_client()?;
+        if !(1..=3600).contains(&self.session.gone_after_secs) {
+            return Err("session.gone_after_secs is between 1 and 3600 seconds".into());
+        }
         crate::federation::settings(self)?;
         let relay = self.relay_ports()?;
         if [self.auth_port, self.secure_port].iter().any(|p| relay.contains(p)) {
@@ -537,16 +566,21 @@ mod tests {
     fn the_netcode_switches_are_off_or_old_by_default_and_set_by_file_or_environment() {
         let config = Config::default();
         assert!(!config.relay.forward_early && !config.relay.sticky_ports);
-        let config: Config = toml::from_str("[relay]\nforward_early = true\nsticky_ports = true").unwrap();
+        assert_eq!(config.session.gone_after_secs, 8);
+        let config: Config = toml::from_str("[relay]\nforward_early = true\nsticky_ports = true\n[session]\ngone_after_secs = 25").unwrap();
         assert!(config.relay.forward_early && config.relay.sticky_ports);
+        assert_eq!(config.session.gone_after_secs, 25);
         assert!(toml::from_str::<Config>("[relay]\nforward_earlier = true").is_err(), "unknown settings are refused");
         let env = |name: &str| match name {
             "CROSSCOM_RELAY_FORWARD_EARLY" => Some("true".to_string()),
             "CROSSCOM_RELAY_STICKY_PORTS" => Some("true".to_string()),
+            "CROSSCOM_SESSION_GONE_AFTER_SECS" => Some("25".to_string()),
             _ => None,
         };
         let config = Config::default().with_env(env).unwrap();
         assert!(config.relay.forward_early && config.relay.sticky_ports);
+        assert_eq!(config.session.gone_after_secs, 25);
+        assert!(Config::default().with_env(|n| (n == "CROSSCOM_SESSION_GONE_AFTER_SECS").then(|| "0".into())).is_err());
     }
 
     #[test]
