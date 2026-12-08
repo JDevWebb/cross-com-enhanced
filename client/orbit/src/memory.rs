@@ -20,6 +20,30 @@ pub(crate) fn read(at: usize, len: usize) -> Option<Vec<u8>> {
     (ok != 0 && done == len).then_some(buf)
 }
 
+/// Fills `buf` from `at` without allocating; false if it can't be read (nothing is changed then).
+pub(crate) fn read_into(at: usize, buf: &mut [u8]) -> bool {
+    let mut done = 0;
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const c_void, buf.as_mut_ptr().cast(), buf.len(), &raw mut done) };
+    ok != 0 && done == buf.len()
+}
+
+/// A little-endian `u32` at `at`, without allocating.
+pub(crate) fn peek_u32(at: usize) -> Option<u32> {
+    let mut b = [0u8; 4];
+    read_into(at, &mut b).then(|| u32::from_le_bytes(b))
+}
+
+/// How far the game's exe is loaded from the address it asks for (0 when it got it).
+pub(crate) fn exe_base_delta() -> Option<usize> {
+    let base = unsafe { GetModuleHandleA(std::ptr::null()) } as usize;
+    if base == 0 {
+        return None;
+    }
+    let nt = read_u32(base + 0x3c)? as usize;
+    let asked = read_u32(base + nt + 24 + 28)? as usize;
+    Some(base.wrapping_sub(asked))
+}
+
 pub(crate) fn read_u32(at: usize) -> Option<u32> {
     read(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }

@@ -28,6 +28,8 @@ mod memory;
 #[cfg(windows)]
 mod net;
 #[cfg(all(windows, target_arch = "x86"))]
+mod net_trace;
+#[cfg(all(windows, target_arch = "x86"))]
 mod orbit;
 #[cfg(windows)]
 mod overlay;
@@ -207,6 +209,8 @@ fn start() {
     #[cfg(target_arch = "x86")]
     late_signin::install();
     lobby_join::install();
+    #[cfg(target_arch = "x86")]
+    net_trace::install();
     if CONFIG.get().is_some_and(|c| c.skip_intro_videos) {
         video::install();
     }
