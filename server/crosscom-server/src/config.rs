@@ -105,9 +105,10 @@ pub struct Config {
     pub session: SessionTuning,
 }
 
-/// Relay behaviours that are off until proven: `[relay]`. A relay node reads the same table from
-/// its own settings, so a node that carries pairs needs the same switches as the server.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+/// Relay behaviours that can each be turned off: `[relay]` (both on by default). A relay node
+/// reads the same table from its own settings, so a node that carries pairs needs the same
+/// switches as the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RelayTuning {
     /// Forward a player's packet at once when the other player's address is known from any
@@ -118,14 +119,20 @@ pub struct RelayTuning {
     pub sticky_ports: bool,
 }
 
-/// Session behaviours that are off until proven (or, for the takeover threshold, at the old
-/// value): `[session]`.
+impl Default for RelayTuning {
+    fn default() -> Self {
+        Self { forward_early: true, sticky_ports: true }
+    }
+}
+
+/// Session behaviours that can each be turned off or changed: `[session]` (on by default; the
+/// takeover threshold is 25 s).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionTuning {
     /// How many seconds a host's game must be silent (no packet of any kind, pings included)
-    /// before a session member may take its session over. 8 by default; the game's own idle ping
-    /// is every 10 s, so 25 is safe for a quiet healthy host.
+    /// before a session member may take its session over. 25 by default; the game's own idle ping
+    /// is every 10 s, so the old 8 could take a quiet healthy host's session.
     pub gone_after_secs: u64,
     /// Do not offer a session a search could join once its host marked it closed (see
     /// `closed_properties`) or a member was taken out of it a moment ago.
@@ -139,8 +146,8 @@ pub struct SessionTuning {
 impl Default for SessionTuning {
     fn default() -> Self {
         Self {
-            gone_after_secs: 8,
-            hide_closed: false,
+            gone_after_secs: 25,
+            hide_closed: true,
             closed_properties: Vec::new(),
         }
     }
@@ -597,24 +604,24 @@ mod tests {
     }
 
     #[test]
-    fn the_netcode_switches_are_off_or_old_by_default_and_set_by_file_or_environment() {
+    fn the_netcode_switches_are_on_by_default_and_set_by_file_or_environment() {
         let config = Config::default();
-        assert!(!config.relay.forward_early && !config.relay.sticky_ports && !config.session.hide_closed);
-        assert_eq!(config.session.gone_after_secs, 8);
-        let config: Config = toml::from_str("[relay]\nforward_early = true\n[session]\ngone_after_secs = 25\nclosed_properties = [\"117=1\"]").unwrap();
-        assert!(config.relay.forward_early && !config.relay.sticky_ports);
+        assert!(config.relay.forward_early && config.relay.sticky_ports && config.session.hide_closed);
         assert_eq!(config.session.gone_after_secs, 25);
+        let config: Config = toml::from_str("[relay]\nforward_early = false\n[session]\ngone_after_secs = 8\nclosed_properties = [\"117=1\"]").unwrap();
+        assert!(!config.relay.forward_early && config.relay.sticky_ports);
+        assert_eq!(config.session.gone_after_secs, 8);
         assert_eq!(config.session.closed().unwrap(), vec![(117, 1)]);
         assert!(toml::from_str::<Config>("[relay]\nforward_earlier = true").is_err(), "unknown settings are refused");
         let env = |name: &str| match name {
-            "CROSSCOM_RELAY_STICKY_PORTS" => Some("true".to_string()),
-            "CROSSCOM_SESSION_GONE_AFTER_SECS" => Some("25".to_string()),
+            "CROSSCOM_RELAY_STICKY_PORTS" => Some("false".to_string()),
+            "CROSSCOM_SESSION_GONE_AFTER_SECS" => Some("12".to_string()),
             "CROSSCOM_SESSION_CLOSED_PROPERTIES" => Some("5=1, 6=2".to_string()),
             _ => None,
         };
         let config = Config::default().with_env(env).unwrap();
-        assert!(config.relay.sticky_ports);
-        assert_eq!(config.session.gone_after_secs, 25);
+        assert!(!config.relay.sticky_ports);
+        assert_eq!(config.session.gone_after_secs, 12);
         assert_eq!(config.session.closed().unwrap(), vec![(5, 1), (6, 2)]);
         assert!(Config::default().with_env(|n| (n == "CROSSCOM_SESSION_CLOSED_PROPERTIES").then(|| "x".into())).is_err());
         assert!(Config::default().with_env(|n| (n == "CROSSCOM_SESSION_GONE_AFTER_SECS").then(|| "0".into())).is_err());

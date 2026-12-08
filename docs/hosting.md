@@ -500,12 +500,13 @@ packets on. No setting is needed on the players' side; it works with any client.
 
 ### Netcode switches
 
-Settings for trying one change at a time on a test rig; each is off, or at its old value, by
-default. They are in the `[relay]` and `[session]` tables of `crosscom-server.toml` (or in the
-environment).
+Changes to how a match's traffic and sessions are handled; each is on by default and can be
+turned off, or set back to its old value, one at a time (for a test rig, or to find which one a
+problem comes from). They are in the `[relay]` and `[session]` tables of `crosscom-server.toml` (or
+in the environment).
 
-- **`relay.forward_early`** (`CROSSCOM_RELAY_FORWARD_EARLY`, off): a packet to a player who hasn't
-  yet sent to the sender's port is dropped (counted as "not yet") until it has. With this on, it goes
+- **`relay.forward_early`** (`CROSSCOM_RELAY_FORWARD_EARLY`, on): a packet to a player who hasn't
+  yet sent to the sender's port is dropped (counted as "not yet") until it has. With this on (the default), it goes
   on at once when the destination's address is known from its other packets (a packet to another
   port, to its own port, or its client's hello) and the destination was introduced to the sender's
   port; that address then stands for the destination's packets to that port until a real one comes.
@@ -514,7 +515,7 @@ environment).
   packets went through, how many of them early, how many were dropped (not yet, over the limits),
   the largest datagram and how long the first took (`Relay pair ... ended after ...`). A relay node
   reads the same setting from its own file.
-- **`relay.sticky_ports`** (`CROSSCOM_RELAY_STICKY_PORTS`, off): without it, the lowest free port goes
+- **`relay.sticky_ports`** (`CROSSCOM_RELAY_STICKY_PORTS`, on): without it, the lowest free port goes
   to the next player at once, which may be the port the game of the last one is still closing a
   connection on. With it, a freed port rests for 35 s (the game's own wait for a half-made
   connection) and goes back to its player if it asks again; with every other port taken, the one that
@@ -524,12 +525,12 @@ environment).
 - **Fragments:** the relay's sockets allow datagrams to be fragmented (Linux's default sets the
   "don't fragment" flag on what fits the path), as the game's packets go up to 2048 bytes. Nothing
   to switch; the pair line above has the largest datagram.
-- **`session.gone_after_secs`** (`CROSSCOM_SESSION_GONE_AFTER_SECS`, 8): how long a host's game may be
+- **`session.gone_after_secs`** (`CROSSCOM_SESSION_GONE_AFTER_SECS`, 25): how long a host's game may be
   silent (any packet, pings included, counts as hearing it) before another member may take its
-  session over. The game pings every 10 s, so 8 can take a healthy quiet host's session; 25 cannot.
+  session over. The game pings every 10 s, so the old 8 could take a healthy quiet host's session; 25 cannot.
   Above 15, a member that asks too early is told no and may ask again after 5 s instead of a minute.
   Lobbies stop being offered to searches after 20 s of silence whatever this is.
-- **`session.hide_closed`** (`CROSSCOM_SESSION_HIDE_CLOSED`, off) and
+- **`session.hide_closed`** (`CROSSCOM_SESSION_HIDE_CLOSED`, on) and
   **`session.closed_properties`** (`CROSSCOM_SESSION_CLOSED_PROPERTIES`, `ID=VALUE` entries, none):
   a host's game that has closed its lobby (or whose match started) refuses a joiner with a code the
   joiner reports as "reason 10". With `hide_closed`, searches and the waiting list leave out a session
