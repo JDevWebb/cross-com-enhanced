@@ -544,7 +544,7 @@ mod hooks {
         if unsafe { getsockname(s, name.as_mut_ptr(), &raw mut len) } != 0 {
             return false;
         }
-        u16::from_le_bytes([name[0], name[1]]) == AF_INET && u16::from_be_bytes([name[2], name[3]]) == crosscom_client_net::keep::GAME_PEER_PORT
+        u16::from_le_bytes([name[0], name[1]]) == AF_INET && u16::from_be_bytes([name[2], name[3]]) == crosscom_client_net::keep::peer_port()
     }
 
     /// Runs `f` (this module's counting) leaving the thread's last error as it was. The game reads

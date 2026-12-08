@@ -33,6 +33,8 @@ mod net_trace;
 mod orbit;
 #[cfg(windows)]
 mod overlay;
+#[cfg(all(windows, target_arch = "x86"))]
+mod peer_port;
 #[cfg(any(test, windows))]
 mod peers;
 #[cfg(all(windows, target_arch = "x86"))]

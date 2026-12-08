@@ -21,6 +21,13 @@
 //! that socket on every adapter instead (Windows then sends each packet from the adapter that
 //! reaches its destination), so one game plays with its LAN, its VPN and the internet at once.
 //! With `peer_address` set, the socket stays on that address alone, as the setting asks.
+//!
+//! A second game on one PC finds the game's port (2346) held by the first, and the game, which
+//! ignores a socket it couldn't open, then plays with no peer-to-peer socket at all, while a
+//! player joining the second reaches the first. So when the bind says the port is in use, the
+//! `bind` hook opens the socket on the next free port of a small range instead (`FALLBACK_PORTS`),
+//! and the port the game gives other players for itself is changed to it (`peer_port`): the game
+//! reads that port from its network object (the one it bound), not from the socket.
 
 use std::net::Ipv4Addr;
 
@@ -38,6 +45,34 @@ pub fn to_front(listed: &[Ipv4Addr], chosen: Option<Ipv4Addr>, towards: Option<I
 pub fn one_adapters(address: &[u8], port: u16) -> bool {
     const AF_INET: u16 = 2;
     address.len() >= 8 && u16::from_le_bytes([address[0], address[1]]) == AF_INET && u16::from_be_bytes([address[2], address[3]]) == port && address[4] != 0 && address[4] != 127
+}
+
+/// The ports the game's peer socket is opened on, in turn, when its own (2346) is held by another
+/// game on this PC. Not 2347, which the game's connection to the server asks for.
+pub const FALLBACK_PORTS: std::ops::RangeInclusive<u16> = 2348..=2355;
+
+/// `address` (a `SOCKADDR_IN`) for `port`.
+#[must_use]
+pub fn with_port(address: &[u8; 16], port: u16) -> [u8; 16] {
+    let mut changed = *address;
+    changed[2..4].copy_from_slice(&port.to_be_bytes());
+    changed
+}
+
+/// Where, in the 0x30 bytes of the game's network object from its address block (the object's
+/// +0x50, whose port is at +6), the port is kept as the game reads it: the block's own, and the
+/// two copies the object's constructor makes (+0x60 and +0x62 of the object). The offsets within
+/// the block of those holding `asked`, or none when the block isn't as expected (its own port
+/// isn't `asked`): then nothing is changed.
+#[must_use]
+pub fn ports_to_follow(block: &[u8], asked: u16) -> Vec<usize> {
+    const OWN: usize = 6;
+    const COPIES: [usize; 2] = [0x10, 0x12];
+    let at = |o: usize| block.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    if at(OWN) != Some(asked) {
+        return Vec::new();
+    }
+    std::iter::once(OWN).chain(COPIES.into_iter().filter(|&o| at(o) == Some(asked))).collect()
 }
 
 #[cfg(windows)]
@@ -119,18 +154,17 @@ mod hook {
         if let Some(chosen) = chosen {
             info!("The game gives other players {chosen} as its address when it has it (peer_address)");
         }
-        // The socket for other players, on every adapter (unless the player chose one).
-        if chosen.is_none() {
-            let bind = unsafe { GetProcAddress(module_of_ws2_32(), c"bind".as_ptr().cast()) };
-            match bind {
-                Some(proc) => {
-                    let target = unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, BindFn>(proc) };
-                    if let Err(e) = unsafe { Bind.initialize(target, bind_every_adapter).and_then(|hook| hook.enable()) } {
-                        error!("Couldn't hook bind; the game's socket for other players stays on one adapter: {e}");
-                    }
+        // The socket for other players: on every adapter (unless the player chose one), and on
+        // another port if the game's is held by another game on this PC.
+        let bind = unsafe { GetProcAddress(module_of_ws2_32(), c"bind".as_ptr().cast()) };
+        match bind {
+            Some(proc) => {
+                let target = unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, BindFn>(proc) };
+                if let Err(e) = unsafe { Bind.initialize(target, bind_every_adapter).and_then(|hook| hook.enable()) } {
+                    error!("Couldn't hook bind; the game's socket for other players stays on one adapter, and on the game's own port: {e}");
                 }
-                None => error!("ws2_32.dll has no bind; the game's socket for other players stays on one adapter"),
             }
+            None => error!("ws2_32.dll has no bind; the game's socket for other players stays on one adapter, and on the game's own port"),
         }
         if let Some(server) = server.map(|s| crosscom_client_common::http::address(s).0) {
             let _ = std::thread::Builder::new().name("crosscom-server-address".into()).spawn(move || {
@@ -151,31 +185,111 @@ mod hook {
         unsafe { GetModuleHandleA(c"ws2_32.dll".as_ptr().cast()) }
     }
 
+    /// `WSAEADDRINUSE`: the port is held by another socket.
+    const IN_USE: u32 = 10048;
+
     /// The game's `bind`: its socket for other players (UDP, the game's peer-to-peer port) asked
-    /// for on one of this PC's addresses is opened on all of them. Any other bind goes as asked.
+    /// for on one of this PC's addresses is opened on all of them (unless `peer_address` is set),
+    /// and on another port if the game's is in use. Any other bind goes as asked.
     fn bind_every_adapter(socket: usize, name: *const u8, len: i32) -> i32 {
         let asked = usize::try_from(len)
             .ok()
             .filter(|l| *l >= SOCKADDR_IN && !name.is_null())
             .and_then(|_| crate::memory::read(name as usize, SOCKADDR_IN));
-        let Some(mut address) = asked.filter(|a| super::one_adapters(a, crosscom_client_net::keep::GAME_PEER_PORT)) else {
+        let Some(mut address) = asked
+            .filter(|a| super::one_adapters(a, crosscom_client_net::keep::GAME_PEER_PORT))
+            .and_then(|a| <[u8; SOCKADDR_IN]>::try_from(a).ok())
+        else {
             return unsafe { Bind.call(socket, name, len) };
         };
         let ip = Ipv4Addr::new(address[4], address[5], address[6], address[7]);
-        address[4..8].fill(0);
-        let result = unsafe { Bind.call(socket, address.as_ptr(), SOCKADDR_IN as i32) };
-        if result != 0 {
-            // As the game asked, if every adapter isn't to be had.
-            let error = unsafe { GetLastError() };
-            warn!("The game's socket for other players couldn't be opened on every adapter (error {error}): on {ip} alone, as the game asked");
-            return unsafe { Bind.call(socket, name, len) };
+        let widen = CHOSEN.get().copied().flatten().is_none();
+        let mut result;
+        if widen {
+            address[4..8].fill(0);
+            result = unsafe { Bind.call(socket, address.as_ptr(), SOCKADDR_IN as i32) };
+            if result != 0 {
+                // As the game asked, if every adapter isn't to be had.
+                let error = unsafe { GetLastError() };
+                warn!("The game's socket for other players couldn't be opened on every adapter (error {error}): on {ip} alone, as the game asked");
+                result = unsafe { Bind.call(socket, name, len) };
+            } else if !BOUND_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let error = unsafe { GetLastError() };
+                info!("The game's socket for other players: opened on every adapter (the game asked for {ip} alone), so players on this PC's network, a VPN and the internet all reach it");
+                unsafe { SetLastError(error) };
+            }
+        } else {
+            result = unsafe { Bind.call(socket, name, len) };
         }
-        if !BOUND_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let error = unsafe { GetLastError() };
-            info!("The game's socket for other players: opened on every adapter (the game asked for {ip} alone), so players on this PC's network, a VPN and the internet all reach it");
-            unsafe { SetLastError(error) };
+        if result == 0 {
+            return result;
         }
-        result
+        let error = unsafe { GetLastError() };
+        if error != IN_USE {
+            return result;
+        }
+        // The game's port is held: by another game on this PC, most likely. The game ignores a
+        // socket that wasn't opened, so a second game would play with no peer socket at all, and
+        // a player joining it would reach the first.
+        let mut asked = address;
+        if widen {
+            asked[4..8].fill(0);
+        } else {
+            asked[4..8].copy_from_slice(&ip.octets());
+        }
+        match another_port(socket, &asked, ip) {
+            Some(done) => done,
+            None => {
+                unsafe { SetLastError(error) };
+                result
+            }
+        }
+    }
+
+    /// Opens the socket on the first free port of `FALLBACK_PORTS` (`address` for the game's
+    /// own port), and has the game give other players that one; `None` if it can't (the game's
+    /// own failure then stands, as it was).
+    fn another_port(socket: usize, address: &[u8; 16], ip: Ipv4Addr) -> Option<i32> {
+        #[cfg(target_arch = "x86")]
+        {
+            let game_port = crosscom_client_net::keep::GAME_PEER_PORT;
+            // Whether the port the game gives out can be changed, before any is taken.
+            if let Err(e) = crate::peer_port::check(game_port) {
+                warn!("The game's port {game_port} is in use (another game on this PC?), and can't be moved to another ({e}): the game's socket for other players isn't opened");
+                return None;
+            }
+            for port in super::FALLBACK_PORTS {
+                let tried = super::with_port(address, port);
+                if unsafe { Bind.call(socket, tried.as_ptr(), SOCKADDR_IN as i32) } != 0 {
+                    continue;
+                }
+                return match crate::peer_port::follow(game_port, port) {
+                    Ok(fields) => {
+                        crosscom_client_net::keep::set_peer_port(port);
+                        unsafe { SetLastError(0) };
+                        info!("The game's port {game_port} is in use (another game on this PC?): its socket for other players is on port {port} instead, which it now gives other players ({fields} fields of its network object changed; {ip})");
+                        Some(0)
+                    }
+                    Err(e) => {
+                        // Bound, but the game would still give out its own port: not left so; the
+                        // game closes a socket whose bind failed.
+                        warn!("The game's socket for other players was opened on port {port}, but the port it gives other players couldn't be changed ({e}): not used");
+                        None
+                    }
+                };
+            }
+            warn!(
+                "The game's port {game_port} is in use (another game on this PC?) and so are ports {} to {}: the game's socket for other players isn't opened",
+                super::FALLBACK_PORTS.start(),
+                super::FALLBACK_PORTS.end()
+            );
+            None
+        }
+        #[cfg(not(target_arch = "x86"))]
+        {
+            let _ = (socket, address, ip);
+            None
+        }
     }
 
     /// The game's lookup: the answer, with the address to give first moved to the front.
@@ -273,6 +387,42 @@ mod tests {
         let mut v6 = sockaddr([192, 168, 1, 207], 2346);
         v6[0] = 23;
         assert!(!one_adapters(&v6, 2346), "not IPv4");
+    }
+
+    #[test]
+    fn the_next_port_goes_into_the_address() {
+        let mut a = [0u8; 16];
+        a[0] = 2;
+        a[2..4].copy_from_slice(&2346u16.to_be_bytes());
+        a[4..8].copy_from_slice(&[192, 168, 1, 5]);
+        let b = with_port(&a, 2348);
+        assert_eq!(u16::from_be_bytes([b[2], b[3]]), 2348);
+        assert_eq!(&b[4..8], &[192, 168, 1, 5], "the rest as it was");
+        assert!(
+            !FALLBACK_PORTS.contains(&2346) && !FALLBACK_PORTS.contains(&2347),
+            "not the game's own, nor its connection to the server's"
+        );
+        assert!(FALLBACK_PORTS.count() >= 4, "room for a few games");
+    }
+
+    #[test]
+    fn the_announced_port_is_changed_only_where_the_game_keeps_it() {
+        // The 0x30 bytes from the address block: the port at +6, and the object's copies at +0x10, +0x12.
+        let block = |own: u16, a: u16, b: u16| {
+            let mut x = vec![0u8; 0x30];
+            x[6..8].copy_from_slice(&own.to_le_bytes());
+            x[0x10..0x12].copy_from_slice(&a.to_le_bytes());
+            x[0x12..0x14].copy_from_slice(&b.to_le_bytes());
+            x
+        };
+        assert_eq!(ports_to_follow(&block(2346, 2346, 2346), 2346), vec![6, 0x10, 0x12]);
+        assert_eq!(ports_to_follow(&block(2346, 0, 2346), 2346), vec![6, 0x12], "only a copy that holds the port");
+        assert_eq!(
+            ports_to_follow(&block(2400, 2346, 2346), 2346),
+            Vec::<usize>::new(),
+            "its own port isn't the one asked: not the block it was thought"
+        );
+        assert_eq!(ports_to_follow(&[0; 4], 2346), Vec::<usize>::new(), "too short");
     }
 
     fn ip(s: &str) -> Ipv4Addr {

@@ -21,6 +21,9 @@
 //! registers and the stack are put back as they were, and the call goes on to the function; the
 //! exe is never unloaded, so the hooks are made once. A place that isn't found exactly once is
 //! left out (and said), and nothing at all is done on a build that isn't known.
+//!
+//! The thread that finds the places also hooks the function that opens the peer socket, for
+//! `peer_port`, even when the trace itself is off.
 
 use std::fs::File;
 use std::io::Write;
@@ -491,21 +494,8 @@ pub(crate) fn at_exit() {
 pub(crate) fn install() {
     let spawned = std::thread::Builder::new().name("crosscom-net-trace".into()).spawn(|| {
         let _ = START.set(Instant::now());
-        if let Some(config) = crate::CONFIG.get() {
-            if !config.traces_reasons() {
-                info!(
-                    "The game's refusals of joiners aren't traced ({})",
-                    if config.reason_trace {
-                        "the server turned it off"
-                    } else {
-                        "reason_trace = false in crosscom.toml"
-                    }
-                );
-                return;
-            }
-        }
         let Some(sections) = crate::memory::exe_sections() else {
-            warn!("The game's exe can't be read: its refusals of joiners aren't traced");
+            warn!("The game's exe can't be read: its refusals of joiners aren't traced, nor its second peer port");
             return;
         };
         let code: Vec<(usize, Vec<u8>)> = sections
@@ -523,6 +513,25 @@ pub(crate) fn install() {
         };
         drop(views);
         drop(code);
+        // The game's second peer port (`host_address`), whether or not the trace runs.
+        if let Some(at) = points.open_socket {
+            if let Err(e) = crate::peer_port::hook(at) {
+                warn!("The game's peer socket isn't watched, so a second game on this PC can't have another port ({e})");
+            }
+        }
+        if let Some(config) = crate::CONFIG.get() {
+            if !config.traces_reasons() {
+                info!(
+                    "The game's refusals of joiners aren't traced ({})",
+                    if config.reason_trace {
+                        "the server turned it off"
+                    } else {
+                        "reason_trace = false in crosscom.toml"
+                    }
+                );
+                return;
+            }
+        }
         let delta = crate::memory::exe_base_delta().unwrap_or(0);
         let (connected_register, accept_register) = points.session_registers();
         CONNECTED_SESSION.store(frame_index(connected_register), Ordering::Relaxed);

@@ -30,6 +30,8 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::thread;
@@ -48,6 +50,21 @@ use crate::portmap;
 
 /// The port the game binds for its peer-to-peer traffic.
 pub const GAME_PEER_PORT: u16 = 2346;
+
+/// The port this game really has: [`GAME_PEER_PORT`], unless another game on this PC held it and
+/// the client gave this one another (`set_peer_port`), which the game then tells other players.
+static PEER_PORT: AtomicU16 = AtomicU16::new(GAME_PEER_PORT);
+
+/// The port this game's peer-to-peer socket is on.
+#[must_use]
+pub fn peer_port() -> u16 {
+    PEER_PORT.load(Ordering::Relaxed)
+}
+
+/// This game's peer-to-peer socket is on `port`, not the game's own.
+pub fn set_peer_port(port: u16) {
+    PEER_PORT.store(port, Ordering::Relaxed);
+}
 /// How long the router is asked to keep the forward, and how often it's renewed.
 const LEASE: u32 = 30 * 60;
 const RENEW: Duration = Duration::from_secs(10 * 60);
@@ -317,7 +334,7 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
     let report = |forward: Option<api::Forward>| api::ForwardReport {
         account: account.to_owned(),
         token: token.filter(|t| crosscom_client_common::config::is_game_token(t)).map(str::to_owned),
-        local: format!("{local}:{GAME_PEER_PORT}"),
+        local: format!("{local}:{}", peer_port()),
         forward,
         nat: nat.as_str().into(),
         relay_tag: Some(format!("{:016x}", relay_tag())),
@@ -340,7 +357,8 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
             }
         }
     };
-    let mut ask = portmap::port_to_ask(GAME_PEER_PORT, Some(seen));
+    let game_port = peer_port();
+    let mut ask = portmap::port_to_ask(game_port, Some(seen));
     let mut checked = false;
     // What the server last said about reaching the game from outside, logged as it changes.
     let mut open = None;
@@ -359,12 +377,12 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
         Err(e) => warn!("port forward: couldn't tell the server: {e}"),
     };
     loop {
-        match portmap::map_as(GAME_PEER_PORT, ask, Some(local), LEASE, DESCRIPTION) {
+        match portmap::map_as(game_port, ask, Some(local), LEASE, DESCRIPTION) {
             Ok(mapping) => {
                 if !checked && beside {
                     checked = true;
                     info!(
-                        "port forward: {} forwards {} to {local}:{GAME_PEER_PORT} (not tested: the server is on this network)",
+                        "port forward: {} forwards {} to {local}:{game_port} (not tested: the server is on this network)",
                         mapping.how, mapping.public
                     );
                 }
@@ -382,7 +400,7 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
                         continue;
                     }
                     checked = true;
-                    info!("port forward: {} forwards {} to {local}:{GAME_PEER_PORT}", mapping.how, mapping.public);
+                    info!("port forward: {} forwards {} to {local}:{game_port}", mapping.how, mapping.public);
                 }
                 // Renewed as it is: the same port each time.
                 ask = mapping.public.port();
