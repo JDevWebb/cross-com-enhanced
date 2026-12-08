@@ -26,8 +26,12 @@ use crate::wire::Counts;
 
 /// Sending with no answer for this long: the player can't be reached.
 const NO_ANSWER: Duration = Duration::from_secs(10);
-/// Heard from, then nothing for this long: gone quiet.
-const QUIET: Duration = Duration::from_secs(8);
+/// The game's idle link pings every 10 s (the layer's default, which the game keeps), so a link
+/// that is only idle has a gap of up to about that; the line below is for what is longer.
+const GAME_PING: Duration = Duration::from_secs(10);
+/// Heard from, then nothing for this long: gone quiet. The game's ping interval and a margin for
+/// a late or lost one, so a healthy idle link never counts.
+const QUIET: Duration = Duration::from_secs(12);
 /// Nothing either way for this long: done with, and summed up.
 const FORGET: Duration = Duration::from_secs(60);
 /// The most players tracked at once (anyone can send to the game's socket).
@@ -367,7 +371,13 @@ pub(crate) fn line(event: &Event, who: impl Fn(SocketAddrV4) -> String) -> Strin
             who(peer),
             secs(after)
         ),
-        Event::Quiet { peer, after, quiet } => format!("Peer {}: went quiet after {} connected (nothing for {})", who(peer), secs(after), secs(quiet)),
+        Event::Quiet { peer, after, quiet } => format!(
+            "Peer {}: went quiet after {} connected (no packet from it for {}, more than the game's {} idle ping plus a margin)",
+            who(peer),
+            secs(after),
+            secs(quiet),
+            secs(GAME_PING)
+        ),
         Event::Back { peer, gap } => format!("Peer {}: heard from again after {} quiet", who(peer), secs(gap)),
         Event::Done { peer, sent, heard, lasted, wire } => {
             let mut s = format!("Peer {}: done ({sent} packets sent, {heard} received, over {})", who(peer), secs(lasted));
@@ -1093,6 +1103,31 @@ mod tests {
                 gap: QUIET + Duration::from_secs(2)
             }]
         );
+    }
+
+    #[test]
+    fn an_idle_link_pinging_every_ten_seconds_is_not_quiet() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("203.0.113.7:2346");
+        t.sent(peer, start, &[], 20);
+        t.heard(peer, start + Duration::from_secs(1), &[], 20);
+        t.tick(start + Duration::from_secs(1));
+        // Nothing but the game's own ping, every GAME_PING (and the game's answer to ours).
+        let mut at_s = 1;
+        for _ in 0..6 {
+            at_s += GAME_PING.as_secs();
+            for second in at_s - GAME_PING.as_secs() + 1..at_s {
+                assert_eq!(t.tick(start + Duration::from_secs(second)), vec![], "no quiet line {second} s in");
+            }
+            t.heard(peer, start + Duration::from_secs(at_s), &[], 20);
+        }
+        assert!(QUIET > GAME_PING, "longer than the ping it is measured against");
+        // A late ping (2 s) is within the margin too; a missed one is not.
+        let last = start + Duration::from_secs(at_s);
+        assert_eq!(t.tick(last + GAME_PING + Duration::from_secs(1)), vec![]);
+        let said = t.tick(last + QUIET);
+        assert!(matches!(said.as_slice(), [Event::Quiet { .. }]), "{said:?}");
     }
 
     #[test]
