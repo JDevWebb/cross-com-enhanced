@@ -498,6 +498,23 @@ packets on. No setting is needed on the players' side; it works with any client.
   once a minute, when players needed a port while every one was in use (`Relay full: ...`): more
   ports are the answer.
 
+### Netcode switches
+
+Settings for trying one change at a time on a test rig; each is off, or at its old value, by
+default. They are in the `[relay]` and `[session]` tables of `crosscom-server.toml` (or in the
+environment).
+
+- **`relay.forward_early`** (`CROSSCOM_RELAY_FORWARD_EARLY`, off): a packet to a player who hasn't
+  yet sent to the sender's port is dropped (counted as "not yet") until it has. With this on, it goes
+  on at once when the destination's address is known from its other packets (a packet to another
+  port, to its own port, or its client's hello) and the destination was introduced to the sender's
+  port; that address then stands for the destination's packets to that port until a real one comes.
+  Nothing is learnt from packets of players the port wasn't introduced to. When a pair of players
+  ends (a player signs out, or both fall quiet for a minute) the log says, in one line, how many
+  packets went through, how many of them early, how many were dropped (not yet, over the limits),
+  the largest datagram and how long the first took (`Relay pair ... ended after ...`). A relay node
+  reads the same setting from its own file.
+
 ### Relay nodes
 
 A relay node is the same program with `role = "relay"`: it only forwards match traffic, near

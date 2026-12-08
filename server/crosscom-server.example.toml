@@ -67,3 +67,11 @@ trusted_proxies = []
 # Take a packet from another address of an introduced player's /24 or relayed network (WARP) for
 # that player's, when it's the only one there.
 # nearby = false
+
+# Netcode switches, off (or at the old value) until a test rig has proven them
+# (docs/hosting.md#netcode-switches). Environment: CROSSCOM_RELAY_*, CROSSCOM_SESSION_*.
+# [relay]
+# Forward a player's packet at once when the other player's address is known from any earlier
+# packet of its own (to another port, to its own, its hello), instead of dropping it until the
+# other has sent to this port. Off by default.
+# forward_early = false

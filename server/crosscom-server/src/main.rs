@@ -407,6 +407,7 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     // The game sessions (secure server); the auth server takes out a restarted host's lobbies.
     let sessions = Arc::new(sessions::Sessions::default());
     // Checked as the settings were read.
+    relay::configure(config.relay);
     relay::start(
         &logger,
         config.listen_ip,

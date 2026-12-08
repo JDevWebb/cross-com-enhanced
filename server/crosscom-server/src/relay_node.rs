@@ -731,6 +731,11 @@ impl Node {
         None
     }
 
+    /// The pairs of players that ended since the last call (see `State::take_ended`).
+    fn take_ended(&mut self) -> Vec<state::PairSummary> {
+        self.state.take_ended()
+    }
+
     /// The ports a match goes through (forwarded within [`IN_USE_FOR`]), and the players relayed
     /// (their ports forwarded within [`RELAYED_FOR`]).
     pub fn load(&self, now: Instant) -> (u32, u32) {
@@ -846,7 +851,13 @@ impl Shared {
                 continue;
             }
             let now = Instant::now();
-            let forward = lock(&self.node).packet(i, from, &buf[..n], now, &mut out);
+            let (forward, ended) = {
+                let mut node = lock(&self.node);
+                (node.packet(i, from, &buf[..n], now, &mut out), node.take_ended())
+            };
+            for pair in ended {
+                info!(self.logger, "{pair}");
+            }
             if let Some(Forward { from_port, to }) = forward {
                 let _ = self.sockets[from_port].send_to(&buf[..n], to);
             }
@@ -1146,6 +1157,7 @@ pub fn start(logger: &Logger, settings: &Settings, sockets: Vec<UdpSocket>, link
 /// Runs a relay node from the settings, for as long as it can.
 pub fn serve(config: &Config) -> ExitCode {
     let logger = crate::logger(&config.log_level);
+    state::configure(config.relay.forward_early);
     let settings = match settings(config) {
         Ok(settings) => settings,
         Err(e) => {

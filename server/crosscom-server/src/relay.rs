@@ -50,6 +50,7 @@ use slog::info;
 use slog::warn;
 use slog::Logger;
 
+use self::state::configure as configure_state;
 use self::state::hello_tag;
 pub use self::state::relayed_network;
 use self::state::Route;
@@ -70,6 +71,12 @@ const MAX_PACKET: usize = 65_507;
 const DROPS_EVERY: Duration = Duration::from_secs(10);
 /// How often the relay says players went without a port because every one was taken.
 const FULL_EVERY: Duration = Duration::from_secs(60);
+
+/// Sets the relay behaviours the settings ask for (`[relay]`), for the server's own relay and the
+/// mirror of each node's ports; call before [`start`].
+pub fn configure(tuning: crate::config::RelayTuning) {
+    configure_state(tuning.forward_early);
+}
 
 /// The relay ports: `relay_ports` as set (`"21032-21047"`, `"off"`), or unset, the
 /// [`DEFAULT_PORTS`] after `secure_port`.
@@ -248,7 +255,14 @@ impl Relay {
                 continue;
             }
             let seen = crate::here::same_machine_as_one(crate::here::seen(from).ip());
-            let route = self.lock().route(i, from, seen, n);
+            let (route, ended) = {
+                let mut state = self.lock();
+                let route = state.route(i, from, seen, n);
+                (route, state.take_ended())
+            };
+            for pair in ended {
+                info!(logger, "{pair}");
+            }
             match route {
                 Route::Forward { from_port, to, first } => {
                     if let Some((a, b)) = first {
@@ -320,6 +334,11 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
             warn!(logger, "Relay port {port} couldn't be served: {e}");
         }
     }
+    let tuning = relay.lock();
+    if tuning.forward_early {
+        info!(logger, "Relay switches: forward_early on");
+    }
+    drop(tuning);
     info!(
         logger,
         "Relaying for {}, on UDP {}-{} ({} at once)",

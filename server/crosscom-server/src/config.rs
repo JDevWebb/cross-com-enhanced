@@ -99,6 +99,18 @@ pub struct Config {
     /// The relay nodes this server, as the matchmaking server, tells whom to forward between
     /// (`[relay_nodes]`, see `relay_link.rs`). None by default; a relay node ignores them.
     pub relay_nodes: RelayNodes,
+    /// Netcode behaviours the rig can switch one at a time (`[relay]`); all off by default.
+    pub relay: RelayTuning,
+}
+
+/// Relay behaviours that are off until proven: `[relay]`. A relay node reads the same table from
+/// its own settings, so a node that carries pairs needs the same switches as the server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayTuning {
+    /// Forward a player's packet at once when the other player's address is known from any
+    /// earlier packet of its own, instead of dropping it until the other has sent to this port.
+    pub forward_early: bool,
 }
 
 /// The relay nodes a matchmaking server serves: `[relay_nodes]`.
@@ -290,6 +302,7 @@ impl Default for Config {
             role: Role::Server,
             relay_role: RelayRole::default(),
             relay_nodes: RelayNodes::default(),
+            relay: RelayTuning::default(),
         }
     }
 }
@@ -312,7 +325,8 @@ impl Config {
     /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`,
     /// `CROSSCOM_RELAY_LINK` (`relay_nodes.link`), `CROSSCOM_RELAY_FORCE` (more of
     /// `relay_nodes.force`, for tests: `ACCOUNT=NODE` or `ADDRESS=NODE`, separated by commas or
-    /// spaces). `var` looks one up.
+    /// spaces), and the netcode switch `CROSSCOM_RELAY_FORWARD_EARLY`. `var`
+    /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
         if let Some(address) = var("CROSSCOM_PUBLIC_ADDRESS") {
@@ -359,6 +373,9 @@ impl Config {
         }
         if let Some(all) = var("CROSSCOM_RELAY_ALL") {
             self.relay_all = flag("CROSSCOM_RELAY_ALL", &all)?;
+        }
+        if let Some(v) = var("CROSSCOM_RELAY_FORWARD_EARLY") {
+            self.relay.forward_early = flag("CROSSCOM_RELAY_FORWARD_EARLY", &v)?;
         }
         if let Some(role) = var("CROSSCOM_ROLE") {
             self.role = match role.trim() {
@@ -508,6 +525,21 @@ mod tests {
         assert_eq!(config.public_ip().unwrap(), "203.0.113.7".parse::<IpAddr>().unwrap());
         assert_eq!(config.auth_port, 21030);
         assert_eq!(config.http_port, 80);
+    }
+
+    #[test]
+    fn the_netcode_switches_are_off_or_old_by_default_and_set_by_file_or_environment() {
+        let config = Config::default();
+        assert!(!config.relay.forward_early);
+        let config: Config = toml::from_str("[relay]\nforward_early = true").unwrap();
+        assert!(config.relay.forward_early);
+        assert!(toml::from_str::<Config>("[relay]\nforward_earlier = true").is_err(), "unknown settings are refused");
+        let env = |name: &str| match name {
+            "CROSSCOM_RELAY_FORWARD_EARLY" => Some("true".to_string()),
+            _ => None,
+        };
+        let config = Config::default().with_env(env).unwrap();
+        assert!(config.relay.forward_early);
     }
 
     #[test]
