@@ -75,3 +75,6 @@ trusted_proxies = []
 # packet of its own (to another port, to its own, its hello), instead of dropping it until the
 # other has sent to this port. Off by default.
 # forward_early = false
+# Keep a player's relay port while it lives, give it the same one again if it signs in again
+# within 35 s, and give a just-freed port to nobody else for 35 s while another is free. Off by default.
+# sticky_ports = false

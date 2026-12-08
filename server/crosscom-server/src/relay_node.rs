@@ -1157,7 +1157,7 @@ pub fn start(logger: &Logger, settings: &Settings, sockets: Vec<UdpSocket>, link
 /// Runs a relay node from the settings, for as long as it can.
 pub fn serve(config: &Config) -> ExitCode {
     let logger = crate::logger(&config.log_level);
-    state::configure(config.relay.forward_early);
+    state::configure(config.relay.forward_early, config.relay.sticky_ports);
     let settings = match settings(config) {
         Ok(settings) => settings,
         Err(e) => {

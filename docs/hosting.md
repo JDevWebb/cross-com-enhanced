@@ -514,6 +514,13 @@ environment).
   packets went through, how many of them early, how many were dropped (not yet, over the limits),
   the largest datagram and how long the first took (`Relay pair ... ended after ...`). A relay node
   reads the same setting from its own file.
+- **`relay.sticky_ports`** (`CROSSCOM_RELAY_STICKY_PORTS`, off): without it, the lowest free port goes
+  to the next player at once, which may be the port the game of the last one is still closing a
+  connection on. With it, a freed port rests for 35 s (the game's own wait for a half-made
+  connection) and goes back to its player if it asks again; with every other port taken, the one that
+  rested longest is given anyway, before another player's port is taken for being quiet, and the log
+  says so. This applies to the server's own ports and to its mirror of each relay node's (the nodes
+  take whatever the server tells them).
 
 ### Relay nodes
 

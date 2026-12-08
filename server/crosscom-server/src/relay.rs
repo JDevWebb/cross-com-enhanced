@@ -75,7 +75,7 @@ const FULL_EVERY: Duration = Duration::from_secs(60);
 /// Sets the relay behaviours the settings ask for (`[relay]`), for the server's own relay and the
 /// mirror of each node's ports; call before [`start`].
 pub fn configure(tuning: crate::config::RelayTuning) {
-    configure_state(tuning.forward_early);
+    configure_state(tuning.forward_early, tuning.sticky_ports);
 }
 
 /// The relay ports: `relay_ports` as set (`"21032-21047"`, `"off"`), or unset, the
@@ -255,13 +255,19 @@ impl Relay {
                 continue;
             }
             let seen = crate::here::same_machine_as_one(crate::here::seen(from).ip());
-            let (route, ended) = {
+            let (route, ended, recycled) = {
                 let mut state = self.lock();
                 let route = state.route(i, from, seen, n);
-                (route, state.take_ended())
+                (route, state.take_ended(), state.take_recycled())
             };
             for pair in ended {
                 info!(logger, "{pair}");
+            }
+            if recycled > 0 {
+                warn!(
+                    logger,
+                    "Relay: {recycled} player(s) were given a port that was freed less than 35 s ago, with no other free (sticky_ports)"
+                );
             }
             match route {
                 Route::Forward { from_port, to, first } => {
@@ -335,8 +341,8 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
         }
     }
     let tuning = relay.lock();
-    if tuning.forward_early {
-        info!(logger, "Relay switches: forward_early on");
+    if tuning.forward_early || tuning.sticky {
+        info!(logger, "Relay switches: forward_early {}, sticky_ports {}", tuning.forward_early, tuning.sticky);
     }
     drop(tuning);
     info!(

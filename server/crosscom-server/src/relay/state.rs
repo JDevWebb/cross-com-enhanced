@@ -25,6 +25,9 @@ pub(super) const MAX_PEERS: usize = 32;
 /// How long an address learnt from a player's packet to another port, to its own port or from its
 /// hello may stand in for the one it sends to a port from (`forward_early`).
 const EARLY_HOLDS: Duration = Duration::from_secs(60);
+/// How long a freed port is kept for its last player and for nobody else (`sticky_ports`): the
+/// game's pending-connection timeout of 30 s, and a margin.
+pub(super) const PORT_COOLDOWN: Duration = Duration::from_secs(35);
 /// How long a pair of players is quiet before its counters are told and dropped.
 const PAIR_QUIET: Duration = Duration::from_secs(60);
 /// How often pairs are looked at for quiet ones.
@@ -34,10 +37,12 @@ const MAX_PAIRS: usize = 4096;
 const MAX_ENDED: usize = 256;
 
 static FORWARD_EARLY: AtomicBool = AtomicBool::new(false);
+static STICKY_PORTS: AtomicBool = AtomicBool::new(false);
 
 /// Sets the switches every state made from now on starts with (`[relay]` in the settings).
-pub(super) fn configure(forward_early: bool) {
+pub(super) fn configure(forward_early: bool, sticky_ports: bool) {
     FORWARD_EARLY.store(forward_early, Ordering::Relaxed);
+    STICKY_PORTS.store(sticky_ports, Ordering::Relaxed);
 }
 
 /// What starts a client's hello packet: then its tag (u64, little-endian), 12 bytes in all.
@@ -184,6 +189,13 @@ pub(super) struct State {
     /// Whether a packet goes on at once to an address known from the other player's other
     /// packets (see [`State::route`]). Off: only once it has sent to the sender's port.
     pub(super) forward_early: bool,
+    /// Whether ports are kept for their players and rest after a close (see
+    /// [`State::port_for`]).
+    pub(super) sticky: bool,
+    /// By port index: who last had the port free, and when it went.
+    freed: Vec<Option<(u32, Instant)>>,
+    /// Players given a port that was still resting, since the last call of [`State::take_recycled`].
+    recycled: u32,
     /// Where each player's identified packets came from lately, to any port (only learnt with
     /// `forward_early`).
     known: HashMap<u32, Known>,
@@ -285,7 +297,9 @@ impl State {
     pub(super) fn new(ports: usize) -> Self {
         Self {
             owners: (0..ports).map(|_| None).collect(),
+            freed: (0..ports).map(|_| None).collect(),
             forward_early: FORWARD_EARLY.load(Ordering::Relaxed),
+            sticky: STICKY_PORTS.load(Ordering::Relaxed),
             ..Self::default()
         }
     }
@@ -330,11 +344,17 @@ impl State {
 
     /// `pid`'s port index, giving it one if it has none: a free one, or the one whose player has
     /// been quiet longest, past [`OWNER_IDLE`].
+    ///
+    /// With `sticky`, a port freed in the last [`PORT_COOLDOWN`] is kept for the player it had
+    /// (who gets it back if it asks again) and goes to nobody else while another is free. With
+    /// every other port taken, the one freed longest ago is given anyway (counted, see
+    /// [`State::take_recycled`]) before another player's port is taken for being quiet: no port
+    /// is worse for a join than one that rested a little less.
     pub(super) fn port_for(&mut self, pid: u32) -> Option<usize> {
         if let Some(&i) = self.port_of.get(&pid) {
             return Some(i);
         }
-        let i = match self.owners.iter().position(Option::is_none) {
+        let i = match self.free_port(pid) {
             Some(i) => i,
             None => {
                 let i = self
@@ -356,7 +376,39 @@ impl State {
         };
         self.owners[i] = Some(Owner::new(pid));
         self.port_of.insert(pid, i);
+        if let Some(f) = self.freed.get_mut(i) {
+            *f = None;
+        }
         Some(i)
+    }
+
+    /// A free port for `pid`: without `sticky`, the first; with it, the port `pid` had, else one
+    /// not resting, else the one resting longest.
+    fn free_port(&mut self, pid: u32) -> Option<usize> {
+        if !self.sticky {
+            return self.owners.iter().position(Option::is_none);
+        }
+        let resting = |f: &Option<(u32, Instant)>| f.is_some_and(|(_, at)| at.elapsed() < PORT_COOLDOWN);
+        let free = |i: usize, o: &Option<Owner>| o.is_none().then_some(i);
+        if let Some(i) = self.freed.iter().position(|f| f.is_some_and(|(p, _)| p == pid)).filter(|&i| self.owners[i].is_none()) {
+            return Some(i);
+        }
+        if let Some(i) = self.owners.iter().enumerate().find_map(|(i, o)| free(i, o).filter(|&i| !resting(&self.freed[i]))) {
+            return Some(i);
+        }
+        let i = self
+            .owners
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| free(i, o))
+            .min_by_key(|&i| self.freed[i].map(|(_, at)| at))?;
+        self.recycled = self.recycled.saturating_add(1);
+        Some(i)
+    }
+
+    /// How many players were given a port that was still resting since the last call.
+    pub(super) fn take_recycled(&mut self) -> u32 {
+        std::mem::take(&mut self.recycled)
     }
 
     /// Lets `peer`, seen at `seen`, send to port `i`: whether it is (not when the port has no
@@ -567,6 +619,11 @@ impl State {
     pub(super) fn gone(&mut self, pid: u32) {
         if let Some(i) = self.port_of.remove(&pid) {
             self.owners[i] = None;
+            if self.sticky {
+                if let Some(f) = self.freed.get_mut(i) {
+                    *f = Some((pid, Instant::now()));
+                }
+            }
         }
         for owner in self.owners.iter_mut().flatten() {
             owner.peers.remove(&pid);
@@ -1070,5 +1127,53 @@ mod tests {
         s.swept = None;
         let _ = s.route(host_port, addr("192.0.2.9:1"), ip("192.0.2.9"), 10);
         assert_eq!(s.take_ended().len(), 1);
+    }
+
+    #[test]
+    fn ports_are_given_in_order_and_at_once_again_when_not_sticky() {
+        let mut s = State::new(3);
+        assert_eq!(s.port_for(1), Some(0));
+        assert_eq!(s.port_for(2), Some(1));
+        s.gone(1);
+        assert_eq!(s.port_for(3), Some(0), "the freed port goes straight to the next player");
+    }
+
+    #[test]
+    fn a_sticky_port_rests_for_everyone_else_and_goes_back_to_its_player() {
+        let mut s = State::new(3);
+        s.sticky = true;
+        assert_eq!(s.port_for(1), Some(0));
+        assert_eq!(s.port_for(2), Some(1));
+        assert_eq!(s.port_for(1), Some(0), "kept while it lives");
+        s.gone(1);
+        assert_eq!(s.port_for(3), Some(2), "another free port, not the one resting");
+        s.gone(3);
+        assert_eq!(s.port_for(1), Some(0), "back to its player, even though 2 is free too");
+        s.gone(1);
+        s.gone(3);
+        // 0 and 2 rest, 1 is taken: another player gets the one that rested longest.
+        s.freed[0] = Some((1, Instant::now().checked_sub(Duration::from_secs(20)).unwrap()));
+        assert_eq!(s.take_recycled(), 0);
+        assert_eq!(s.port_for(4), Some(0), "nothing else free: the one resting longest");
+        assert_eq!(s.take_recycled(), 1, "counted");
+        // Rested long enough: a port like any other.
+        s.gone(4);
+        s.freed[0] = Some((4, Instant::now().checked_sub(PORT_COOLDOWN + Duration::from_secs(1)).unwrap()));
+        assert_eq!(s.port_for(5), Some(0));
+        assert_eq!(s.take_recycled(), 0);
+        assert_eq!(s.freed[0], None, "no longer anyone's");
+    }
+
+    #[test]
+    fn a_resting_port_is_used_before_another_players_is_taken_for_being_quiet() {
+        let mut s = State::new(2);
+        s.sticky = true;
+        s.port_for(1).unwrap();
+        s.port_for(2).unwrap();
+        s.owners[1].as_mut().unwrap().used = Instant::now().checked_sub(OWNER_IDLE * 2).unwrap();
+        s.gone(1);
+        assert_eq!(s.port_for(3), Some(0), "the one 1 left, not 2's");
+        assert!(s.port_of.contains_key(&2));
+        assert_eq!(s.take_recycled(), 1);
     }
 }

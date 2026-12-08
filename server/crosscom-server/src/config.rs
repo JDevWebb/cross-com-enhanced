@@ -111,6 +111,9 @@ pub struct RelayTuning {
     /// Forward a player's packet at once when the other player's address is known from any
     /// earlier packet of its own, instead of dropping it until the other has sent to this port.
     pub forward_early: bool,
+    /// Keep a player's relay port while it lives, give it the same one again if it signs in
+    /// again within 35 s, and do not give a just-freed port to another player for 35 s.
+    pub sticky_ports: bool,
 }
 
 /// The relay nodes a matchmaking server serves: `[relay_nodes]`.
@@ -325,7 +328,7 @@ impl Config {
     /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`,
     /// `CROSSCOM_RELAY_LINK` (`relay_nodes.link`), `CROSSCOM_RELAY_FORCE` (more of
     /// `relay_nodes.force`, for tests: `ACCOUNT=NODE` or `ADDRESS=NODE`, separated by commas or
-    /// spaces), and the netcode switch `CROSSCOM_RELAY_FORWARD_EARLY`. `var`
+    /// spaces), and the netcode switches `CROSSCOM_RELAY_FORWARD_EARLY`, `CROSSCOM_RELAY_STICKY_PORTS`. `var`
     /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
@@ -376,6 +379,9 @@ impl Config {
         }
         if let Some(v) = var("CROSSCOM_RELAY_FORWARD_EARLY") {
             self.relay.forward_early = flag("CROSSCOM_RELAY_FORWARD_EARLY", &v)?;
+        }
+        if let Some(v) = var("CROSSCOM_RELAY_STICKY_PORTS") {
+            self.relay.sticky_ports = flag("CROSSCOM_RELAY_STICKY_PORTS", &v)?;
         }
         if let Some(role) = var("CROSSCOM_ROLE") {
             self.role = match role.trim() {
@@ -530,16 +536,17 @@ mod tests {
     #[test]
     fn the_netcode_switches_are_off_or_old_by_default_and_set_by_file_or_environment() {
         let config = Config::default();
-        assert!(!config.relay.forward_early);
-        let config: Config = toml::from_str("[relay]\nforward_early = true").unwrap();
-        assert!(config.relay.forward_early);
+        assert!(!config.relay.forward_early && !config.relay.sticky_ports);
+        let config: Config = toml::from_str("[relay]\nforward_early = true\nsticky_ports = true").unwrap();
+        assert!(config.relay.forward_early && config.relay.sticky_ports);
         assert!(toml::from_str::<Config>("[relay]\nforward_earlier = true").is_err(), "unknown settings are refused");
         let env = |name: &str| match name {
             "CROSSCOM_RELAY_FORWARD_EARLY" => Some("true".to_string()),
+            "CROSSCOM_RELAY_STICKY_PORTS" => Some("true".to_string()),
             _ => None,
         };
         let config = Config::default().with_env(env).unwrap();
-        assert!(config.relay.forward_early);
+        assert!(config.relay.forward_early && config.relay.sticky_ports);
     }
 
     #[test]
