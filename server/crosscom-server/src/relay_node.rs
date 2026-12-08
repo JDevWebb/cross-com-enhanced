@@ -1195,7 +1195,12 @@ pub fn serve(config: &Config) -> ExitCode {
     let mut sockets = Vec::new();
     for &port in &settings.listen_ports {
         match UdpSocket::bind(SocketAddr::new(settings.listen, port)) {
-            Ok(socket) => sockets.push(socket),
+            Ok(socket) => {
+                if let Err(e) = crate::relay::allow_fragments(&socket) {
+                    warn!(logger, "Relay port {port}: couldn't allow fragments: {e}");
+                }
+                sockets.push(socket);
+            }
             Err(e) => {
                 // MM gives out every port it was told of: a node missing one would lose its players.
                 slog::error!(logger, "Relay port {port} couldn't be opened: {e}");

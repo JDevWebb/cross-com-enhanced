@@ -29,6 +29,8 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 socket2 = "0.6"
+# The relay sockets' "don't fragment" option (relay.rs), on Linux.
+libc = "0.2"
 # The relay link's HMAC-SHA256 (link.rs); the same ring rustls already builds on.
 ring = "0.17"
 serde = { workspace = true }

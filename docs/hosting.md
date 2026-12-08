@@ -521,6 +521,9 @@ environment).
   rested longest is given anyway, before another player's port is taken for being quiet, and the log
   says so. This applies to the server's own ports and to its mirror of each relay node's (the nodes
   take whatever the server tells them).
+- **Fragments:** the relay's sockets allow datagrams to be fragmented (Linux's default sets the
+  "don't fragment" flag on what fits the path), as the game's packets go up to 2048 bytes. Nothing
+  to switch; the pair line above has the largest datagram.
 
 ### Relay nodes
 
