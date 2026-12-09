@@ -623,8 +623,10 @@ mod tests {
     #[test]
     fn the_netcode_switches_are_on_by_default_and_set_by_file_or_environment() {
         let config = Config::default();
-        assert!(config.relay.forward_early && config.relay.sticky_ports && config.session.hide_closed && config.session.trim_urls);
+        assert!(config.relay.forward_early && config.relay.sticky_ports && !config.relay.conflict_follows_joiner && config.session.hide_closed && config.session.trim_urls);
         assert_eq!(config.session.gone_after_secs, 25);
+        let config: Config = toml::from_str("[relay]\nconflict_follows_joiner = true\n").unwrap();
+        assert!(config.relay.conflict_follows_joiner && config.relay.forward_early);
         let config: Config = toml::from_str("[relay]\nforward_early = false\n[session]\ngone_after_secs = 8\nclosed_properties = [\"117=1\"]").unwrap();
         assert!(!config.relay.forward_early && config.relay.sticky_ports);
         assert_eq!(config.session.gone_after_secs, 8);

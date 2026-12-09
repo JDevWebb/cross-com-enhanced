@@ -560,6 +560,8 @@ pub struct Plan {
     failed: Mutex<HashMap<u32, Instant>>,
     /// Pairs whose pins conflicted, told once each.
     conflicts: Mutex<HashSet<(u32, u32)>>,
+    /// The node each conflicting pair was last carried by (to tell when it changes).
+    decided: Mutex<HashMap<(u32, u32), String>>,
     /// The node each pair neither of whom is pinned meets on, by the pair with the lower pid
     /// first.
     unpinned: Mutex<HashMap<(u32, u32), NodeId>>,
@@ -614,6 +616,7 @@ impl Plan {
             pins: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             conflicts: Mutex::new(HashSet::new()),
+            decided: Mutex::new(HashMap::new()),
             unpinned: Mutex::new(HashMap::new()),
             carriers: Mutex::new(HashMap::new()),
             push: OnceLock::new(),
@@ -744,9 +747,19 @@ impl Plan {
             kept.insert(key, node.clone());
         }
         if let Some((x, y)) = &pairing.conflict {
+            let carried = node.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
             if lock(&self.conflicts).insert(key) {
-                let carried = node.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
                 info!(self.logger, "relay_conflict {:#x} {:#x} {x} {y}: carried by {carried}", key.0, key.1);
+            }
+            // The node of a pair with pins that conflict is worked out again at every call, from
+            // who the host is then (which isn't always known: a session being made or torn down):
+            // told when it changes, or a pair would move between nodes without a word.
+            let mut decided = lock(&self.decided);
+            if decided.len() >= MAX_CARRIERS {
+                decided.clear();
+            }
+            if decided.insert(key, carried.clone()).is_some_and(|before| before != carried) {
+                info!(self.logger, "relay_conflict {:#x} {:#x}: now carried by {carried} (host {:?})", key.0, key.1, self.host_of(a, b));
             }
         }
         node
