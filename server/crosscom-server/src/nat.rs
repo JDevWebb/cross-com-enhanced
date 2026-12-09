@@ -121,6 +121,18 @@ fn may_probe_with(station: &StationURL, caller: IpAddr, target: IpAddr, on_machi
     }
 }
 
+/// The caller's own stations the target is asked to probe. When the pair is on a relay (and
+/// `trim`), the relay's address is the route: the target is not also sent to the caller's public
+/// address, a path that may answer the game's handshake and carry nothing; the addresses on the
+/// caller's own network stay for two players behind one public address.
+fn probe_stations(stations: &[StationURL], relayed: bool, same_public: bool, trim: bool, seen: IpAddr, target_seen: IpAddr) -> Vec<&StationURL> {
+    stations
+        .iter()
+        .filter(|s| may_probe(s, seen, target_seen))
+        .filter(|s| !(trim && relayed) || (same_public && crate::game_session::private(s)))
+        .collect()
+}
+
 impl NatTraversal {
     /// Has each target probe each of `stations`, when the server may ask it of them.
     #[allow(clippy::too_many_arguments)]
@@ -190,7 +202,8 @@ impl NatTraversal {
                 url.port = self.sessions.local_port(caller).unwrap_or(url.port);
                 (!stations.iter().any(|s| s.address == url.address && s.port == url.port)).then_some(url)
             });
-            for station in hosted.iter().chain(stations.iter().filter(|s| may_probe(s, seen, target_seen))).chain(relayed.iter()) {
+            let direct = probe_stations(stations, relayed.is_some(), seen == target_seen, crate::game_session::trimming(), seen, target_seen);
+            for station in hosted.iter().chain(direct).chain(relayed.iter()) {
                 let parameters = InitiateProbeRequest {
                     url_station_to_probe: station.clone(),
                 }
@@ -349,5 +362,25 @@ mod tests {
             "this PC's own address names the prober's PC, for a caller seen at another"
         );
         assert!(!ask("26.142.163.136", "203.0.113.7"), "a player elsewhere can't name this PC's addresses");
+    }
+
+    fn station(address: &str, port: u16) -> StationURL {
+        StationURL { scheme: "udp".into(), address: address.into(), port, params: Default::default() }
+    }
+
+    /// A pair on a relay is sent to the relay only: the caller's public address, which may answer
+    /// a handshake and carry nothing, is not probed; two players behind one public address keep
+    /// their own-network addresses; with the setting off, or no relay for the pair, as before.
+    #[test]
+    fn a_pair_on_a_relay_is_not_sent_to_the_callers_public_address() {
+        let public: IpAddr = "45.76.147.234".parse().unwrap();
+        let other: IpAddr = "108.61.127.90".parse().unwrap();
+        let stations = vec![station("45.76.147.234", 2346), station("10.99.0.2", 2346)];
+        let names = |v: Vec<&StationURL>| v.iter().map(|s| s.address.clone()).collect::<Vec<_>>();
+        assert!(probe_stations(&stations, true, false, true, public, other).is_empty());
+        assert_eq!(names(probe_stations(&stations, false, false, true, public, other)), vec!["45.76.147.234"]);
+        assert_eq!(names(probe_stations(&stations, true, false, false, public, other)), vec!["45.76.147.234"]);
+        // Two players behind one public address: the address on their own network stays.
+        assert_eq!(names(probe_stations(&stations, true, true, true, public, public)), vec!["10.99.0.2"]);
     }
 }

@@ -92,6 +92,11 @@ pub(crate) fn heard_lately(pid: u32) -> bool {
 static HIDE_CLOSED: AtomicBool = AtomicBool::new(false);
 /// Whether a pair on a relay is given the relay's address and no other (`session.trim_urls`).
 static TRIM_URLS: AtomicBool = AtomicBool::new(true);
+
+/// `session.trim_urls`.
+pub(crate) fn trimming() -> bool {
+    TRIM_URLS.load(Ordering::Relaxed)
+}
 static CLOSED_PROPERTIES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 fn closed_properties() -> Vec<(u32, u32)> {
@@ -249,7 +254,7 @@ fn trim_to_route(urls: Vec<StationURL>, relayed: &crate::relay::RelayUrl, pid: u
 }
 
 /// Whether `url` is at a private address (an address on a home or office network).
-fn private(url: &StationURL) -> bool {
+pub(crate) fn private(url: &StationURL) -> bool {
     match url.address.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
         Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
         Ok(IpAddr::V6(ip)) => (ip.segments()[0] & 0xfe00) == 0xfc00,
