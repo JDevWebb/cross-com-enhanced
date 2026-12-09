@@ -128,9 +128,29 @@ pub struct Pairing {
 /// 1. either can't use a remote node: `local` (a conflict if the other is pinned elsewhere);
 /// 2. one is pinned: its node;
 /// 3. both pinned to the same node: that node;
-/// 4. pinned to different nodes: the host's (`host`, asked only then), else the lower pid's;
+/// 4. pinned to different nodes: the host's (`host`, asked only then), else the lower pid's (with
+///    `follow_joiner`, the other player's node instead of the host's);
 /// 5. neither pinned: `unpinned` (the node nearest both; `local` until regions are known).
 pub fn pair_node(a: Player<'_>, b: Player<'_>, host: impl FnOnce() -> Option<u32>, unpinned: &NodeId) -> Pairing {
+    pair_node_with(a, b, host, unpinned, CONFLICT_FOLLOWS_JOINER.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether a pair pinned to different nodes goes through the non-host's node (see
+/// `config::RelayTuning::conflict_follows_joiner`).
+static CONFLICT_FOLLOWS_JOINER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_conflict_follows_joiner(on: bool) {
+    CONFLICT_FOLLOWS_JOINER.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`pair_node`], with `follow_joiner`: rule 4 takes the non-host's node (the host's by default).
+pub fn pair_node_with(
+    a: Player<'_>,
+    b: Player<'_>,
+    host: impl FnOnce() -> Option<u32>,
+    unpinned: &NodeId,
+    follow_joiner: bool,
+) -> Pairing {
     let (lo, hi) = if a.pid <= b.pid { (a, b) } else { (b, a) };
     let local = NodeId::Local;
     let conflict = |x: Option<&NodeId>, y: Option<&NodeId>| Some((x.unwrap_or(&local).clone(), y.unwrap_or(&local).clone()));
@@ -147,7 +167,8 @@ pub fn pair_node(a: Player<'_>, b: Player<'_>, host: impl FnOnce() -> Option<u32
         (Some(n), None) | (None, Some(n)) => (n.clone(), false),
         (Some(x), Some(y)) if x == y => (x.clone(), false),
         (Some(x), Some(y)) => match host() {
-            Some(h) if h == hi.pid => (y.clone(), true),
+            Some(h) if h == hi.pid => (if follow_joiner { x } else { y }.clone(), true),
+            Some(h) if h == lo.pid && follow_joiner => (y.clone(), true),
             _ => (x.clone(), true),
         },
         (None, None) => (unpinned.clone(), false),
@@ -1057,6 +1078,30 @@ mod tests {
         let other = pair_node(b, a, || host, &unpinned);
         assert_eq!(one, other, "symmetric");
         one
+    }
+
+    /// With `follow_joiner`, a pair pinned to different nodes goes through the non-host's node,
+    /// whichever way round; a host that isn't in the pair, or unknown, changes nothing.
+    #[test]
+    fn a_conflict_can_follow_the_joiner() {
+        let seoul = remote("seoul");
+        let sg = remote("sg1");
+        let node = |a: Player<'_>, b: Player<'_>, host: Option<u32>, follow: bool| {
+            let unpinned = NodeId::Local;
+            let one = pair_node_with(a, b, || host, &unpinned, follow);
+            let other = pair_node_with(b, a, || host, &unpinned, follow);
+            assert_eq!(one, other, "symmetric");
+            one.node
+        };
+        // Player 2 hosts: as before its node (sg1); following the joiner, player 1's (seoul).
+        assert_eq!(node(player(1, Some(&seoul)), player(2, Some(&sg)), Some(2), false), sg);
+        assert_eq!(node(player(1, Some(&seoul)), player(2, Some(&sg)), Some(2), true), seoul);
+        // Player 1 hosts: its node (seoul) as before; following, player 2's (sg1).
+        assert_eq!(node(player(1, Some(&seoul)), player(2, Some(&sg)), Some(1), false), seoul);
+        assert_eq!(node(player(1, Some(&seoul)), player(2, Some(&sg)), Some(1), true), sg);
+        // No host known, or a host outside the pair: the lower pid's, either way.
+        assert_eq!(node(player(1, Some(&seoul)), player(2, Some(&sg)), None, true), seoul);
+        assert_eq!(node(player(9, Some(&seoul)), player(3, Some(&sg)), Some(77), true), sg);
     }
 
     #[test]
