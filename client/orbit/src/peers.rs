@@ -713,9 +713,8 @@ mod hooks {
 
 
     /// Addresses the game was sent to by way of a relay route (the route and the address the game
-    /// dialled), and routes it has sent to itself.
+    /// dialled).
     static REDIRECTED: Mutex<Vec<(SocketAddrV4, SocketAddrV4)>> = Mutex::new(Vec::new());
-    static DIRECT: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
     /// Address buffers for sends redirected (kept for a while: an overlapped send may read its
     /// address after the call returns).
     static ROUTE_BUFS: Mutex<(usize, Vec<Box<[u8; SOCKADDR_IN]>>)> = Mutex::new((0, Vec::new()));
@@ -728,10 +727,6 @@ mod hooks {
             return to;
         };
         let Some(route) = crosscom_client_net::keep::route_of(peer) else {
-            let mut direct = DIRECT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !direct.contains(&peer) && direct.len() < 64 {
-                direct.push(peer);
-            }
             return to;
         };
         let Some(mut bytes) = crate::memory::read(to as usize, SOCKADDR_IN) else {
@@ -759,8 +754,10 @@ mod hooks {
         pointer
     }
 
-    /// What came from `from` is from a relay route the game's sends were redirected to, and it
-    /// never sent to the route itself: it is put as from the address the game dialled.
+    /// What came from `from` is from a relay route the game's sends were redirected to: it is put
+    /// as from the address the game dialled. (When the game also sent to the route itself, in a
+    /// lobby that ended at the same relay port, the game's older connection there is the one that
+    /// ends when the match loads.)
     fn restore_source(from: *const u8) {
         let Some(source) = address(from, SOCKADDR_IN) else { return };
         let dialled = {
@@ -768,9 +765,6 @@ mod hooks {
             redirected.iter().find(|(route, _)| *route == source).map(|(_, peer)| *peer)
         };
         let Some(peer) = dialled else { return };
-        if DIRECT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&source) {
-            return;
-        }
         // SAFETY: the game's own address buffer for this receive (a SOCKADDR_IN or larger).
         unsafe {
             let at = from.cast_mut();
