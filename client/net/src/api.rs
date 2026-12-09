@@ -156,7 +156,8 @@ mod tests {
 #[derive(Serialize)]
 struct AvoidRequest<'a> {
     account: &'a str,
-    token: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<&'a str>,
 }
 
 /// `POST /api/avoid`'s answer.
@@ -174,7 +175,7 @@ struct AvoidAnswer {
 /// # Errors
 /// What the server or the connection said, when it couldn't be asked (an older server has no such
 /// call).
-pub fn avoid(server: &str, account: &str, token: &str) -> Result<Vec<SocketAddrV4>, String> {
+pub fn avoid(server: &str, account: &str, token: Option<&str>) -> Result<Vec<SocketAddrV4>, String> {
     let answer = post_json(server, AVOID_PATH, &AvoidRequest { account, token })?;
     let answer: AvoidAnswer = serde_json::from_slice(&answer).map_err(|e| format!("{AVOID_PATH}: {e}"))?;
     Ok(answer.avoid.iter().filter_map(|a| a.parse().ok()).collect())

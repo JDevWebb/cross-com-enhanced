@@ -186,7 +186,7 @@ pub fn avoided(address: std::net::SocketAddrV4) -> bool {
 
 /// Asks the server for the addresses the game is not to send to, every few seconds, for as long
 /// as the process runs; says in the log when the list changes.
-fn keep_avoiding(server: &str, account: &str, token: &str) {
+fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
     let mut failed = false;
     loop {
         match api::avoid(server, account, token) {
@@ -274,10 +274,11 @@ pub fn spawn(server: String, account: String, token: Option<String>, game_dir: O
     if let Some(dir) = game_dir {
         let _ = STATUS_PATH.set(dir.join(STATUS_FILE));
     }
-    // Only with the player's own token: the server tells nothing about other players without it.
-    if let Some(token) = token.clone().filter(|t| crosscom_client_common::config::is_game_token(t)) {
-        let (server, account) = (server.clone(), account.clone());
-        let _ = thread::Builder::new().name("avoid list".into()).spawn(move || keep_avoiding(&server, &account, &token));
+    // With the player's token if it has one: the server then knows the call is the player's own;
+    // without, it takes it from where the player's game is seen.
+    {
+        let (server, account, token) = (server.clone(), account.clone(), token.clone());
+        let _ = thread::Builder::new().name("avoid list".into()).spawn(move || keep_avoiding(&server, &account, token.as_deref()));
     }
     let started = thread::Builder::new().name("port forward".into()).spawn(move || run(&server, &account, token.as_deref()));
     if let Err(e) = started {
