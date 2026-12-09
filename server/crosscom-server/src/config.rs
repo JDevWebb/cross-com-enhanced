@@ -141,6 +141,11 @@ pub struct SessionTuning {
     /// (`["117=1"]`). Empty by default: which property the game uses is not known to the server;
     /// with `hide_closed` it logs every property change of a session so it can be found.
     pub closed_properties: Vec<String>,
+    /// A player whose pair is on a relay is given that pair's relay address and no other: no
+    /// direct address, no address on its own network (unless both are behind one public address)
+    /// and no relay address of another node. Without it a game is given every address a game
+    /// registered and dials them all.
+    pub trim_urls: bool,
 }
 
 impl Default for SessionTuning {
@@ -148,6 +153,7 @@ impl Default for SessionTuning {
         Self {
             gone_after_secs: 25,
             hide_closed: true,
+            trim_urls: true,
             closed_properties: Vec::new(),
         }
     }
@@ -443,6 +449,9 @@ impl Config {
                 .parse()
                 .map_err(|_| format!("CROSSCOM_SESSION_GONE_AFTER_SECS is a number of seconds, not {v:?}"))?;
         }
+        if let Some(v) = var("CROSSCOM_SESSION_TRIM_URLS") {
+            self.session.trim_urls = flag("CROSSCOM_SESSION_TRIM_URLS", &v)?;
+        }
         if let Some(v) = var("CROSSCOM_SESSION_HIDE_CLOSED") {
             self.session.hide_closed = flag("CROSSCOM_SESSION_HIDE_CLOSED", &v)?;
         }
@@ -606,7 +615,7 @@ mod tests {
     #[test]
     fn the_netcode_switches_are_on_by_default_and_set_by_file_or_environment() {
         let config = Config::default();
-        assert!(config.relay.forward_early && config.relay.sticky_ports && config.session.hide_closed);
+        assert!(config.relay.forward_early && config.relay.sticky_ports && config.session.hide_closed && config.session.trim_urls);
         assert_eq!(config.session.gone_after_secs, 25);
         let config: Config = toml::from_str("[relay]\nforward_early = false\n[session]\ngone_after_secs = 8\nclosed_properties = [\"117=1\"]").unwrap();
         assert!(!config.relay.forward_early && config.relay.sticky_ports);

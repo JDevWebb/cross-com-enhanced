@@ -530,6 +530,13 @@ in the environment).
   session over. The game pings every 10 s, so the old 8 could take a healthy quiet host's session; 25 cannot.
   Above 15, a member that asks too early is told no and may ask again after 5 s instead of a minute.
   Lobbies stop being offered to searches after 20 s of silence whatever this is.
+- **`session.trim_urls`** (`CROSSCOM_SESSION_TRIM_URLS`, on): a game registers several addresses (one per
+  network adapter, its public one), and the server used to give a player all of them, plus the pair's relay
+  address, and the game dials each. With this on, a player whose pair is on a relay is given that relay's
+  address and no other: not the other player's public address (a path that answers the game's handshake and then
+  carries nothing ends the match), not an address on its own network, and not the relay of another node. Two
+  players behind one public address keep their addresses on their own network next to the relay. Pairs not on a
+  relay are given their addresses as before.
 - **`session.hide_closed`** (`CROSSCOM_SESSION_HIDE_CLOSED`, on) and
   **`session.closed_properties`** (`CROSSCOM_SESSION_CLOSED_PROPERTIES`, `ID=VALUE` entries, none):
   a host's game that has closed its lobby (or whose match started) refuses a joiner with a code the

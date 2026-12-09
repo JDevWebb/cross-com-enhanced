@@ -90,6 +90,8 @@ pub(crate) fn heard_lately(pid: u32) -> bool {
 /// Whether searches leave out sessions their host closed, or whose member just left
 /// (`session.hide_closed`), and the properties that mean closed (`session.closed_properties`).
 static HIDE_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Whether a pair on a relay is given the relay's address and no other (`session.trim_urls`).
+static TRIM_URLS: AtomicBool = AtomicBool::new(true);
 static CLOSED_PROPERTIES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
 
 fn closed_properties() -> Vec<(u32, u32)> {
@@ -113,6 +115,7 @@ pub(crate) fn offerable(s: &sessions::Session) -> bool {
 pub fn configure(tuning: &crate::config::SessionTuning) {
     GONE_AFTER_SECS.store(tuning.gone_after_secs, Ordering::Relaxed);
     HIDE_CLOSED.store(tuning.hide_closed, Ordering::Relaxed);
+    TRIM_URLS.store(tuning.trim_urls, Ordering::Relaxed);
     *CLOSED_PROPERTIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tuning.closed().unwrap_or_default();
 }
 
@@ -235,6 +238,25 @@ fn host_first(urls: &mut Vec<StationURL>, pid: u32, at: Option<IpAddr>, local_po
     }
 }
 
+/// `urls` (one player's, as a viewer is given them) cut to the route the pair's relay gives: the
+/// pair's relay address; and, for two players behind one public address, the addresses on their
+/// network too, which they reach each other at. Nothing is cut when that would leave none.
+fn trim_to_route(urls: Vec<StationURL>, relayed: &crate::relay::RelayUrl, pid: u32, same_public: bool) -> Vec<StationURL> {
+    let is_route = |u: &StationURL| u.address == relayed.url.address && u.port == relayed.url.port || relayed.is(pid, u);
+    let keep = |u: &StationURL| is_route(u) || (same_public && !crate::relay::owns(pid, u) && !loopback(u) && private(u));
+    let kept: Vec<StationURL> = urls.iter().filter(|u| keep(u)).cloned().collect();
+    if kept.iter().any(is_route) { kept } else { urls }
+}
+
+/// Whether `url` is at a private address (an address on a home or office network).
+fn private(url: &StationURL) -> bool {
+    match url.address.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
 impl GameSessions {
     /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
     /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay
@@ -264,7 +286,14 @@ impl GameSessions {
             if let Some(relayed) = template.and_then(|t| crate::relay::url(pid, asking, viewer.seen, viewer.client, &t)) {
                 // Not twice, for a game that announces it itself.
                 if !urls.iter().any(|u| relayed.is(pid, u)) {
-                    urls.push(relayed.url);
+                    urls.push(relayed.url.clone());
+                }
+                // The pair is on a relay: the game is given that route and no other. Every other
+                // address is one it would dial too, and one that answers handshakes and then
+                // carries nothing, or names another node, ends the match.
+                if TRIM_URLS.load(Ordering::Relaxed) && !viewer_here {
+                    let same_public = self.sessions.seen(pid) == Some(viewer.seen);
+                    urls = trim_to_route(urls, &relayed, pid, same_public);
                 }
             }
         }
@@ -1075,5 +1104,50 @@ mod tests {
             assert_eq!(list.first().map(String::as_str), Some("26.142.163.136:2346"), "seen at {seen}: {list:?}");
             assert!(!list.iter().any(|u| u.starts_with("127.")), "no loopback for another PC: {list:?}");
         }
+    }
+
+    fn url(address: &str, port: u16) -> StationURL {
+        StationURL { scheme: "udp".into(), address: address.into(), port, params: Default::default() }
+    }
+
+    fn node(address: &str, port: u16) -> crate::relay::RelayUrl {
+        crate::relay::RelayUrl { url: url(address, port), node: crate::relay::plan::NodeId::Remote("syd".into()) }
+    }
+
+    /// A pair on a relay is given that relay's address and no other: not the player's public
+    /// address, not an address on its own network, and not the relay of another node.
+    #[test]
+    fn a_pair_on_a_relay_is_given_only_that_relay() {
+        let relay = node("139.180.170.19", 21033);
+        let urls = vec![
+            url("10.99.0.2", 2346),
+            url("45.76.147.234", 2346),
+            url("141.164.50.35", 21032),
+            url("139.180.170.19", 21033),
+        ];
+        let kept = trim_to_route(urls, &relay, 7, false);
+        assert_eq!(kept.iter().map(|u| (u.address.as_str(), u.port)).collect::<Vec<_>>(), vec![("139.180.170.19", 21033)]);
+    }
+
+    /// Two players behind one public address reach each other on their own network: those
+    /// addresses stay, the public one does not.
+    #[test]
+    fn housemates_keep_their_own_network_next_to_the_relay() {
+        let relay = node("139.180.170.19", 21033);
+        let urls = vec![url("192.168.1.20", 2346), url("203.0.113.9", 2346), url("139.180.170.19", 21033)];
+        let kept = trim_to_route(urls, &relay, 7, true);
+        assert_eq!(
+            kept.iter().map(|u| u.address.as_str()).collect::<Vec<_>>(),
+            vec!["192.168.1.20", "139.180.170.19"]
+        );
+    }
+
+    /// With the pair's relay address not among them, nothing is cut: a game is never left with
+    /// no address.
+    #[test]
+    fn nothing_is_cut_when_the_relay_address_is_not_there() {
+        let relay = node("139.180.170.19", 21033);
+        let urls = vec![url("203.0.113.9", 2346)];
+        assert_eq!(trim_to_route(urls, &relay, 7, false).len(), 1);
     }
 }
