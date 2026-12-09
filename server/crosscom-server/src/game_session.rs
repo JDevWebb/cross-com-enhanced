@@ -269,6 +269,32 @@ fn log_participants(logger: &Logger, viewer: u32, call: &str, participants: &[Ga
     }
 }
 
+/// The addresses `pid`'s game is not to send to, as `address:port`: for each player it shares a
+/// session with and reaches through a relay (a pair on the same relay node), that player's
+/// registered addresses other than the relay route (see [`trim_to_route`]): the game takes them
+/// from the player's own announcement and probes them all, and none of them carries the match.
+/// `client` is where the server sees `pid`'s game connect from, and `seen` its public address.
+pub(crate) fn avoid_for(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<String> {
+    let mut avoid = Vec::new();
+    if !trimming() {
+        return avoid;
+    }
+    for mate in sessions.mates(pid) {
+        let all = sessions.urls(mate);
+        let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
+        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else { continue };
+        let same_public = sessions.seen(mate) == Some(seen);
+        let kept = trim_to_route(all.clone(), &relayed, mate, same_public);
+        for url in all.iter().filter(|u| u.scheme == "udp" && !kept.iter().any(|k| k.address == u.address && k.port == u.port)) {
+            let text = format!("{}:{}", url.address, url.port);
+            if !avoid.contains(&text) {
+                avoid.push(text);
+            }
+        }
+    }
+    avoid
+}
+
 impl GameSessions {
     /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
     /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay

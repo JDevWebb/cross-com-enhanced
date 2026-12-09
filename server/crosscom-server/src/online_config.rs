@@ -413,6 +413,7 @@ enum Route {
     Leaderboard,
     Logs,
     Forward,
+    Avoid,
     Reach,
     CheckHost,
     /// A connection that sends nothing, such as the container's health check.
@@ -433,6 +434,7 @@ fn route(request_line: &str) -> Route {
         ("POST", crate::api::SIGNED_IN_PATH) => Route::SignedIn,
         ("POST", crate::logs::PATH) => Route::Logs,
         ("POST", crate::reach::FORWARD_PATH) => Route::Forward,
+        ("POST", crate::reach::AVOID_PATH) => Route::Avoid,
         ("POST", crate::reach::REACH_PATH) => Route::Reach,
         ("POST", crate::check_host::PATH) => Route::CheckHost,
         ("POST", p) if p == crate::signup::PATH => Route::SignUp,
@@ -464,7 +466,7 @@ fn respond(logger: &Logger, http: &Http, peer: SocketAddr, request: &[u8]) -> Op
     }
     // What players' clients send about them (logs, their routers) goes over HTTPS too, where the
     // server has it: through the proxy, only over HTTPS.
-    if matches!(route, Route::Logs | Route::Forward | Route::Reach | Route::SignedIn) && !client.may_send_passwords() {
+    if matches!(route, Route::Logs | Route::Forward | Route::Avoid | Route::Reach | Route::SignedIn) && !client.may_send_passwords() {
         warn!(logger, "{peer}: {line:?} through the proxy without HTTPS, refused");
         return Some(crate::signup::error("403 Forbidden", "this server takes this over HTTPS only"));
     }
@@ -500,6 +502,10 @@ fn respond(logger: &Logger, http: &Http, peer: SocketAddr, request: &[u8]) -> Op
             let target = line.split(' ').nth(1).unwrap_or_default();
             http.api.leaderboard(target.split_once('?').map_or("", |(_, query)| query))
         }
+        Route::Avoid => match body(crate::reach::MAX_BODY) {
+            None => too_big(),
+            Some(body) => http.reach.avoid(peer, body),
+        },
         Route::Forward => match body(crate::reach::MAX_BODY) {
             None => too_big(),
             Some(body) => {
@@ -627,7 +633,7 @@ fn content_length(head: &str) -> Option<usize> {
 fn from_a_web_page(route: &Route, head: &str) -> Option<crate::signup::Answer> {
     if !matches!(
         route,
-        Route::KeyLogin | Route::SignUp | Route::ImportProgress | Route::SignedIn | Route::Forward | Route::Reach | Route::Logs
+        Route::KeyLogin | Route::SignUp | Route::ImportProgress | Route::SignedIn | Route::Forward | Route::Avoid | Route::Reach | Route::Logs
     ) {
         return None;
     }
@@ -703,6 +709,7 @@ mod tests {
         assert_eq!(route("POST /accounts HTTP/1.1"), Route::SignUp);
         assert_eq!(route("GET /accounts HTTP/1.1"), Route::Other);
         assert_eq!(route("POST /api/forward HTTP/1.1"), Route::Forward);
+        assert_eq!(route("POST /api/avoid HTTP/1.1"), Route::Avoid);
         assert_eq!(route("POST /api/reach HTTP/1.1"), Route::Reach);
         assert_eq!(route("GET /api/reach HTTP/1.1"), Route::Other);
         assert_eq!(route("GET /api/info HTTP/1.1"), Route::Info);

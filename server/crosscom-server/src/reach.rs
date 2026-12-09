@@ -33,6 +33,8 @@ use crate::signup::error;
 use crate::signup::Answer;
 
 pub const FORWARD_PATH: &str = "/api/forward";
+/// `POST /api/avoid`: the addresses a player's game is not to send to (see [`Reach::avoid`]).
+pub const AVOID_PATH: &str = "/api/avoid";
 pub const REACH_PATH: &str = "/api/reach";
 /// The biggest request body taken.
 pub const MAX_BODY: usize = 512;
@@ -62,6 +64,14 @@ struct ForwardRequest {
     /// The client's tag (16 hex digits), which its hello packets carry (see `relay`).
     #[serde(default)]
     relay_tag: Option<String>,
+}
+
+/// `POST /api/avoid`'s body: whose game, with its token.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AvoidRequest {
+    account: String,
+    token: String,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +250,33 @@ impl Reach {
             waiting: !self.sessions.registered(pid).iter().any(|u| u.scheme == "udp"),
         });
         (("200 OK", answer), matched)
+    }
+
+    /// `POST /api/avoid` from `client` with `body`: the addresses the player's game is not to send
+    /// to, as `{"avoid": ["203.0.113.7:2346", ...]}`. Those are the other addresses of players
+    /// its pair of games reaches through a relay: each game announces its own addresses to the
+    /// other, and the other probes them all, and one that carries nothing ends the match. Only
+    /// for the player the token proves (the list tells where other players are).
+    pub fn avoid(&self, client: IpAddr, body: &[u8]) -> Answer {
+        if !self.allow(client, false) {
+            return error("429 Too Many Requests", "too many requests from here; try again later");
+        }
+        let Ok(request) = serde_json::from_slice::<AvoidRequest>(body) else {
+            return error("400 Bad Request", "expected {\"account\", \"token\"}");
+        };
+        let account = request.account.trim();
+        let proven = self
+            .accounts
+            .pid(account)
+            .ok()
+            .flatten()
+            .filter(|&pid| self.accounts.token_owner(account, &request.token).ok().flatten() == Some(pid));
+        let Some(pid) = proven else {
+            return error("401 Unauthorized", "the token is not this account's");
+        };
+        let seen = crate::here::seen(std::net::SocketAddr::new(client, 0)).ip();
+        let list = crate::game_session::avoid_for(&self.sessions, pid, client, seen);
+        ("200 OK", json!({ "avoid": list }).to_string())
     }
 
     /// Whether `pid`'s game announced `local` as one of its peer-to-peer sockets (a `udp` station
