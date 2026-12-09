@@ -173,7 +173,7 @@ impl Reachable {
 static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
 /// The addresses the server says the game is not to send to (see [`api::avoid`]), and when it
 /// last said.
-static AVOID: Mutex<(Option<Instant>, Vec<std::net::SocketAddrV4>)> = Mutex::new((None, Vec::new()));
+static AVOID: Mutex<(Option<Instant>, Vec<(std::net::SocketAddrV4, Option<std::net::SocketAddrV4>)>)> = Mutex::new((None, Vec::new()));
 /// How often the server is asked, how soon again when it couldn't be (the last list is kept), and
 /// how long a list is trusted without hearing again.
 const AVOID_EVERY: Duration = Duration::from_secs(3);
@@ -184,7 +184,20 @@ const AVOID_TRUSTED: Duration = Duration::from_secs(90);
 #[must_use]
 pub fn avoided(address: std::net::SocketAddrV4) -> bool {
     let list = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) && list.1.contains(&address)
+    list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) && list.1.iter().any(|(a, _)| *a == address)
+}
+
+/// The relay address a packet for `address` goes to instead, when the server says not to send to
+/// `address` and names one (a game that announced its direct addresses before its pair had a
+/// relay dials them again when a match loads; the relay carries the match).
+#[must_use]
+pub fn route_of(address: std::net::SocketAddrV4) -> Option<std::net::SocketAddrV4> {
+    let list = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) {
+        list.1.iter().find(|(a, _)| *a == address).and_then(|(_, r)| *r)
+    } else {
+        None
+    }
 }
 
 /// Asks the server for the addresses the game is not to send to, every few seconds, for as long
@@ -205,7 +218,10 @@ fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
                     } else {
                         info!(
                             "The server names addresses the game is not to send to (players it reaches through the relay announce others that carry nothing): {}",
-                            list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                            list.iter()
+                                .map(|(a, r)| r.map_or_else(|| a.to_string(), |r| format!("{a} (sent to {r} instead)")))
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         );
                     }
                     now.1 = list;

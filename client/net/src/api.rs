@@ -165,18 +165,29 @@ struct AvoidRequest<'a> {
 #[serde(default)]
 struct AvoidAnswer {
     avoid: Vec<String>,
+    /// For an address in `avoid`, the relay address a packet for it goes to instead (absent from
+    /// an older server).
+    routes: std::collections::HashMap<String, String>,
 }
 
 /// The addresses the server says this player's game is not to send to: other addresses of the
 /// players its games reach through a relay, which each game announces to the other and the other
 /// probes, though only the relay carries the match. An address the server wrote that isn't an
-/// IPv4 address and port is left out.
+/// IPv4 address and port is left out. Each comes with the relay route to send to instead, when
+/// the server names one.
 ///
 /// # Errors
 /// What the server or the connection said, when it couldn't be asked (an older server has no such
 /// call).
-pub fn avoid(server: &str, account: &str, token: Option<&str>) -> Result<Vec<SocketAddrV4>, String> {
+pub fn avoid(server: &str, account: &str, token: Option<&str>) -> Result<Vec<(SocketAddrV4, Option<SocketAddrV4>)>, String> {
     let answer = post_json(server, AVOID_PATH, &AvoidRequest { account, token })?;
     let answer: AvoidAnswer = serde_json::from_slice(&answer).map_err(|e| format!("{AVOID_PATH}: {e}"))?;
-    Ok(answer.avoid.iter().filter_map(|a| a.parse().ok()).collect())
+    Ok(answer
+        .avoid
+        .iter()
+        .filter_map(|a| {
+            let address: SocketAddrV4 = a.parse().ok()?;
+            Some((address, answer.routes.get(a).and_then(|r| r.parse().ok())))
+        })
+        .collect())
 }
