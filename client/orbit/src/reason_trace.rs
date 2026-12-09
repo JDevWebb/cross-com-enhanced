@@ -23,9 +23,10 @@ const RING: usize = 64;
 const SETTER: u32 = 1;
 const HANDLER: u32 = 2;
 /// The exe's own functions (see [`install_exe`]).
-const PEER_LIST: u32 = 3;
 const CLOSE: u32 = 4;
 const CLOSE_SLOTS: u32 = 5;
+const LIST_RECV: u32 = 6;
+const DIAL: u32 = 7;
 
 /// One call: its number (written last), which place, and the registers and stack the game gave.
 struct Slot {
@@ -55,9 +56,10 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Where each hook goes on to: the function as it was.
 static SETTER_ON: AtomicUsize = AtomicUsize::new(0);
 static HANDLER_ON: AtomicUsize = AtomicUsize::new(0);
-static PEER_LIST_ON: AtomicUsize = AtomicUsize::new(0);
 static CLOSE_ON: AtomicUsize = AtomicUsize::new(0);
 static CLOSE_SLOTS_ON: AtomicUsize = AtomicUsize::new(0);
+static LIST_RECV_ON: AtomicUsize = AtomicUsize::new(0);
+static DIAL_ON: AtomicUsize = AtomicUsize::new(0);
 
 /// A call, from a hook's stub. `frame` is what the stub saved (see `stub!`): flags, EDI, ESI, EBP,
 /// ESP, EBX, EDX, ECX, EAX, then the return address and the first argument on the stack.
@@ -103,15 +105,18 @@ macro_rules! stub {
 }
 stub!(setter_stub, SETTER, SETTER_ON);
 stub!(handler_stub, HANDLER, HANDLER_ON);
-stub!(peer_list_stub, PEER_LIST, PEER_LIST_ON);
 stub!(close_stub, CLOSE, CLOSE_ON);
 stub!(close_slots_stub, CLOSE_SLOTS, CLOSE_SLOTS_ON);
+stub!(list_recv_stub, LIST_RECV, LIST_RECV_ON);
+stub!(dial_stub, DIAL, DIAL_ON);
 
-/// The exe's functions that build the list of addresses a game dials for a peer, and close a
-/// connection (as the game's build is known: virtual addresses before any relocation).
-const EXE_PEER_LIST: usize = 0x00a4_36a0;
+/// The exe's functions that close a connection, receive the address list and dial it (as the
+/// game's build is known: virtual addresses before any relocation).
 const EXE_CLOSE: usize = 0x005e_35c0;
 const EXE_CLOSE_SLOTS: usize = 0x005e_3650;
+/// The session manager's receive of the other station's address list, and its dial.
+const EXE_LIST_RECV: usize = 0x00a5_7190;
+const EXE_DIAL: usize = 0x00a5_7780;
 
 /// Watches those three functions of the exe, the way the library's reason code is watched: each
 /// call goes in the ring (with its registers, its caller and the bytes of the peer object it was
@@ -122,9 +127,10 @@ pub(crate) fn install_exe(delta: usize) -> bool {
     let mut ok = true;
     DONE.call_once(|| {
         for (at, stub, on) in [
-            (EXE_PEER_LIST, peer_list_stub as usize, &PEER_LIST_ON),
             (EXE_CLOSE, close_stub as usize, &CLOSE_ON),
             (EXE_CLOSE_SLOTS, close_slots_stub as usize, &CLOSE_SLOTS_ON),
+            (EXE_LIST_RECV, list_recv_stub as usize, &LIST_RECV_ON),
+            (EXE_DIAL, dial_stub as usize, &DIAL_ON),
         ] {
             // SAFETY: the known game build has a function's start at each of these.
             let hook = unsafe { RawDetour::new(at.wrapping_add(delta) as *const (), stub as *const ()) };
@@ -147,6 +153,15 @@ pub(crate) fn install_exe(delta: usize) -> bool {
         }
     });
     ok
+}
+
+/// Up to `len` bytes at `at` as text, anything not printable shown as a dot (to see addresses
+/// the game holds as text); what stops reading them if unreadable.
+fn text_at(at: usize, len: usize) -> String {
+    match crate::memory::read(at, len) {
+        Some(b) => b.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect(),
+        None => "unreadable".to_string(),
+    }
 }
 
 /// 0x30 bytes at `at` in hex, or what stops reading them (to see the addresses a peer object holds).
@@ -224,12 +239,15 @@ impl Trace {
             let from_where = (ret as usize).wrapping_sub(self.base);
             out.push(match tag {
                 SETTER => format!("setter reason {eax:#x} screen {ecx:#x} state {arg:#x} from +{from_where:#x}"),
-                PEER_LIST => format!(
-                    "exe peer list: ecx {ecx:#x} arg {arg:#x} from exe {ret:#x}; at ecx+0x4a0 {}; at arg+0x4a0 {}",
-                    bytes_at(ecx as usize + 0x4a0),
-                    bytes_at(arg as usize + 0x4a0)
-                ),
                 CLOSE => format!("exe close: ecx {ecx:#x} arg {arg:#x} from exe {ret:#x}"),
+                LIST_RECV | DIAL => format!(
+                    "exe {}: ecx {ecx:#x} arg {arg:#x} from exe {ret:#x}; arg: {}; text at arg {}; text at [arg] {}; text at ecx+0x0 {}",
+                    if tag == LIST_RECV { "session list received" } else { "session dial" },
+                    bytes_at(arg as usize),
+                    text_at(arg as usize, 0x100),
+                    crate::memory::peek_u32(arg as usize).map_or_else(|| "unreadable".to_string(), |p| text_at(p as usize, 0x100)),
+                    text_at(ecx as usize, 0x80)
+                ),
                 CLOSE_SLOTS => format!("exe close of the slots: ecx {ecx:#x} arg {arg:#x} from exe {ret:#x}"),
                 _ => format!("handler esi {esi:#x} from +{from_where:#x}"),
             });

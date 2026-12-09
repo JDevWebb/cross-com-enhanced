@@ -43,6 +43,10 @@ mod punkbuster_state;
 mod quick_match;
 #[cfg(all(windows, target_arch = "x86"))]
 mod reason_trace;
+#[cfg(all(windows, target_arch = "x86"))]
+mod route_dial;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+mod route_text;
 #[cfg(any(test, windows))]
 mod split;
 #[cfg(all(windows, target_arch = "x86"))]
@@ -226,6 +230,8 @@ fn start() {
         quick_match::install(players);
     }
     peers::install(CONFIG.get().and_then(|c| c.server.clone()).filter(|s| !s.trim().is_empty()));
+    #[cfg(all(windows, target_arch = "x86"))]
+    route_dial::install();
     logs::start(dir, config());
     overlay::start(config());
     // The router's forward for the game's peer-to-peer port, on a thread of its own.

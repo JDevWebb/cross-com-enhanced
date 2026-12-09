@@ -168,6 +168,18 @@ struct AvoidAnswer {
     /// For an address in `avoid`, the relay address a packet for it goes to instead (absent from
     /// an older server).
     routes: std::collections::HashMap<String, String>,
+    /// For a player's connection ID (its game's `RVCID`), the relay route to it (absent from an
+    /// older server).
+    rvcids: std::collections::HashMap<String, String>,
+}
+
+/// What the server says about the addresses a game dials (see [`avoid`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AvoidList {
+    /// Addresses not to send to, each with the relay route to send to instead, if the server names one.
+    pub addresses: Vec<(SocketAddrV4, Option<SocketAddrV4>)>,
+    /// Connection ID of a player the pair reaches through a relay, and the route to it.
+    pub rvcids: Vec<(u32, SocketAddrV4)>,
 }
 
 /// The addresses the server says this player's game is not to send to: other addresses of the
@@ -179,15 +191,20 @@ struct AvoidAnswer {
 /// # Errors
 /// What the server or the connection said, when it couldn't be asked (an older server has no such
 /// call).
-pub fn avoid(server: &str, account: &str, token: Option<&str>) -> Result<Vec<(SocketAddrV4, Option<SocketAddrV4>)>, String> {
+pub fn avoid(server: &str, account: &str, token: Option<&str>) -> Result<AvoidList, String> {
     let answer = post_json(server, AVOID_PATH, &AvoidRequest { account, token })?;
     let answer: AvoidAnswer = serde_json::from_slice(&answer).map_err(|e| format!("{AVOID_PATH}: {e}"))?;
-    Ok(answer
-        .avoid
-        .iter()
-        .filter_map(|a| {
-            let address: SocketAddrV4 = a.parse().ok()?;
-            Some((address, answer.routes.get(a).and_then(|r| r.parse().ok())))
-        })
-        .collect())
+    let mut rvcids: Vec<(u32, SocketAddrV4)> = answer.rvcids.iter().filter_map(|(id, route)| Some((id.parse().ok()?, route.parse().ok()?))).collect();
+    rvcids.sort_unstable();
+    Ok(AvoidList {
+        addresses: answer
+            .avoid
+            .iter()
+            .filter_map(|a| {
+                let address: SocketAddrV4 = a.parse().ok()?;
+                Some((address, answer.routes.get(a).and_then(|r| r.parse().ok())))
+            })
+            .collect(),
+        rvcids,
+    })
 }

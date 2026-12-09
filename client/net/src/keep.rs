@@ -174,6 +174,8 @@ static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
 /// The addresses the server says the game is not to send to (see [`api::avoid`]), and when it
 /// last said.
 static AVOID: Mutex<(Option<Instant>, Vec<(std::net::SocketAddrV4, Option<std::net::SocketAddrV4>)>)> = Mutex::new((None, Vec::new()));
+/// The relay route to each player the pair reaches through a relay, by its game's connection ID.
+static ROUTES: Mutex<(Option<Instant>, Vec<(u32, std::net::SocketAddrV4)>)> = Mutex::new((None, Vec::new()));
 /// How often the server is asked, how soon again when it couldn't be (the last list is kept), and
 /// how long a list is trusted without hearing again.
 const AVOID_EVERY: Duration = Duration::from_secs(3);
@@ -185,6 +187,18 @@ const AVOID_TRUSTED: Duration = Duration::from_secs(90);
 pub fn avoided(address: std::net::SocketAddrV4) -> bool {
     let list = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) && list.1.iter().any(|(a, _)| *a == address)
+}
+
+/// The relay route to the player whose game's connection ID is `rvcid`, when the server names one
+/// (the game dials a peer by that ID, at the addresses the peer announced).
+#[must_use]
+pub fn route_for_rvcid(rvcid: u32) -> Option<std::net::SocketAddrV4> {
+    let list = ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) {
+        list.1.iter().find(|(id, _)| *id == rvcid).map(|(_, r)| *r)
+    } else {
+        None
+    }
 }
 
 /// The relay address a packet for `address` goes to instead, when the server says not to send to
@@ -206,7 +220,18 @@ fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
     let mut failed = false;
     loop {
         match api::avoid(server, account, token) {
-            Ok(list) => {
+            Ok(answer) => {
+                let list = answer.addresses;
+                {
+                    let mut routes = ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if routes.1 != answer.rvcids {
+                        if !answer.rvcids.is_empty() {
+                            info!("The server names relay routes by connection ID: {}", answer.rvcids.iter().map(|(id, r)| format!("{id} -> {r}")).collect::<Vec<_>>().join(", "));
+                        }
+                        routes.1 = answer.rvcids;
+                    }
+                    routes.0 = Some(Instant::now());
+                }
                 if failed {
                     debug!("avoid list: the server answers again");
                 }
