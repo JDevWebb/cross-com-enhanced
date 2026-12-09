@@ -245,6 +245,11 @@ impl Tracker {
         self.peers.get_mut(&peer)
     }
 
+    /// Whether `peer` is one already seen (sent to or heard from).
+    pub(crate) fn knows(&self, peer: SocketAddrV4) -> bool {
+        self.peers.contains_key(&peer)
+    }
+
     /// The game sent `packet` to `peer`.
     pub(crate) fn sent(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize) {
         if self.checks.contains(&peer) {
@@ -567,8 +572,25 @@ mod hooks {
         crate::memory::read(data, len.min(super::READ_BYTES)).unwrap_or_default()
     }
 
+    /// The code that made the call: the return addresses up the stack, as the exe asks for its
+    /// addresses (the exe's relocation taken off), for the line telling of a first send.
+    fn callers() -> String {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [std::ptr::null_mut::<c_void>(); 12];
+        // SAFETY: `frames` holds the 12 pointers asked for.
+        let got = unsafe { RtlCaptureStackBackTrace(2, 12, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        let delta = crate::memory::exe_base_delta().unwrap_or(0);
+        frames[..usize::from(got)].iter().map(|f| format!("{:#x}", (*f as usize).wrapping_sub(delta))).collect::<Vec<_>>().join(" ")
+    }
+
     fn sent(s: Socket, to: *const u8, len: i32, data: usize, size: usize) {
         if let Some(peer) = address(to, usize::try_from(len).unwrap_or(0)).filter(|_| is_peer_socket(s)) {
+            // The first send to an address: which code of the game made it.
+            let mut new = false;
+            with(|t| new = !t.knows(peer));
+            if new {
+                info!("Peer {peer}: its first packet is sent from the game's code, calls up the stack (exe addresses): {}", callers());
+            }
             let packet = head(data, size);
             with(|t| t.sent(peer, Instant::now(), &packet, size));
         }
@@ -670,7 +692,28 @@ mod hooks {
         }
     }
 
+    /// Whether a send from the peer socket to `to` is one the server says not to make (see
+    /// `keep::avoided`): it's not sent, and the first of each is told of.
+    fn not_sent(s: Socket, to: *const u8, tolen: i32) -> bool {
+        let Some(peer) = address(to, usize::try_from(tolen).unwrap_or(0)).filter(|_| is_peer_socket(s)) else {
+            return false;
+        };
+        if !crosscom_client_net::keep::avoided(peer) {
+            return false;
+        }
+        static TOLD: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
+        let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !told.contains(&peer) && told.len() < 64 {
+            told.push(peer);
+            info!("Peer {peer}: not sent to: the server says no match packets go there (the other player is reached through the relay)");
+        }
+        true
+    }
+
     fn send_to(s: Socket, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
+        if not_sent(s, to, tolen) {
+            return len;
+        }
         let mut split = None;
         quietly(|| {
             hello_first(s, to, tolen);
@@ -715,6 +758,19 @@ mod hooks {
 
     #[allow(clippy::too_many_arguments)]
     fn wsa_send_to(s: Socket, bufs: *const c_void, count: u32, sent_bytes: *mut u32, flags: u32, to: *const u8, tolen: i32, ov: *mut c_void, done: *const c_void) -> i32 {
+        if not_sent(s, to, tolen) {
+            // As if it went: the bytes the game gave, and (with a completion routine or an
+            // OVERLAPPED) nothing left for it to wait for.
+            let n = wsabuf(bufs, count).map_or(0, |(_, len)| u32::try_from(len).unwrap_or(0));
+            if !sent_bytes.is_null() {
+                // SAFETY: the game's own out-parameter, valid for this call.
+                unsafe { *sent_bytes = n };
+            }
+            if !ov.is_null() {
+                set_done(ov, n as usize);
+            }
+            return 0;
+        }
         let mut split = None;
         quietly(|| {
             hello_first(s, to, tolen);

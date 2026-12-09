@@ -17,6 +17,8 @@ use serde::Serialize;
 
 pub const FORWARD_PATH: &str = "/api/forward";
 pub const REACH_PATH: &str = "/api/reach";
+/// `POST /api/avoid`: the addresses the game is not to send to (see [`avoid`]).
+pub const AVOID_PATH: &str = "/api/avoid";
 /// What the server's packet for `/api/reach` starts with, before the nonce.
 pub const REACH_PREFIX: &[u8] = b"crosscom-reach ";
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -148,4 +150,32 @@ mod tests {
         assert!(!is_reach(b"crosscom-reach 0011aabc", "0011aabb"));
         assert!(!is_reach(b"0011aabb", "0011aabb"));
     }
+}
+
+/// `POST /api/avoid`'s body.
+#[derive(Serialize)]
+struct AvoidRequest<'a> {
+    account: &'a str,
+    token: &'a str,
+}
+
+/// `POST /api/avoid`'s answer.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct AvoidAnswer {
+    avoid: Vec<String>,
+}
+
+/// The addresses the server says this player's game is not to send to: other addresses of the
+/// players its games reach through a relay, which each game announces to the other and the other
+/// probes, though only the relay carries the match. An address the server wrote that isn't an
+/// IPv4 address and port is left out.
+///
+/// # Errors
+/// What the server or the connection said, when it couldn't be asked (an older server has no such
+/// call).
+pub fn avoid(server: &str, account: &str, token: &str) -> Result<Vec<SocketAddrV4>, String> {
+    let answer = post_json(server, AVOID_PATH, &AvoidRequest { account, token })?;
+    let answer: AvoidAnswer = serde_json::from_slice(&answer).map_err(|e| format!("{AVOID_PATH}: {e}"))?;
+    Ok(answer.avoid.iter().filter_map(|a| a.parse().ok()).collect())
 }

@@ -171,6 +171,51 @@ impl Reachable {
 }
 
 static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
+/// The addresses the server says the game is not to send to (see [`api::avoid`]).
+static AVOID: Mutex<Vec<std::net::SocketAddrV4>> = Mutex::new(Vec::new());
+/// How often the server is asked, and how long after it can't be (an older server has no such
+/// call).
+const AVOID_EVERY: Duration = Duration::from_secs(3);
+const AVOID_AFTER_ERROR: Duration = Duration::from_secs(120);
+
+/// Whether the server says the game is not to send to `address`.
+#[must_use]
+pub fn avoided(address: std::net::SocketAddrV4) -> bool {
+    AVOID.try_lock().is_ok_and(|a| a.contains(&address))
+}
+
+/// Asks the server for the addresses the game is not to send to, every few seconds, for as long
+/// as the process runs; says in the log when the list changes.
+fn keep_avoiding(server: &str, account: &str, token: &str) {
+    let mut failed = false;
+    loop {
+        match api::avoid(server, account, token) {
+            Ok(list) => {
+                failed = false;
+                let mut now = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *now != list {
+                    if list.is_empty() {
+                        info!("The server no longer names addresses the game is not to send to");
+                    } else {
+                        info!(
+                            "The server names addresses the game is not to send to (players it reaches through the relay announce others that carry nothing): {}",
+                            list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                        );
+                    }
+                    *now = list;
+                }
+            }
+            Err(e) => {
+                if !failed {
+                    debug!("avoid list: {e}");
+                }
+                failed = true;
+                AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            }
+        }
+        thread::sleep(if failed { AVOID_AFTER_ERROR } else { AVOID_EVERY });
+    }
+}
 static STATUS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// What the client found so far (none before it has looked at the router).
@@ -228,6 +273,11 @@ fn update(change: impl FnOnce(&mut Connection)) {
 pub fn spawn(server: String, account: String, token: Option<String>, game_dir: Option<PathBuf>) {
     if let Some(dir) = game_dir {
         let _ = STATUS_PATH.set(dir.join(STATUS_FILE));
+    }
+    // Only with the player's own token: the server tells nothing about other players without it.
+    if let Some(token) = token.clone().filter(|t| crosscom_client_common::config::is_game_token(t)) {
+        let (server, account) = (server.clone(), account.clone());
+        let _ = thread::Builder::new().name("avoid list".into()).spawn(move || keep_avoiding(&server, &account, &token));
     }
     let started = thread::Builder::new().name("port forward".into()).spawn(move || run(&server, &account, token.as_deref()));
     if let Err(e) = started {

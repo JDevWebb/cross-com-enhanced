@@ -22,6 +22,10 @@ const RING: usize = 64;
 
 const SETTER: u32 = 1;
 const HANDLER: u32 = 2;
+/// The exe's own functions (see [`install_exe`]).
+const PEER_LIST: u32 = 3;
+const CLOSE: u32 = 4;
+const CLOSE_SLOTS: u32 = 5;
 
 /// One call: its number (written last), which place, and the registers and stack the game gave.
 struct Slot {
@@ -51,6 +55,9 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 /// Where each hook goes on to: the function as it was.
 static SETTER_ON: AtomicUsize = AtomicUsize::new(0);
 static HANDLER_ON: AtomicUsize = AtomicUsize::new(0);
+static PEER_LIST_ON: AtomicUsize = AtomicUsize::new(0);
+static CLOSE_ON: AtomicUsize = AtomicUsize::new(0);
+static CLOSE_SLOTS_ON: AtomicUsize = AtomicUsize::new(0);
 
 /// A call, from a hook's stub. `frame` is what the stub saved (see `stub!`): flags, EDI, ESI, EBP,
 /// ESP, EBX, EDX, ECX, EAX, then the return address and the first argument on the stack.
@@ -96,10 +103,65 @@ macro_rules! stub {
 }
 stub!(setter_stub, SETTER, SETTER_ON);
 stub!(handler_stub, HANDLER, HANDLER_ON);
+stub!(peer_list_stub, PEER_LIST, PEER_LIST_ON);
+stub!(close_stub, CLOSE, CLOSE_ON);
+stub!(close_slots_stub, CLOSE_SLOTS, CLOSE_SLOTS_ON);
+
+/// The exe's functions that build the list of addresses a game dials for a peer, and close a
+/// connection (as the game's build is known: virtual addresses before any relocation).
+const EXE_PEER_LIST: usize = 0x00a4_36a0;
+const EXE_CLOSE: usize = 0x005e_35c0;
+const EXE_CLOSE_SLOTS: usize = 0x005e_3650;
+
+/// Watches those three functions of the exe, the way the library's reason code is watched: each
+/// call goes in the ring (with its registers, its caller and the bytes of the peer object it was
+/// given) and is told of with the next. Only to see which of them runs when a match ends; nothing
+/// is changed. Once, for the whole run: the exe isn't unloaded. False if a hook couldn't be made.
+pub(crate) fn install_exe(delta: usize) -> bool {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    let mut ok = true;
+    DONE.call_once(|| {
+        for (at, stub, on) in [
+            (EXE_PEER_LIST, peer_list_stub as usize, &PEER_LIST_ON),
+            (EXE_CLOSE, close_stub as usize, &CLOSE_ON),
+            (EXE_CLOSE_SLOTS, close_slots_stub as usize, &CLOSE_SLOTS_ON),
+        ] {
+            // SAFETY: the known game build has a function's start at each of these.
+            let hook = unsafe { RawDetour::new(at.wrapping_add(delta) as *const (), stub as *const ()) };
+            let hook = match hook {
+                Ok(hook) => hook,
+                Err(e) => {
+                    warn!("The game's peer-address and connection-close code isn't traced: {e}");
+                    ok = false;
+                    continue;
+                }
+            };
+            // Where it goes on to is set before it's switched on.
+            on.store(std::ptr::from_ref(hook.trampoline()) as usize, Ordering::Relaxed);
+            if let Err(e) = unsafe { hook.enable() } {
+                warn!("The game's peer-address and connection-close code isn't traced: {e}");
+                ok = false;
+            }
+            // For good: the exe stays loaded.
+            std::mem::forget(hook);
+        }
+    });
+    ok
+}
+
+/// 0x30 bytes at `at` in hex, or what stops reading them (to see the addresses a peer object holds).
+fn bytes_at(at: usize) -> String {
+    match crate::memory::read(at, 0x30) {
+        Some(b) => b.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        None => "unreadable".to_string(),
+    }
+}
 
 /// The hooks of one load of the library.
 pub(crate) struct Trace {
     base: usize,
+    /// The setter's offset: where the hook's jump is.
+    setter: usize,
     /// Calls already told of.
     told: usize,
     /// Calls before these hooks were made.
@@ -130,6 +192,7 @@ impl Trace {
         }
         Some(Self {
             base,
+            setter,
             told: CALLS.load(Ordering::Relaxed),
             first: CALLS.load(Ordering::Relaxed),
             hooks,
@@ -161,6 +224,13 @@ impl Trace {
             let from_where = (ret as usize).wrapping_sub(self.base);
             out.push(match tag {
                 SETTER => format!("setter reason {eax:#x} screen {ecx:#x} state {arg:#x} from +{from_where:#x}"),
+                PEER_LIST => format!(
+                    "exe peer list: ecx {ecx:#x} arg {arg:#x} from exe {ret:#x}; at ecx+0x4a0 {}; at arg+0x4a0 {}",
+                    bytes_at(ecx as usize + 0x4a0),
+                    bytes_at(arg as usize + 0x4a0)
+                ),
+                CLOSE => format!("exe close: ecx {ecx:#x} arg {arg:#x} from exe {ret:#x}"),
+                CLOSE_SLOTS => format!("exe close of the slots: ecx {ecx:#x} arg {arg:#x} from exe {ret:#x}"),
                 _ => format!("handler esi {esi:#x} from +{from_where:#x}"),
             });
         }
@@ -168,6 +238,13 @@ impl Trace {
             return String::new();
         }
         format!(" [{count} call(s) of the library's reason code since the last: {}]", out.join("; "))
+    }
+
+    /// Whether the library at this base still has the hook at its setter: false when it was
+    /// unloaded and loaded again at the same place (a fresh image, with no hooks), which a poll for
+    /// its being gone can miss.
+    pub(crate) fn hooked(&self) -> bool {
+        crate::memory::read(self.base + self.setter, 1).is_some_and(|b| b[0] == 0xe9)
     }
 
     /// Whether there are calls not yet told of.
