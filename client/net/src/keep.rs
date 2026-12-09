@@ -171,17 +171,20 @@ impl Reachable {
 }
 
 static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
-/// The addresses the server says the game is not to send to (see [`api::avoid`]).
-static AVOID: Mutex<Vec<std::net::SocketAddrV4>> = Mutex::new(Vec::new());
-/// How often the server is asked, and how long after it can't be (an older server has no such
-/// call).
+/// The addresses the server says the game is not to send to (see [`api::avoid`]), and when it
+/// last said.
+static AVOID: Mutex<(Option<Instant>, Vec<std::net::SocketAddrV4>)> = Mutex::new((None, Vec::new()));
+/// How often the server is asked, how soon again when it couldn't be (the last list is kept), and
+/// how long a list is trusted without hearing again.
 const AVOID_EVERY: Duration = Duration::from_secs(3);
-const AVOID_AFTER_ERROR: Duration = Duration::from_secs(120);
+const AVOID_AFTER_ERROR: Duration = Duration::from_secs(5);
+const AVOID_TRUSTED: Duration = Duration::from_secs(90);
 
 /// Whether the server says the game is not to send to `address`.
 #[must_use]
 pub fn avoided(address: std::net::SocketAddrV4) -> bool {
-    AVOID.try_lock().is_ok_and(|a| a.contains(&address))
+    let list = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) && list.1.contains(&address)
 }
 
 /// Asks the server for the addresses the game is not to send to, every few seconds, for as long
@@ -191,9 +194,12 @@ fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
     loop {
         match api::avoid(server, account, token) {
             Ok(list) => {
+                if failed {
+                    debug!("avoid list: the server answers again");
+                }
                 failed = false;
                 let mut now = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *now != list {
+                if now.1 != list {
                     if list.is_empty() {
                         info!("The server no longer names addresses the game is not to send to");
                     } else {
@@ -202,15 +208,16 @@ fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
                             list.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
                         );
                     }
-                    *now = list;
+                    now.1 = list;
                 }
+                now.0 = Some(Instant::now());
             }
             Err(e) => {
+                // The last list is kept (and trusted for a while): an error is not "avoid nothing".
                 if !failed {
                     debug!("avoid list: {e}");
                 }
                 failed = true;
-                AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
             }
         }
         thread::sleep(if failed { AVOID_AFTER_ERROR } else { AVOID_EVERY });
