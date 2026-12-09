@@ -269,12 +269,17 @@ fn log_participants(logger: &Logger, viewer: u32, call: &str, participants: &[Ga
     }
 }
 
+/// Whether `u`, one of `mate`'s registered URLs, is the relay route itself.
+fn is_route_url(u: &StationURL, relayed: &crate::relay::RelayUrl, mate: u32) -> bool {
+    (u.address == relayed.url.address && u.port == relayed.url.port) || relayed.is(mate, u)
+}
+
 /// The addresses in `all` (a mate's registered URLs) a game is not to send to when the pair is
 /// on the relay `relayed`: every UDP one but the relay route, and (for two players behind one
 /// public address) the private ones. The route need not be in `all`: the mate may be homed on
 /// another node, and it is never what is avoided.
 fn avoided(all: &[StationURL], relayed: &crate::relay::RelayUrl, mate: u32, same_public: bool) -> Vec<String> {
-    let is_route = |u: &StationURL| (u.address == relayed.url.address && u.port == relayed.url.port) || relayed.is(mate, u);
+    let is_route = |u: &StationURL| is_route_url(u, relayed, mate);
     let kept_private = |u: &StationURL| same_public && !crate::relay::owns(mate, u) && !loopback(u) && private(u);
     all.iter()
         .filter(|u| u.scheme == "udp" && !is_route(u) && !kept_private(u))
@@ -288,12 +293,13 @@ fn avoided(all: &[StationURL], relayed: &crate::relay::RelayUrl, mate: u32, same
 /// from the player's own announcement and probes them all, and none of them carries the match.
 /// `client` is where the server sees `pid`'s game connect from, and `seen` its public address.
 /// With, for each address, the relay route of the player it belongs to (`address:port`): where
-/// a packet meant for the address goes instead. A game that announced
+/// a packet meant for the address goes instead; none when the route is one of that player's own
+/// registered addresses. A game that announced
 /// its direct addresses before the pair had a relay (the relay is only learned when a lobby
 /// forms) is dialled at them again when a match loads, and a client that sends them on to the
 /// route is answered there.
-pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<(String, String)> {
-    let mut avoid: Vec<(String, String)> = Vec::new();
+pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<(String, Option<String>)> {
+    let mut avoid: Vec<(String, Option<String>)> = Vec::new();
     if !trimming() {
         return avoid;
     }
@@ -302,7 +308,10 @@ pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: 
         let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
         let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else { continue };
         let same_public = sessions.seen(mate) == Some(seen);
-        let route = format!("{}:{}", relayed.url.address, relayed.url.port);
+        // The route is one of the mate's own registered addresses (the game already has a live
+        // connection to it, which redirected replies would starve): its other addresses are
+        // dropped, not sent on.
+        let route = (!all.iter().any(|u| is_route_url(u, &relayed, mate))).then(|| format!("{}:{}", relayed.url.address, relayed.url.port));
         for text in avoided(&all, &relayed, mate, same_public) {
             if !avoid.iter().any(|(t, _)| *t == text) {
                 avoid.push((text, route.clone()));
@@ -1220,5 +1229,8 @@ mod tests {
         assert_eq!(avoided(&with_route, &relay, 7, false), vec!["141.164.50.35:21032"]);
         let house = vec![url("192.168.1.20", 2346), url("203.0.113.9", 2346)];
         assert_eq!(avoided(&house, &relay, 7, true), vec!["203.0.113.9:2346"]);
+        // The route among the mate's own addresses: its game already talks to it.
+        assert!(all.iter().all(|u| !is_route_url(u, &relay, 7)));
+        assert!(with_route.iter().any(|u| is_route_url(u, &relay, 7)));
     }
 }

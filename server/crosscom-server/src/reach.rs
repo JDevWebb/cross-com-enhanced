@@ -307,7 +307,7 @@ impl Reach {
         let pairs = crate::game_session::avoid_routes(&self.sessions, pid, client, seen);
         let list: Vec<&str> = pairs.iter().map(|(a, _)| a.as_str()).collect();
         let routes: serde_json::Map<String, serde_json::Value> =
-            pairs.iter().map(|(a, r)| (a.clone(), json!(r))).collect();
+            pairs.iter().filter_map(|(a, r)| r.as_ref().map(|r| (a.clone(), json!(r)))).collect();
         ("200 OK", json!({ "avoid": list, "routes": routes }).to_string())
     }
 
