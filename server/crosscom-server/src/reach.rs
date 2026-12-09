@@ -279,7 +279,8 @@ impl Reach {
     }
 
     /// `POST /api/avoid` from `client` with `body`: the addresses the player's game is not to send
-    /// to, as `{"avoid": ["203.0.113.7:2346", ...]}`. Those are the other addresses of players
+    /// to, as `{"avoid": ["203.0.113.7:2346", ...], "routes": {"203.0.113.7:2346": "relay:port"}}` (each with the relay
+    /// route a packet for it goes to instead). Those are the other addresses of players
     /// its pair of games reaches through a relay: each game announces its own addresses to the
     /// other, and the other probes them all, and one that carries nothing ends the match. Only
     /// for the player the token proves (the list tells where other players are).
@@ -303,8 +304,11 @@ impl Reach {
         let Some(pid) = proven else {
             return error("401 Unauthorized", "not this account's token, nor from where its game is");
         };
-        let list = crate::game_session::avoid_for(&self.sessions, pid, client, seen);
-        ("200 OK", json!({ "avoid": list }).to_string())
+        let pairs = crate::game_session::avoid_routes(&self.sessions, pid, client, seen);
+        let list: Vec<&str> = pairs.iter().map(|(a, _)| a.as_str()).collect();
+        let routes: serde_json::Map<String, serde_json::Value> =
+            pairs.iter().map(|(a, r)| (a.clone(), json!(r))).collect();
+        ("200 OK", json!({ "avoid": list, "routes": routes }).to_string())
     }
 
     /// Whether `pid`'s game announced `local` as one of its peer-to-peer sockets (a `udp` station

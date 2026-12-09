@@ -287,8 +287,13 @@ fn avoided(all: &[StationURL], relayed: &crate::relay::RelayUrl, mate: u32, same
 /// registered addresses other than the relay route (see [`trim_to_route`]): the game takes them
 /// from the player's own announcement and probes them all, and none of them carries the match.
 /// `client` is where the server sees `pid`'s game connect from, and `seen` its public address.
-pub(crate) fn avoid_for(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<String> {
-    let mut avoid = Vec::new();
+/// With, for each address, the relay route of the player it belongs to (`address:port`): where
+/// a packet meant for the address goes instead. A game that announced
+/// its direct addresses before the pair had a relay (the relay is only learned when a lobby
+/// forms) is dialled at them again when a match loads, and a client that sends them on to the
+/// route is answered there.
+pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<(String, String)> {
+    let mut avoid: Vec<(String, String)> = Vec::new();
     if !trimming() {
         return avoid;
     }
@@ -297,9 +302,10 @@ pub(crate) fn avoid_for(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpA
         let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
         let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else { continue };
         let same_public = sessions.seen(mate) == Some(seen);
+        let route = format!("{}:{}", relayed.url.address, relayed.url.port);
         for text in avoided(&all, &relayed, mate, same_public) {
-            if !avoid.contains(&text) {
-                avoid.push(text);
+            if !avoid.iter().any(|(t, _)| *t == text) {
+                avoid.push((text, route.clone()));
             }
         }
     }
