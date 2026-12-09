@@ -153,6 +153,12 @@ impl NatTraversal {
         }
         // Asking to reach a host whose session a search offered: the caller chose it. Noted for
         // every target first, as the game asks for the session's members and its host at once.
+        info!(
+            logger,
+            "{caller:#x} asked for probes: targets {}; its own stations {}",
+            targets.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
+            stations.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+        );
         for url in targets {
             let target = url
                 .params

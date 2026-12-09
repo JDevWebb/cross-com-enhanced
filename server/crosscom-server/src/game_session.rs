@@ -262,6 +262,13 @@ pub(crate) fn private(url: &StationURL) -> bool {
     }
 }
 
+/// Tells the log which addresses each participant was given to `viewer` (what the game dials).
+fn log_participants(logger: &Logger, viewer: u32, call: &str, participants: &[GameSessionParticipant]) {
+    for p in participants.iter().filter(|p| p.pid != viewer) {
+        info!(logger, "{viewer:#x} is given {:#x}'s addresses ({call}): {}", p.pid, urls_text(&p.station_urls.0));
+    }
+}
+
 impl GameSessions {
     /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
     /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay
@@ -819,7 +826,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
 
     fn get_participants(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: GetParticipantsRequest,
@@ -835,7 +842,8 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             .skip(range.offset as usize)
             .take(range.size as usize)
             .map(|&p| self.participant(Viewer::of(ci), &session, p))
-            .collect();
+            .collect::<Vec<_>>();
+        log_participants(logger, pid, "participants", &participants);
         Ok(GetParticipantsResponse {
             participants: QList(participants),
         })
@@ -945,7 +953,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
 
     fn get_participants_urls(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: GetParticipantsUrLsRequest,
@@ -961,7 +969,8 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             .filter(|p| session.participants.contains(p))
             .take(MAX_RESULTS)
             .map(|&p| self.participant(Viewer::of(ci), &session, p))
-            .collect();
+            .collect::<Vec<_>>();
+        log_participants(logger, pid, "participants' urls", &participants);
         Ok(GetParticipantsUrLsResponse {
             participants: QList(participants),
         })
