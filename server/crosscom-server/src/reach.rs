@@ -44,6 +44,8 @@ const REACH_PREFIX: &[u8] = b"crosscom-reach ";
 /// then renews its forward every 10 minutes; its connection test calls each once.
 const FORWARDS_PER_MINUTE: u32 = 30;
 const REACHES_PER_MINUTE: u32 = 4;
+/// A client asks for its avoid list every 3 s (20 a minute); this lets 30 clients at one address.
+const AVOIDS_PER_MINUTE: u32 = 600;
 /// Addresses counted at once.
 const MAX_COUNTED: usize = 10_000;
 
@@ -254,13 +256,35 @@ impl Reach {
         (("200 OK", answer), matched)
     }
 
+    /// Whether `client` may ask for its avoid list now: of its own, not the router reports': a
+    /// client asks every few seconds, and players behind one public address (a house, a carrier's
+    /// NAT) ask together.
+    fn allow_avoid(&self, client: IpAddr) -> bool {
+        static ASKED: Mutex<Option<HashMap<IpAddr, (Instant, u32)>>> = Mutex::new(None);
+        let now = Instant::now();
+        let mut asked = ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let asked = asked.get_or_insert_with(HashMap::new);
+        if asked.len() >= MAX_COUNTED {
+            asked.retain(|_, (since, _)| now.duration_since(*since) < Duration::from_secs(60));
+            if asked.len() >= MAX_COUNTED {
+                return false;
+            }
+        }
+        let entry = asked.entry(client).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(60) {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= AVOIDS_PER_MINUTE
+    }
+
     /// `POST /api/avoid` from `client` with `body`: the addresses the player's game is not to send
     /// to, as `{"avoid": ["203.0.113.7:2346", ...]}`. Those are the other addresses of players
     /// its pair of games reaches through a relay: each game announces its own addresses to the
     /// other, and the other probes them all, and one that carries nothing ends the match. Only
     /// for the player the token proves (the list tells where other players are).
     pub fn avoid(&self, client: IpAddr, body: &[u8]) -> Answer {
-        if !self.allow(client, false) {
+        if !self.allow_avoid(client) {
             return error("429 Too Many Requests", "too many requests from here; try again later");
         }
         let Ok(request) = serde_json::from_slice::<AvoidRequest>(body) else {

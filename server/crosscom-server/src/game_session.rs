@@ -269,6 +269,19 @@ fn log_participants(logger: &Logger, viewer: u32, call: &str, participants: &[Ga
     }
 }
 
+/// The addresses in `all` (a mate's registered URLs) a game is not to send to when the pair is
+/// on the relay `relayed`: every UDP one but the relay route, and (for two players behind one
+/// public address) the private ones. The route need not be in `all`: the mate may be homed on
+/// another node, and it is never what is avoided.
+fn avoided(all: &[StationURL], relayed: &crate::relay::RelayUrl, mate: u32, same_public: bool) -> Vec<String> {
+    let is_route = |u: &StationURL| (u.address == relayed.url.address && u.port == relayed.url.port) || relayed.is(mate, u);
+    let kept_private = |u: &StationURL| same_public && !crate::relay::owns(mate, u) && !loopback(u) && private(u);
+    all.iter()
+        .filter(|u| u.scheme == "udp" && !is_route(u) && !kept_private(u))
+        .map(|u| format!("{}:{}", u.address, u.port))
+        .collect()
+}
+
 /// The addresses `pid`'s game is not to send to, as `address:port`: for each player it shares a
 /// session with and reaches through a relay (a pair on the same relay node), that player's
 /// registered addresses other than the relay route (see [`trim_to_route`]): the game takes them
@@ -284,9 +297,7 @@ pub(crate) fn avoid_for(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpA
         let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
         let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else { continue };
         let same_public = sessions.seen(mate) == Some(seen);
-        let kept = trim_to_route(all.clone(), &relayed, mate, same_public);
-        for url in all.iter().filter(|u| u.scheme == "udp" && !kept.iter().any(|k| k.address == u.address && k.port == u.port)) {
-            let text = format!("{}:{}", url.address, url.port);
+        for text in avoided(&all, &relayed, mate, same_public) {
             if !avoid.contains(&text) {
                 avoid.push(text);
             }
@@ -1189,5 +1200,19 @@ mod tests {
         let relay = node("139.180.170.19", 21033);
         let urls = vec![url("203.0.113.9", 2346)];
         assert_eq!(trim_to_route(urls, &relay, 7, false).len(), 1);
+    }
+
+    /// A mate homed on another node than the pair's relay (it registered only that node's URL and
+    /// its own network's): both are avoided; the pair's relay address, which its list doesn't
+    /// hold, is not in the answer. Housemates keep their own-network address.
+    #[test]
+    fn the_avoid_list_holds_every_address_but_the_relay_route() {
+        let relay = node("139.180.170.19", 21033);
+        let all = vec![url("141.164.50.35", 21032), url("10.99.0.2", 2346)];
+        assert_eq!(avoided(&all, &relay, 7, false), vec!["141.164.50.35:21032", "10.99.0.2:2346"]);
+        let with_route = vec![url("141.164.50.35", 21032), url("139.180.170.19", 21033)];
+        assert_eq!(avoided(&with_route, &relay, 7, false), vec!["141.164.50.35:21032"]);
+        let house = vec![url("192.168.1.20", 2346), url("203.0.113.9", 2346)];
+        assert_eq!(avoided(&house, &relay, 7, true), vec!["203.0.113.9:2346"]);
     }
 }
