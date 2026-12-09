@@ -321,6 +321,27 @@ pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: 
     avoid
 }
 
+/// For each player `pid` shares a session with and reaches through a relay: that player's
+/// connection ID (the `RVCID` its game announces in its URLs) and the relay route to it
+/// (`address:port`). The game dials a peer by that ID when a match loads, at the addresses the
+/// peer announced; a client that knows the ID puts the route there.
+pub(crate) fn route_by_rvcid(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<(String, String)> {
+    let mut routes: Vec<(String, String)> = Vec::new();
+    if !trimming() {
+        return routes;
+    }
+    for mate in sessions.mates(pid) {
+        let all = sessions.urls(mate);
+        let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
+        let Some(rvcid) = all.iter().find_map(|u| u.params.get("RVCID").cloned()) else { continue };
+        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else { continue };
+        if !routes.iter().any(|(r, _)| *r == rvcid) {
+            routes.push((rvcid, format!("{}:{}", relayed.url.address, relayed.url.port)));
+        }
+    }
+    routes
+}
+
 impl GameSessions {
     /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
     /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay

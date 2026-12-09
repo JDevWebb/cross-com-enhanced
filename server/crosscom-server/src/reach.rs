@@ -308,7 +308,11 @@ impl Reach {
         let list: Vec<&str> = pairs.iter().map(|(a, _)| a.as_str()).collect();
         let routes: serde_json::Map<String, serde_json::Value> =
             pairs.iter().filter_map(|(a, r)| r.as_ref().map(|r| (a.clone(), json!(r)))).collect();
-        ("200 OK", json!({ "avoid": list, "routes": routes }).to_string())
+        let rvcids: serde_json::Map<String, serde_json::Value> = crate::game_session::route_by_rvcid(&self.sessions, pid, client, seen)
+            .into_iter()
+            .map(|(id, route)| (id, json!(route)))
+            .collect();
+        ("200 OK", json!({ "avoid": list, "routes": routes, "rvcids": rvcids }).to_string())
     }
 
     /// Whether `pid`'s game announced `local` as one of its peer-to-peer sockets (a `udp` station
