@@ -71,7 +71,9 @@ struct ForwardRequest {
 #[serde(deny_unknown_fields)]
 struct AvoidRequest {
     account: String,
-    token: String,
+    /// The game token, when the client has one (an older setup signs in with its password).
+    #[serde(default)]
+    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -265,16 +267,18 @@ impl Reach {
             return error("400 Bad Request", "expected {\"account\", \"token\"}");
         };
         let account = request.account.trim();
-        let proven = self
-            .accounts
-            .pid(account)
-            .ok()
-            .flatten()
-            .filter(|&pid| self.accounts.token_owner(account, &request.token).ok().flatten() == Some(pid));
-        let Some(pid) = proven else {
-            return error("401 Unauthorized", "the token is not this account's");
-        };
         let seen = crate::here::seen(std::net::SocketAddr::new(client, 0)).ip();
+        // The player the account names, when the token is theirs, or their game is seen at the
+        // address the call comes from (as `forward` takes a report: anyone behind that address
+        // can name the player, and what they get is where the player's session mates are, which
+        // the player's own game is told).
+        let proven = self.accounts.pid(account).ok().flatten().filter(|&pid| {
+            request.token.as_deref().is_some_and(|t| self.accounts.token_owner(account, t).ok().flatten() == Some(pid))
+                || self.sessions.seen(pid) == Some(seen)
+        });
+        let Some(pid) = proven else {
+            return error("401 Unauthorized", "not this account's token, nor from where its game is");
+        };
         let list = crate::game_session::avoid_for(&self.sessions, pid, client, seen);
         ("200 OK", json!({ "avoid": list }).to_string())
     }
