@@ -71,6 +71,10 @@ static SEEN: Mutex<Option<(Vec<u8>, u8)>> = Mutex::new(None);
 /// (the server is asked again at once when the table it has is stale).
 const WAIT: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// How long the game is held at the dial itself: the table is polled all along, so it is only stale
+/// then when the server isn't answering, and waiting longer than this would only hold the game.
+const DIAL_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
+
 /// How much of the message is read: the message is at most 4 + 0x104 bytes, and a byte after.
 const READ: usize = 0x110;
 
@@ -101,6 +105,10 @@ extern "C" fn substitute(frame: *const u32) {
     let Some(message) = crate::memory::peek_u32(holder).map(|p| p as usize).filter(|&p| p != 0) else {
         return;
     };
+    // A list that can't be read is no list: the dial must not re-feed an earlier one.
+    if let Ok(mut seen) = SEEN.lock() {
+        *seen = None;
+    }
     let mut bytes = vec![0u8; READ];
     if !crate::memory::read_into(message, &mut bytes) {
         return;
@@ -165,7 +173,7 @@ extern "C" fn refeed(frame: *const u32) {
             }
         }
     }
-    let Some((bytes, index)) = SEEN.lock().ok().and_then(|seen| seen.clone()) else {
+    let Some((bytes, index)) = SEEN.lock().ok().and_then(|mut seen| seen.take()) else {
         return;
     };
     let Some((id, count)) = crate::route_text::identify(&bytes) else {
@@ -173,10 +181,10 @@ extern "C" fn refeed(frame: *const u32) {
     };
     let live = (crate::memory::peek_u32(ses + 0x1a00), crate::memory::peek_u32(ses + 0x1a1c));
     if live != (Some(id), Some(u32::from(count))) {
-        info!("Peer {id}: the game's address list isn't the last one it was sent ({live:x?}), left as it is");
+        info!("Peer {id}: the game's address list isn't the last one it was sent ({live:?}), left as it is");
         return;
     }
-    let Some(done) = crate::route_text::rewrite(&bytes, |id| crosscom_client_net::keep::route_when_fresh(id, WAIT)) else {
+    let Some(done) = crate::route_text::rewrite(&bytes, |id| crosscom_client_net::keep::route_when_fresh(id, DIAL_WAIT)) else {
         return;
     };
     let mut copy = bytes;

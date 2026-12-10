@@ -74,7 +74,8 @@ fn parse(msg: &[u8]) -> Option<(Vec<&str>, usize)> {
         urls.push(std::str::from_utf8(&text[..len - 1]).ok()?);
         at += 4 + len;
     }
-    Some((urls, at - 4))
+    // The trailing byte has to be there too.
+    (at < msg.len()).then_some((urls, at - 4))
 }
 
 /// The connection ID in the address list `msg` (the longest URL that has one), and how many URLs
