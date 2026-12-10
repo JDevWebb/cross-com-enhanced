@@ -983,7 +983,12 @@ impl Sessions {
             // and only while a search could still offer it.
             let reaches = |w: u32, m: u32| s.wanting.contains(&w) && s.joined(m) && !s.private.contains(&m) && s.matches(&[]);
             let invited = s.invited.iter().any(|i| i.pid == a && i.at.elapsed() < INVITED_FOR) && s.joined(b);
-            reaches(a, b) || reaches(b, a) || invited
+            // Two players who chose the same open session reach each other: the host adds them a
+            // moment apart, and a game that asks to probe the other before that is refused for
+            // good (it fails the dial at match load at once, without asking again). Either could
+            // join it, which would give the same reach.
+            let both_chose = s.wanting.contains(&a) && s.wanting.contains(&b) && s.matches(&[]);
+            reaches(a, b) || reaches(b, a) || invited || both_chose
         })
     }
 
@@ -1694,14 +1699,16 @@ mod tests {
     }
 
     #[test]
-    fn two_players_merely_wanting_a_session_dont_share_it() {
+    fn two_players_who_chose_the_same_open_session_share_it_before_the_host_adds_them() {
         let sessions = Sessions::default();
         let key = sessions.create(10, 1, &[(3, 12)]).unwrap();
         for p in [12, 13] {
             sessions.offer(key, p);
             sessions.choose(p, 10);
         }
-        assert!(!sessions.share(12, 13));
+        assert!(sessions.share(12, 13), "both chose it: either could join");
+        assert!(!sessions.share(12, 14), "a player who chose nothing");
+        assert!(!sessions.share(14, 13), "either way round");
     }
 
     #[test]
