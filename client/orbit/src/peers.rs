@@ -26,8 +26,12 @@ use crate::wire::Counts;
 
 /// Sending with no answer for this long: the player can't be reached.
 const NO_ANSWER: Duration = Duration::from_secs(10);
-/// Heard from, then nothing for this long: gone quiet.
-const QUIET: Duration = Duration::from_secs(8);
+/// The game's idle link pings every 10 s (the layer's default, which the game keeps), so a link
+/// that is only idle has a gap of up to about that; the line below is for what is longer.
+const GAME_PING: Duration = Duration::from_secs(10);
+/// Heard from, then nothing for this long: gone quiet. The game's ping interval and a margin for
+/// a late or lost one, so a healthy idle link never counts.
+const QUIET: Duration = Duration::from_secs(12);
 /// Nothing either way for this long: done with, and summed up.
 const FORGET: Duration = Duration::from_secs(60);
 /// The most players tracked at once (anyone can send to the game's socket).
@@ -241,6 +245,11 @@ impl Tracker {
         self.peers.get_mut(&peer)
     }
 
+    /// Whether `peer` is one already seen (sent to or heard from).
+    pub(crate) fn knows(&self, peer: SocketAddrV4) -> bool {
+        self.peers.contains_key(&peer)
+    }
+
     /// The game sent `packet` to `peer`.
     pub(crate) fn sent(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize) {
         if self.checks.contains(&peer) {
@@ -367,7 +376,13 @@ pub(crate) fn line(event: &Event, who: impl Fn(SocketAddrV4) -> String) -> Strin
             who(peer),
             secs(after)
         ),
-        Event::Quiet { peer, after, quiet } => format!("Peer {}: went quiet after {} connected (nothing for {})", who(peer), secs(after), secs(quiet)),
+        Event::Quiet { peer, after, quiet } => format!(
+            "Peer {}: went quiet after {} connected (no packet from it for {}, more than the game's {} idle ping plus a margin)",
+            who(peer),
+            secs(after),
+            secs(quiet),
+            secs(GAME_PING)
+        ),
         Event::Back { peer, gap } => format!("Peer {}: heard from again after {} quiet", who(peer), secs(gap)),
         Event::Done { peer, sent, heard, lasted, wire } => {
             let mut s = format!("Peer {}: done ({sent} packets sent, {heard} received, over {})", who(peer), secs(lasted));
@@ -534,7 +549,7 @@ mod hooks {
         if unsafe { getsockname(s, name.as_mut_ptr(), &raw mut len) } != 0 {
             return false;
         }
-        u16::from_le_bytes([name[0], name[1]]) == AF_INET && u16::from_be_bytes([name[2], name[3]]) == crosscom_client_net::keep::GAME_PEER_PORT
+        u16::from_le_bytes([name[0], name[1]]) == AF_INET && u16::from_be_bytes([name[2], name[3]]) == crosscom_client_net::keep::peer_port()
     }
 
     /// Runs `f` (this module's counting) leaving the thread's last error as it was. The game reads
@@ -557,8 +572,25 @@ mod hooks {
         crate::memory::read(data, len.min(super::READ_BYTES)).unwrap_or_default()
     }
 
+    /// The code that made the call: the return addresses up the stack, as the exe asks for its
+    /// addresses (the exe's relocation taken off), for the line telling of a first send.
+    fn callers() -> String {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [std::ptr::null_mut::<c_void>(); 12];
+        // SAFETY: `frames` holds the 12 pointers asked for.
+        let got = unsafe { RtlCaptureStackBackTrace(2, 12, frames.as_mut_ptr(), std::ptr::null_mut()) };
+        let delta = crate::memory::exe_base_delta().unwrap_or(0);
+        frames[..usize::from(got)].iter().map(|f| format!("{:#x}", (*f as usize).wrapping_sub(delta))).collect::<Vec<_>>().join(" ")
+    }
+
     fn sent(s: Socket, to: *const u8, len: i32, data: usize, size: usize) {
         if let Some(peer) = address(to, usize::try_from(len).unwrap_or(0)).filter(|_| is_peer_socket(s)) {
+            // The first send to an address: which code of the game made it.
+            let mut new = false;
+            with(|t| new = !t.knows(peer));
+            if new {
+                info!("Peer {peer}: its first packet is sent from the game's code, calls up the stack (exe addresses): {}", callers());
+            }
             let packet = head(data, size);
             with(|t| t.sent(peer, Instant::now(), &packet, size));
         }
@@ -568,6 +600,7 @@ mod hooks {
         if let Some(peer) = address(from, SOCKADDR_IN).filter(|_| is_peer_socket(s)) {
             let packet = head(data, size);
             with(|t| t.heard(peer, Instant::now(), &packet, size));
+            restore_source(from);
         }
     }
 
@@ -660,23 +693,123 @@ mod hooks {
         }
     }
 
+    /// Whether a send from the peer socket to `to` is one the server says not to make (see
+    /// `keep::avoided`): it's not sent, and the first of each is told of.
+    fn not_sent(s: Socket, to: *const u8, tolen: i32) -> bool {
+        let Some(peer) = address(to, usize::try_from(tolen).unwrap_or(0)).filter(|_| is_peer_socket(s)) else {
+            return false;
+        };
+        if !crosscom_client_net::keep::avoided(peer) || crosscom_client_net::keep::route_of(peer).is_some() {
+            return false;
+        }
+        static TOLD: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
+        let mut told = TOLD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !told.contains(&peer) && told.len() < 64 {
+            told.push(peer);
+            info!("Peer {peer}: not sent to: the server says no match packets go there (the other player is reached through the relay)");
+        }
+        true
+    }
+
+
+    /// Addresses the game was sent to by way of a relay route (the route and the address the game
+    /// dialled).
+    static REDIRECTED: Mutex<Vec<(SocketAddrV4, SocketAddrV4)>> = Mutex::new(Vec::new());
+    /// Routes the game itself sent to after sends to another address were redirected there (it
+    /// dialled the route, as the match loads): what comes from them is from them, not from the
+    /// address the game dialled earlier, whose connection is the older one and ends.
+    static DIALLED_ROUTES: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
+    /// Address buffers for sends redirected (kept for a while: an overlapped send may read its
+    /// address after the call returns).
+    static ROUTE_BUFS: Mutex<(usize, Vec<Box<[u8; SOCKADDR_IN]>>)> = Mutex::new((0, Vec::new()));
+
+    /// Where a send from the peer socket to `to` really goes: for an address the server names a
+    /// relay route for, a copy of the address with the route's in it (and the game's address kept
+    /// to put back on what comes from the route); else `to` itself.
+    fn redirect(s: Socket, to: *const u8, tolen: i32) -> *const u8 {
+        let Some(peer) = address(to, usize::try_from(tolen).unwrap_or(0)).filter(|_| is_peer_socket(s)) else {
+            return to;
+        };
+        let Some(route) = crosscom_client_net::keep::route_of(peer) else {
+            let redirected_there = REDIRECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(r, _)| *r == peer);
+            if redirected_there {
+                let mut dialled = DIALLED_ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !dialled.contains(&peer) && dialled.len() < 64 {
+                    dialled.push(peer);
+                    info!("Peer {peer}: the game now sends to this relay route itself; what comes from it is left as from it");
+                }
+            }
+            return to;
+        };
+        let Some(mut bytes) = crate::memory::read(to as usize, SOCKADDR_IN) else {
+            return to;
+        };
+        bytes[2..4].copy_from_slice(&route.port().to_be_bytes());
+        bytes[4..8].copy_from_slice(&route.ip().octets());
+        let mut redirected = REDIRECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !redirected.contains(&(route, peer)) && redirected.len() < 64 {
+            redirected.push((route, peer));
+            info!("Peer {peer}: sent through the relay at {route} instead (the other player is reached there)");
+        }
+        drop(redirected);
+        let mut bufs = ROUTE_BUFS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = bufs.0;
+        bufs.0 = (at + 1) % 256;
+        let mut buf = Box::new([0u8; SOCKADDR_IN]);
+        buf.copy_from_slice(&bytes[..SOCKADDR_IN]);
+        let pointer = buf.as_ptr();
+        if at < bufs.1.len() {
+            bufs.1[at] = buf;
+        } else {
+            bufs.1.push(buf);
+        }
+        pointer
+    }
+
+    /// What came from `from` is from a relay route the game's sends were redirected to: it is put
+    /// as from the address the game dialled. (When the game also sent to the route itself, in a
+    /// lobby that ended at the same relay port, the game's older connection there is the one that
+    /// ends when the match loads.)
+    fn restore_source(from: *const u8) {
+        let Some(source) = address(from, SOCKADDR_IN) else { return };
+        let dialled = {
+            let redirected = REDIRECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            redirected.iter().find(|(route, _)| *route == source).map(|(_, peer)| *peer)
+        };
+        let Some(peer) = dialled else { return };
+        if DIALLED_ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&source) {
+            return;
+        }
+        // SAFETY: the game's own address buffer for this receive (a SOCKADDR_IN or larger).
+        unsafe {
+            let at = from.cast_mut();
+            std::ptr::copy_nonoverlapping(peer.port().to_be_bytes().as_ptr(), at.add(2), 2);
+            std::ptr::copy_nonoverlapping(peer.ip().octets().as_ptr(), at.add(4), 4);
+        }
+    }
+
     fn send_to(s: Socket, buf: *const u8, len: i32, flags: i32, to: *const u8, tolen: i32) -> i32 {
+        if not_sent(s, to, tolen) {
+            return len;
+        }
         let mut split = None;
+        let mut real = to;
         quietly(|| {
-            hello_first(s, to, tolen);
+            real = redirect(s, to, tolen);
+            hello_first(s, real, tolen);
             sent(s, to, tolen, buf as usize, usize::try_from(len).unwrap_or(0));
             split = pieces(s, buf as usize, usize::try_from(len).unwrap_or(0), to, tolen);
         });
         if let Some(split) = split {
             for piece in &split {
-                let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags, to, tolen) };
+                let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags, real, tolen) };
                 if r == SOCKET_ERROR {
                     return r;
                 }
             }
             return len;
         }
-        unsafe { SendTo.call(s, buf, len, flags, to, tolen) }
+        unsafe { SendTo.call(s, buf, len, flags, real, tolen) }
     }
 
     fn recv_from(s: Socket, buf: *mut u8, len: i32, flags: i32, from: *mut u8, fromlen: *mut i32) -> i32 {
@@ -705,9 +838,24 @@ mod hooks {
 
     #[allow(clippy::too_many_arguments)]
     fn wsa_send_to(s: Socket, bufs: *const c_void, count: u32, sent_bytes: *mut u32, flags: u32, to: *const u8, tolen: i32, ov: *mut c_void, done: *const c_void) -> i32 {
+        if not_sent(s, to, tolen) {
+            // As if it went: the bytes the game gave, and (with a completion routine or an
+            // OVERLAPPED) nothing left for it to wait for.
+            let n = wsabuf(bufs, count).map_or(0, |(_, len)| u32::try_from(len).unwrap_or(0));
+            if !sent_bytes.is_null() {
+                // SAFETY: the game's own out-parameter, valid for this call.
+                unsafe { *sent_bytes = n };
+            }
+            if !ov.is_null() {
+                set_done(ov, n as usize);
+            }
+            return 0;
+        }
         let mut split = None;
+        let mut real = to;
         quietly(|| {
-            hello_first(s, to, tolen);
+            real = redirect(s, to, tolen);
+            hello_first(s, real, tolen);
             let (data, size) = wsabuf(bufs, count).unwrap_or((0, 0));
             sent(s, to, tolen, data, size);
             let mut sending = SENDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -721,13 +869,13 @@ mod hooks {
             }
         });
         let Some((whole, mut split)) = split else {
-            return unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, to, tolen, ov, done) };
+            return unsafe { WsaSendTo.call(s, bufs, count, sent_bytes, flags, real, tolen, ov, done) };
         };
         // All but the last piece at once; the last with the game's OVERLAPPED, which tells the game
         // when it's sent.
         let last = split.pop().expect("a packet in pieces has two or more");
         for piece in &split {
-            let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags as i32, to, tolen) };
+            let r = unsafe { SendTo.call(s, piece.as_ptr(), piece.len() as i32, flags as i32, real, tolen) };
             if r == SOCKET_ERROR {
                 return r;
             }
@@ -750,13 +898,13 @@ mod hooks {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_or_insert_with(HashMap::new)
                 .insert(ov as usize, kept);
-            let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, to, tolen, ov, done) };
+            let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, real, tolen, ov, done) };
             if result == 0 {
                 told_sent(sent_bytes, ov, whole);
             }
             return result;
         }
-        let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, to, tolen, ov, done) };
+        let result = unsafe { WsaSendTo.call(s, at, 1, sent_bytes, flags, real, tolen, ov, done) };
         drop(kept);
         if result == 0 {
             told_sent(sent_bytes, ov, whole);
@@ -1093,6 +1241,31 @@ mod tests {
                 gap: QUIET + Duration::from_secs(2)
             }]
         );
+    }
+
+    #[test]
+    fn an_idle_link_pinging_every_ten_seconds_is_not_quiet() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let peer = at("203.0.113.7:2346");
+        t.sent(peer, start, &[], 20);
+        t.heard(peer, start + Duration::from_secs(1), &[], 20);
+        t.tick(start + Duration::from_secs(1));
+        // Nothing but the game's own ping, every GAME_PING (and the game's answer to ours).
+        let mut at_s = 1;
+        for _ in 0..6 {
+            at_s += GAME_PING.as_secs();
+            for second in at_s - GAME_PING.as_secs() + 1..at_s {
+                assert_eq!(t.tick(start + Duration::from_secs(second)), vec![], "no quiet line {second} s in");
+            }
+            t.heard(peer, start + Duration::from_secs(at_s), &[], 20);
+        }
+        assert!(QUIET > GAME_PING, "longer than the ping it is measured against");
+        // A late ping (2 s) is within the margin too; a missed one is not.
+        let last = start + Duration::from_secs(at_s);
+        assert_eq!(t.tick(last + GAME_PING + Duration::from_secs(1)), vec![]);
+        let said = t.tick(last + QUIET);
+        assert!(matches!(said.as_slice(), [Event::Quiet { .. }]), "{said:?}");
     }
 
     #[test]

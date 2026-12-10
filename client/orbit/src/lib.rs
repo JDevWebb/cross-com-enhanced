@@ -28,9 +28,13 @@ mod memory;
 #[cfg(windows)]
 mod net;
 #[cfg(all(windows, target_arch = "x86"))]
+mod net_trace;
+#[cfg(all(windows, target_arch = "x86"))]
 mod orbit;
 #[cfg(windows)]
 mod overlay;
+#[cfg(all(windows, target_arch = "x86"))]
+mod peer_port;
 #[cfg(any(test, windows))]
 mod peers;
 #[cfg(all(windows, target_arch = "x86"))]
@@ -39,6 +43,10 @@ mod punkbuster_state;
 mod quick_match;
 #[cfg(all(windows, target_arch = "x86"))]
 mod reason_trace;
+#[cfg(all(windows, target_arch = "x86"))]
+mod route_dial;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+mod route_text;
 #[cfg(any(test, windows))]
 mod split;
 #[cfg(all(windows, target_arch = "x86"))]
@@ -207,6 +215,8 @@ fn start() {
     #[cfg(target_arch = "x86")]
     late_signin::install();
     lobby_join::install();
+    #[cfg(target_arch = "x86")]
+    net_trace::install();
     if CONFIG.get().is_some_and(|c| c.skip_intro_videos) {
         video::install();
     }
@@ -220,6 +230,8 @@ fn start() {
         quick_match::install(players);
     }
     peers::install(CONFIG.get().and_then(|c| c.server.clone()).filter(|s| !s.trim().is_empty()));
+    #[cfg(all(windows, target_arch = "x86"))]
+    route_dial::install();
     logs::start(dir, config());
     overlay::start(config());
     // The router's forward for the game's peer-to-peer port, on a thread of its own.

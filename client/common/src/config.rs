@@ -64,6 +64,9 @@ pub struct Config {
     /// Trace which code of the game's AI library sets the reason a lobby is left for (on unless
     /// set to false). It hooks two of the library's functions while the game runs; a PC where
     /// that ever went wrong can turn it off here. The log then still says the reason's number.
+    /// The same setting covers the trace of a host's refusals of joiners (`net_trace`: which part
+    /// of the game's session code sent a joiner away, with the host's open slots and reservations
+    /// at that moment, and the game's message counts), which hooks places of the game's exe.
     pub reason_trace: bool,
     /// Whether the server lets the trace run: the launcher writes what the server's
     /// `/api/info` says at each Play (on for a server that doesn't say). The trace runs only

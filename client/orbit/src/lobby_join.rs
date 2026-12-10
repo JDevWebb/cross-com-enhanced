@@ -113,6 +113,9 @@ pub(crate) fn install() {
     std::thread::spawn(move || {
         let started = Instant::now();
         let mut first = true;
+        // The exe's peer-address and connection-close code, watched once the reason trace is on.
+        #[cfg(target_arch = "x86")]
+        let mut exe_traced = false;
         loop {
             let Some(base) = crate::memory::module(MODULE) else {
                 if first && started.elapsed() > WAIT {
@@ -155,9 +158,28 @@ pub(crate) fn install() {
                     }
                     None
                 }
-                _ => trace(base),
+                _ => {
+                    if !exe_traced {
+                        exe_traced = true;
+                        if let Some(delta) = crate::memory::exe_base_delta() {
+                            if crate::reason_trace::install_exe(delta) {
+                                info!("Tracing the game's peer-address list and connection-close code (exe)");
+                            }
+                        }
+                    }
+                    trace(base)
+                }
             };
+            // Also left when the hooks are gone though the library is still there at the same base:
+            // it was unloaded and loaded again between two looks, a fresh image with none.
+            #[cfg(target_arch = "x86")]
+            let mut reloaded = false;
             while crate::memory::module(MODULE) == Some(base) {
+                #[cfg(target_arch = "x86")]
+                if traced.as_ref().is_some_and(|t| !t.hooked()) {
+                    reloaded = true;
+                    break;
+                }
                 if let Some(now) = state(menus) {
                     match last {
                         Some((screen, reason)) if reason != now.1 => {
@@ -186,7 +208,11 @@ pub(crate) fn install() {
             // Its code is gone with it: the hooks are left as they are.
             #[cfg(target_arch = "x86")]
             if let Some(traced) = traced {
-                info!("The game's library was unloaded after {} call(s) of its reason code", traced.calls());
+                info!(
+                    "The game's library was {} after {} call(s) of its reason code",
+                    if reloaded { "loaded again at the same place" } else { "unloaded" },
+                    traced.calls()
+                );
                 traced.forget();
             }
         }
