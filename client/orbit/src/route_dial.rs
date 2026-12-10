@@ -8,8 +8,15 @@
 //! receives it (see `route_text`): the game then dials the address it already talks to the
 //! player at, as it does when the pair's two games are on one relay node.
 //!
+//! A second hook, at the dial, covers what the first cannot: between the list coming in and the
+//! match loading (tens of seconds) the server can name a route it did not have, or move the pair to
+//! another relay node. When the game dials, on a station that is not the session server, and the
+//! route now is not the one the list holds, the list is handed to the game's receive again with the
+//! new route, so it dials that one.
+//!
 //! Only on a known game build, checked by its bytes: otherwise the game is left as it is.
 
+use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -34,6 +41,31 @@ const RECEIVE: [(usize, &str); 2] = [
         "6a ff 68 ?? ?? ?? ?? 64 a1 00 00 00 00 50 81 ec 84 00 00 00 53 55 56 57 a1 ?? ?? ?? ?? 33 c4 50 8d 84 24 98 00 00 00 64 a3 00 00 00 00 8b e9 89 6c 24 18 8b 85 a4 19 00 00",
     ),
 ];
+
+/// The dial, in the two game builds: its bytes, and the address in the receive that calls it (a
+/// dial from there is the receive's own, and is left alone).
+const DIAL: [(usize, &str, usize); 2] = [
+    (
+        0x00a5_7780,
+        "55 8b ec 83 e4 f8 6a ff 68 ?? ?? ?? ?? 64 a1 00 00 00 00 50 81 ec cc 00 00 00 53 55 56 57 a1 ?? ?? ?? ?? 33 c4 50 8d 84 24 e0 00 00 00 64 a3 00 00 00 00 8b e9 33 db 38 9d fe 19 00 00 0f 84",
+        0x00a5_72f9,
+    ),
+    (
+        0x0076_51d0,
+        "6a ff 68 ?? ?? ?? ?? 64 a1 00 00 00 00 50 81 ec c4 00 00 00 56 a1 ?? ?? ?? ?? 33 c4 50 8d 84 24 cc 00 00 00 64 a3 00 00 00 00 8b f1 80 be fe 19 00 00 00",
+        0x0076_572c,
+    ),
+];
+
+/// Where the hook of the dial goes on to: the function as it was.
+static ON_DIAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the receive calls the dial from, in the build that is running.
+static FROM_RECEIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// The address list the game last received, as the game holds it (rewritten, if it was), and the
+/// station index byte it came with.
+static SEEN: Mutex<Option<(Vec<u8>, u8)>> = Mutex::new(None);
 
 /// How long the game is held, when its peers' addresses come in, for the server's relay routes
 /// (the server is asked again at once when the table it has is stale).
@@ -73,17 +105,104 @@ extern "C" fn substitute(frame: *const u32) {
     if !crate::memory::read_into(message, &mut bytes) {
         return;
     }
+    if let Some(done) = crate::route_text::rewrite(&bytes, |id| crosscom_client_net::keep::route_when_fresh(id, WAIT)) {
+        if crate::memory::write(message + 3, &done.patch) {
+            info!(
+                "Peer {}: the game dials the relay route when the match loads, not the addresses it announced ({})",
+                done.rvcid, done.was
+            );
+            bytes[3..3 + done.patch.len()].copy_from_slice(&done.patch);
+        } else {
+            warn!("Peer {}: the address list couldn't be changed", done.rvcid);
+        }
+    }
+    if crate::route_text::identify(&bytes).is_some() {
+        let index = crate::memory::read(holder + 4, 1).map_or(0, |b| b[0]);
+        if let Ok(mut seen) = SEEN.lock() {
+            *seen = Some((bytes, index));
+        }
+    }
+}
+
+/// The hook of the dial's stub: like `stub`, for `refeed`.
+#[unsafe(naked)]
+unsafe extern "C" fn dial_stub() {
+    core::arch::naked_asm!(
+        "pushad",
+        "pushfd",
+        "mov edx, esp",
+        "push edx",
+        "call {refeed}",
+        "add esp, 4",
+        "popfd",
+        "popad",
+        "jmp dword ptr [{on}]",
+        refeed = sym refeed,
+        on = sym ON_DIAL,
+    );
+}
+
+/// The game is about to dial the list it holds. If this station isn't the session server, the list
+/// came in whole and has a relay route now other than the one it holds, the game receives it again
+/// with the route.
+extern "C" fn refeed(frame: *const u32) {
+    // SAFETY: the stub's frame: flags, EDI, ESI, EBP, ESP, EBX, EDX, ECX (the session manager), EAX, the return address.
+    let (ses, from) = unsafe { (frame.add(7).read() as usize, frame.add(9).read() as usize) };
+    if from == FROM_RECEIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let flag = |at: usize| crate::memory::read(ses + at, 1).map(|b| b[0]);
+    if flag(0x19fe) != Some(1) || flag(0x19fd) != Some(0) {
+        return;
+    }
+    // The session server's receive forwards the list on, so it isn't repeated there.
+    match crate::memory::peek_u32(ses + 0x19a4) {
+        None => return,
+        Some(0) => {}
+        Some(server) => {
+            if crate::memory::read(server as usize + 0x3504, 1).is_none_or(|b| b[0] == 0) {
+                return;
+            }
+        }
+    }
+    let Some((bytes, index)) = SEEN.lock().ok().and_then(|seen| seen.clone()) else {
+        return;
+    };
+    let Some((id, count)) = crate::route_text::identify(&bytes) else {
+        return;
+    };
+    let live = (crate::memory::peek_u32(ses + 0x1a00), crate::memory::peek_u32(ses + 0x1a1c));
+    if live != (Some(id), Some(u32::from(count))) {
+        info!("Peer {id}: the game's address list isn't the last one it was sent ({live:x?}), left as it is");
+        return;
+    }
     let Some(done) = crate::route_text::rewrite(&bytes, |id| crosscom_client_net::keep::route_when_fresh(id, WAIT)) else {
         return;
     };
-    if crate::memory::write(message + 3, &done.patch) {
-        info!(
-            "Peer {}: the game dials the relay route when the match loads, not the addresses it announced ({})",
-            done.rvcid, done.was
-        );
-    } else {
-        warn!("Peer {}: the address list couldn't be changed", done.rvcid);
+    let mut copy = bytes;
+    copy[3..3 + done.patch.len()].copy_from_slice(&done.patch);
+    let holder: [u32; 2] = [copy.as_ptr() as u32, u32::from(index)];
+    let receive = ON.load(Ordering::Relaxed);
+    if receive == 0 {
+        return;
     }
+    // SAFETY: the game's receive (its own code, entered past our hook), as the game calls it: the
+    // session manager in ECX, the holder on the stack, which the function pops. `copy` and `holder`
+    // outlive the call, and the game copies the texts.
+    unsafe {
+        core::arch::asm!(
+            "push {holder}",
+            "call {receive}",
+            holder = in(reg) holder.as_ptr(),
+            receive = in(reg) receive,
+            inout("ecx") ses => _,
+            clobber_abi("C"),
+        );
+    }
+    info!(
+        "Peer {}: the game dials the relay route {} that the server now names, not the one it was sent ({})",
+        done.rvcid, done.route, done.was
+    );
 }
 
 /// Whether the bytes at `at` are the ones of `pattern`.
@@ -119,7 +238,37 @@ pub(crate) fn install() -> bool {
         }
         std::mem::forget(hook);
         info!("The game's dial at match load is steered to the relay route for relayed peers");
+        install_dial(delta);
         true
     })
 }
 
+
+/// Hooks the dial, in the build whose bytes are found.
+fn install_dial(delta: usize) {
+    let Some((at, from)) = DIAL
+        .iter()
+        .map(|(at, pattern, from)| (at.wrapping_add(delta), pattern, from.wrapping_add(delta)))
+        .find(|(at, p, _)| found(*at, p))
+        .map(|(at, _, from)| (at, from))
+    else {
+        warn!("The game's dial code isn't a known build: a list's route is only chosen when it comes in");
+        return;
+    };
+    // SAFETY: a function's start, found by its bytes.
+    let hook = match unsafe { RawDetour::new(at as *const (), dial_stub as *const ()) } {
+        Ok(hook) => hook,
+        Err(e) => {
+            warn!("The game's dial code can't be hooked: {e}");
+            return;
+        }
+    };
+    ON_DIAL.store(std::ptr::from_ref(hook.trampoline()) as usize, Ordering::Relaxed);
+    FROM_RECEIVE.store(from, Ordering::Relaxed);
+    if let Err(e) = unsafe { hook.enable() } {
+        warn!("The game's dial code can't be hooked: {e}");
+        return;
+    }
+    std::mem::forget(hook);
+    info!("The game's dial is watched for a route that changed since its list came in");
+}

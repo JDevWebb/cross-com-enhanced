@@ -25,6 +25,8 @@ pub struct Rewritten {
     pub patch: Vec<u8>,
     /// The URL the game would have dialled, as text.
     pub was: String,
+    /// The route the URL was set to.
+    pub route: SocketAddrV4,
 }
 
 /// `url` with its `address=` and `port=` values set to `route`; none if it has neither.
@@ -52,9 +54,9 @@ fn rvcid_of(url: &str) -> Option<u32> {
     url.split(';').find_map(|part| part.strip_prefix("RVCID=")).and_then(|v| v.parse().ok())
 }
 
-/// The rewrite of the message `msg` (bytes from its start), if the server names a route for the
-/// player it is about and the new URL fits. `route_of` gives the route for a connection ID.
-pub fn rewrite(msg: &[u8], route_of: impl Fn(u32) -> Option<SocketAddrV4>) -> Option<Rewritten> {
+/// The URLs of the message `msg` (bytes from its start) and the span they take (their lengths and
+/// texts), when it is an address list that is whole and well formed.
+fn parse(msg: &[u8]) -> Option<(Vec<&str>, usize)> {
     if msg.len() < 9 || msg[2] != ID || msg[3] == 0 || msg[3] > MOST {
         return None;
     }
@@ -72,7 +74,21 @@ pub fn rewrite(msg: &[u8], route_of: impl Fn(u32) -> Option<SocketAddrV4>) -> Op
         urls.push(std::str::from_utf8(&text[..len - 1]).ok()?);
         at += 4 + len;
     }
-    let span = at - 4;
+    Some((urls, at - 4))
+}
+
+/// The connection ID in the address list `msg` (the longest URL that has one), and how many URLs
+/// it holds.
+pub fn identify(msg: &[u8]) -> Option<(u32, u8)> {
+    let (urls, _) = parse(msg)?;
+    let id = urls.iter().filter_map(|u| rvcid_of(u).map(|id| (id, u.len()))).max_by_key(|(_, len)| *len)?.0;
+    Some((id, msg[3]))
+}
+
+/// The rewrite of the message `msg` (bytes from its start), if the server names a route for the
+/// player it is about and the new URL fits. `route_of` gives the route for a connection ID.
+pub fn rewrite(msg: &[u8], route_of: impl Fn(u32) -> Option<SocketAddrV4>) -> Option<Rewritten> {
+    let (urls, span) = parse(msg)?;
     // The longest URL with a connection ID (it keeps the most of what the game announced).
     let (rvcid, with_id) = urls.iter().filter_map(|u| Some((rvcid_of(u)?, *u))).max_by_key(|(_, u)| u.len())?;
     let route = route_of(rvcid)?;
@@ -93,6 +109,7 @@ pub fn rewrite(msg: &[u8], route_of: impl Fn(u32) -> Option<SocketAddrV4>) -> Op
         rvcid,
         patch,
         was: urls.join(" + "),
+        route,
     })
 }
 
