@@ -182,6 +182,36 @@ const AVOID_EVERY: Duration = Duration::from_secs(3);
 const AVOID_AFTER_ERROR: Duration = Duration::from_secs(5);
 const AVOID_TRUSTED: Duration = Duration::from_secs(90);
 
+/// Wakes the loop that asks the server for the list (see [`route_when_fresh`]).
+static ASK_NOW: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// Whether that loop runs in this process (no waiting for it when it doesn't).
+static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A table this young is as good as one just asked for.
+const FRESH: Duration = Duration::from_secs(4);
+
+/// [`route_for_rvcid`], for a game that is about to dial that player: the table the server last
+/// gave must be a few seconds old at most, else the server is asked now and up to `wait` is given
+/// for the answer (a game that joined a match late learns its routes after it is told the other
+/// games' addresses, and a pair can move to another node while a match loads). Whatever is known
+/// then, if the server doesn't answer in time.
+#[must_use]
+pub fn route_when_fresh(rvcid: u32, wait: Duration) -> Option<std::net::SocketAddrV4> {
+    let age = || ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.map(|at| at.elapsed());
+    if ASKING.load(std::sync::atomic::Ordering::Relaxed) && !age().is_some_and(|a| a < FRESH) {
+        let asked = Instant::now();
+        {
+            *ASK_NOW.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            ASK_NOW.1.notify_all();
+        }
+        let until = asked + wait;
+        while Instant::now() < until && !ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_some_and(|at| at >= asked) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        info!("The relay routes were {} when the game's peers' addresses came in", if age().is_some_and(|a| a < FRESH) { "asked for again and answered" } else { "asked for again, and not answered in time" });
+    }
+    route_for_rvcid(rvcid)
+}
+
 /// Whether the server says the game is not to send to `address`.
 #[must_use]
 pub fn avoided(address: std::net::SocketAddrV4) -> bool {
@@ -218,6 +248,7 @@ pub fn route_of(address: std::net::SocketAddrV4) -> Option<std::net::SocketAddrV
 /// as the process runs; says in the log when the list changes.
 fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
     let mut failed = false;
+    ASKING.store(true, std::sync::atomic::Ordering::Relaxed);
     loop {
         match api::avoid(server, account, token) {
             Ok(answer) => {
@@ -261,7 +292,13 @@ fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
                 failed = true;
             }
         }
-        thread::sleep(if failed { AVOID_AFTER_ERROR } else { AVOID_EVERY });
+        // Until the next time, or until somebody needs the answer now.
+        let wait = if failed { AVOID_AFTER_ERROR } else { AVOID_EVERY };
+        let mut asked = ASK_NOW.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*asked {
+            asked = ASK_NOW.1.wait_timeout(asked, wait).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        *asked = false;
     }
 }
 static STATUS_PATH: OnceLock<PathBuf> = OnceLock::new();

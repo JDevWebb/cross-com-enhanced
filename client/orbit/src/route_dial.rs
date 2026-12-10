@@ -35,6 +35,10 @@ const RECEIVE: [(usize, &str); 2] = [
     ),
 ];
 
+/// How long the game is held, when its peers' addresses come in, for the server's relay routes
+/// (the server is asked again at once when the table it has is stale).
+const WAIT: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// How much of the message is read: the message is at most 4 + 0x104 bytes, and a byte after.
 const READ: usize = 0x110;
 
@@ -69,7 +73,7 @@ extern "C" fn substitute(frame: *const u32) {
     if !crate::memory::read_into(message, &mut bytes) {
         return;
     }
-    let Some(done) = crate::route_text::rewrite(&bytes, |id| crosscom_client_net::keep::route_for_rvcid(id)) else {
+    let Some(done) = crate::route_text::rewrite(&bytes, |id| crosscom_client_net::keep::route_when_fresh(id, WAIT)) else {
         return;
     };
     if crate::memory::write(message + 3, &done.patch) {
