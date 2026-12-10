@@ -530,11 +530,6 @@ in the environment).
   session over. The game pings every 10 s, so the old 8 could take a healthy quiet host's session; 25 cannot.
   Above 15, a member that asks too early is told no and may ask again after 5 s instead of a minute.
   Lobbies stop being offered to searches after 20 s of silence whatever this is.
-- **`relay.conflict_follows_joiner`** (`CROSSCOM_RELAY_CONFLICT_FOLLOWS_JOINER`, off): a pair of players homed
-  on different relay nodes is carried by the node of the player that is not the host, not the host's. Each
-  game announces the relay address of its own node to the other and connects there again when a match loads;
-  carried by the other player's node, the address the host is given is the one the joiner announced. Only the
-  server reads it, not the relay nodes.
 - **`session.trim_urls`** (`CROSSCOM_SESSION_TRIM_URLS`, on): a game registers several addresses (one per
   network adapter, its public one), and the server used to give a player all of them, plus the pair's relay
   address, and the game dials each. With this on, a player whose pair is on a relay is given that relay's

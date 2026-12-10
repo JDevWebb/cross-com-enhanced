@@ -76,7 +76,6 @@ const FULL_EVERY: Duration = Duration::from_secs(60);
 /// mirror of each node's ports; call before [`start`].
 pub fn configure(tuning: crate::config::RelayTuning) {
     configure_state(tuning.forward_early, tuning.sticky_ports);
-    plan::set_conflict_follows_joiner(tuning.conflict_follows_joiner);
 }
 
 /// Lets a datagram of any size through this socket in pieces: no "don't fragment" flag on what it

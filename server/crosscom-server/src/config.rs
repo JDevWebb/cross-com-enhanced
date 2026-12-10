@@ -117,16 +117,11 @@ pub struct RelayTuning {
     /// Keep a player's relay port while it lives, give it the same one again if it signs in
     /// again within 35 s, and do not give a just-freed port to another player for 35 s.
     pub sticky_ports: bool,
-    /// A pair homed on different nodes (each game announces the relay address of its own node and
-    /// reconnects there when a match loads) is carried by the node of the player that is not the
-    /// host, so the host finds the other's announced address answering (the address it was given
-    /// is the one it dials). Off: the host's node, as before. Only the server reads it.
-    pub conflict_follows_joiner: bool,
 }
 
 impl Default for RelayTuning {
     fn default() -> Self {
-        Self { forward_early: true, sticky_ports: true, conflict_follows_joiner: false }
+        Self { forward_early: true, sticky_ports: true }
     }
 }
 
@@ -445,9 +440,6 @@ impl Config {
         if let Some(v) = var("CROSSCOM_RELAY_FORWARD_EARLY") {
             self.relay.forward_early = flag("CROSSCOM_RELAY_FORWARD_EARLY", &v)?;
         }
-        if let Some(v) = var("CROSSCOM_RELAY_CONFLICT_FOLLOWS_JOINER") {
-            self.relay.conflict_follows_joiner = flag("CROSSCOM_RELAY_CONFLICT_FOLLOWS_JOINER", &v)?;
-        }
         if let Some(v) = var("CROSSCOM_RELAY_STICKY_PORTS") {
             self.relay.sticky_ports = flag("CROSSCOM_RELAY_STICKY_PORTS", &v)?;
         }
@@ -623,10 +615,8 @@ mod tests {
     #[test]
     fn the_netcode_switches_are_on_by_default_and_set_by_file_or_environment() {
         let config = Config::default();
-        assert!(config.relay.forward_early && config.relay.sticky_ports && !config.relay.conflict_follows_joiner && config.session.hide_closed && config.session.trim_urls);
+        assert!(config.relay.forward_early && config.relay.sticky_ports && config.session.hide_closed && config.session.trim_urls);
         assert_eq!(config.session.gone_after_secs, 25);
-        let config: Config = toml::from_str("[relay]\nconflict_follows_joiner = true\n").unwrap();
-        assert!(config.relay.conflict_follows_joiner && config.relay.forward_early);
         let config: Config = toml::from_str("[relay]\nforward_early = false\n[session]\ngone_after_secs = 8\nclosed_properties = [\"117=1\"]").unwrap();
         assert!(!config.relay.forward_early && config.relay.sticky_ports);
         assert_eq!(config.session.gone_after_secs, 8);
