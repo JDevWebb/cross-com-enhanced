@@ -317,6 +317,16 @@ pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: 
                 avoid.push((text, route.clone()));
             }
         }
+        // The mate's ports on the other nodes (it has one for each pair it is in): a game that
+        // was handed one (another player's list, forwarded, names the route of that pair) dials
+        // it, and nothing there answers for this pair. Packets meant for one go to the route.
+        let on_route = format!("{}:{}", relayed.url.address, relayed.url.port);
+        for (address, port) in crate::relay::relay_addresses(mate, client) {
+            let text = format!("{address}:{port}");
+            if text != on_route && !avoid.iter().any(|(t, _)| *t == text) {
+                avoid.push((text, route.clone()));
+            }
+        }
     }
     avoid
 }

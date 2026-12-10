@@ -407,6 +407,12 @@ pub fn owns(pid: u32, url: &StationURL) -> bool {
     plan::get().is_some_and(|plan| plan.owns(pid, url))
 }
 
+/// Every relay address and port `pid` has now, on any node (see [`plan::Plan::relay_addresses`]).
+#[must_use]
+pub fn relay_addresses(pid: u32, client: IpAddr) -> Vec<(IpAddr, u16)> {
+    plan::get().map(|plan| plan.relay_addresses(pid, client)).unwrap_or_default()
+}
+
 pub use plan::local_server_for;
 pub use plan::owns_locally;
 pub use plan::RelayUrl;
