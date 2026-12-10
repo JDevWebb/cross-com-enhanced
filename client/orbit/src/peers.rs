@@ -715,6 +715,10 @@ mod hooks {
     /// Addresses the game was sent to by way of a relay route (the route and the address the game
     /// dialled).
     static REDIRECTED: Mutex<Vec<(SocketAddrV4, SocketAddrV4)>> = Mutex::new(Vec::new());
+    /// Routes the game itself sent to after sends to another address were redirected there (it
+    /// dialled the route, as the match loads): what comes from them is from them, not from the
+    /// address the game dialled earlier, whose connection is the older one and ends.
+    static DIALLED_ROUTES: Mutex<Vec<SocketAddrV4>> = Mutex::new(Vec::new());
     /// Address buffers for sends redirected (kept for a while: an overlapped send may read its
     /// address after the call returns).
     static ROUTE_BUFS: Mutex<(usize, Vec<Box<[u8; SOCKADDR_IN]>>)> = Mutex::new((0, Vec::new()));
@@ -727,6 +731,14 @@ mod hooks {
             return to;
         };
         let Some(route) = crosscom_client_net::keep::route_of(peer) else {
+            let redirected_there = REDIRECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|(r, _)| *r == peer);
+            if redirected_there {
+                let mut dialled = DIALLED_ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !dialled.contains(&peer) && dialled.len() < 64 {
+                    dialled.push(peer);
+                    info!("Peer {peer}: the game now sends to this relay route itself; what comes from it is left as from it");
+                }
+            }
             return to;
         };
         let Some(mut bytes) = crate::memory::read(to as usize, SOCKADDR_IN) else {
@@ -765,6 +777,9 @@ mod hooks {
             redirected.iter().find(|(route, _)| *route == source).map(|(_, peer)| *peer)
         };
         let Some(peer) = dialled else { return };
+        if DIALLED_ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&source) {
+            return;
+        }
         // SAFETY: the game's own address buffer for this receive (a SOCKADDR_IN or larger).
         unsafe {
             let at = from.cast_mut();
