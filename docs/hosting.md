@@ -498,6 +498,55 @@ packets on. No setting is needed on the players' side; it works with any client.
   once a minute, when players needed a port while every one was in use (`Relay full: ...`): more
   ports are the answer.
 
+### Netcode switches
+
+Changes to how a match's traffic and sessions are handled; each is on by default and can be
+turned off, or set back to its old value, one at a time (for a test rig, or to find which one a
+problem comes from). They are in the `[relay]` and `[session]` tables of `crosscom-server.toml` (or
+in the environment).
+
+- **`relay.forward_early`** (`CROSSCOM_RELAY_FORWARD_EARLY`, on): a packet to a player who hasn't
+  yet sent to the sender's port is dropped (counted as "not yet") until it has. With this on (the default), it goes
+  on at once when the destination's address is known from its other packets (a packet to another
+  port, to its own port, or its client's hello) and the destination was introduced to the sender's
+  port; that address then stands for the destination's packets to that port until a real one comes.
+  Nothing is learnt from packets of players the port wasn't introduced to. When a pair of players
+  ends (a player signs out, or both fall quiet for a minute) the log says, in one line, how many
+  packets went through, how many of them early, how many were dropped (not yet, over the limits),
+  the largest datagram and how long the first took (`Relay pair ... ended after ...`). A relay node
+  reads the same setting from its own file.
+- **`relay.sticky_ports`** (`CROSSCOM_RELAY_STICKY_PORTS`, on): without it, the lowest free port goes
+  to the next player at once, which may be the port the game of the last one is still closing a
+  connection on. With it, a freed port rests for 35 s (the game's own wait for a half-made
+  connection) and goes back to its player if it asks again; with every other port taken, the one that
+  rested longest is given anyway, before another player's port is taken for being quiet, and the log
+  says so. This applies to the server's own ports and to its mirror of each relay node's (the nodes
+  take whatever the server tells them).
+- **Fragments:** the relay's sockets allow datagrams to be fragmented (Linux's default sets the
+  "don't fragment" flag on what fits the path), as the game's packets go up to 2048 bytes. Nothing
+  to switch; the pair line above has the largest datagram.
+- **`session.gone_after_secs`** (`CROSSCOM_SESSION_GONE_AFTER_SECS`, 25): how long a host's game may be
+  silent (any packet, pings included, counts as hearing it) before another member may take its
+  session over. The game pings every 10 s, so the old 8 could take a healthy quiet host's session; 25 cannot.
+  Above 15, a member that asks too early is told no and may ask again after 5 s instead of a minute.
+  Lobbies stop being offered to searches after 20 s of silence whatever this is.
+- **`session.trim_urls`** (`CROSSCOM_SESSION_TRIM_URLS`, on): a game registers several addresses (one per
+  network adapter, its public one), and the server used to give a player all of them, plus the pair's relay
+  address, and the game dials each. With this on, a player whose pair is on a relay is given that relay's
+  address and no other: not the other player's public address (a path that answers the game's handshake and then
+  carries nothing ends the match), not an address on its own network, and not the relay of another node. Two
+  players behind one public address keep their addresses on their own network next to the relay. Pairs not on a
+  relay are given their addresses as before.
+- **`session.hide_closed`** (`CROSSCOM_SESSION_HIDE_CLOSED`, on) and
+  **`session.closed_properties`** (`CROSSCOM_SESSION_CLOSED_PROPERTIES`, `ID=VALUE` entries, none):
+  a host's game that has closed its lobby (or whose match started) refuses a joiner with a code the
+  joiner reports as "reason 10". With `hide_closed`, searches and the waiting list leave out a session
+  with one of `closed_properties` set to its value, and one a member went out of less than 5 s ago
+  (the host's own count of free places comes back as it notices the leave). The server cannot add
+  the joiner to a session itself, so only offering is held back. `closed_properties` is empty
+  because which property carries "closed" (or the match having started) is not known to the server: with `hide_closed` on, each
+  `UpdateSession` that changes properties is logged (`updated session ...: ID: before -> after`).
+
 ### Relay nodes
 
 A relay node is the same program with `role = "relay"`: it only forwards match traffic, near

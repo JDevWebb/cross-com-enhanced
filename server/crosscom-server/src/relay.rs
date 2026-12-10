@@ -50,6 +50,7 @@ use slog::info;
 use slog::warn;
 use slog::Logger;
 
+use self::state::configure as configure_state;
 use self::state::hello_tag;
 pub use self::state::relayed_network;
 use self::state::Route;
@@ -70,6 +71,48 @@ const MAX_PACKET: usize = 65_507;
 const DROPS_EVERY: Duration = Duration::from_secs(10);
 /// How often the relay says players went without a port because every one was taken.
 const FULL_EVERY: Duration = Duration::from_secs(60);
+
+/// Sets the relay behaviours the settings ask for (`[relay]`), for the server's own relay and the
+/// mirror of each node's ports; call before [`start`].
+pub fn configure(tuning: crate::config::RelayTuning) {
+    configure_state(tuning.forward_early, tuning.sticky_ports);
+}
+
+/// Lets a datagram of any size through this socket in pieces: no "don't fragment" flag on what it
+/// sends, wherever the kernel's own setting would put one. The game's packets are up to 2048
+/// bytes, so a full one is sent in two pieces on an ordinary path, and a relay that sent
+/// them whole or not at all would lose the matches of players whose route has a smaller limit.
+/// Only Linux sets the flag by default; elsewhere this does nothing.
+#[cfg(target_os = "linux")]
+pub(crate) fn allow_fragments(socket: &UdpSocket) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let (level, name) = if socket.local_addr()?.is_ipv4() {
+        (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER)
+    };
+    let value: libc::c_int = libc::IP_PMTUDISC_DONT;
+    // SAFETY: the socket is open for the whole call, and `value` is an int as the option takes.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            level,
+            name,
+            std::ptr::from_ref(&value).cast::<libc::c_void>(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(4),
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn allow_fragments(_socket: &UdpSocket) -> std::io::Result<()> {
+    Ok(())
+}
 
 /// The relay ports: `relay_ports` as set (`"21032-21047"`, `"off"`), or unset, the
 /// [`DEFAULT_PORTS`] after `secure_port`.
@@ -248,7 +291,20 @@ impl Relay {
                 continue;
             }
             let seen = crate::here::same_machine_as_one(crate::here::seen(from).ip());
-            let route = self.lock().route(i, from, seen, n);
+            let (route, ended, recycled) = {
+                let mut state = self.lock();
+                let route = state.route(i, from, seen, n);
+                (route, state.take_ended(), state.take_recycled())
+            };
+            for pair in ended {
+                info!(logger, "{pair}");
+            }
+            if recycled > 0 {
+                warn!(
+                    logger,
+                    "Relay: {recycled} player(s) were given a port that was freed less than 35 s ago, with no other free (sticky_ports)"
+                );
+            }
             match route {
                 Route::Forward { from_port, to, first } => {
                     if let Some((a, b)) = first {
@@ -285,6 +341,9 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
     for &port in ports {
         match UdpSocket::bind(SocketAddr::new(listen, port)) {
             Ok(socket) => {
+                if let Err(e) = allow_fragments(&socket) {
+                    warn!(logger, "Relay port {port}: couldn't allow fragments: {e}");
+                }
                 opened.push(port);
                 sockets.push(socket);
             }
@@ -320,6 +379,11 @@ pub fn start(logger: &Logger, listen: IpAddr, ports: &[u16], public: IpAddr, ses
             warn!(logger, "Relay port {port} couldn't be served: {e}");
         }
     }
+    let tuning = relay.lock();
+    if tuning.forward_early || tuning.sticky {
+        info!(logger, "Relay switches: forward_early {}, sticky_ports {}", tuning.forward_early, tuning.sticky);
+    }
+    drop(tuning);
     info!(
         logger,
         "Relaying for {}, on UDP {}-{} ({} at once)",
@@ -341,6 +405,12 @@ pub fn available() -> bool {
 #[must_use]
 pub fn owns(pid: u32, url: &StationURL) -> bool {
     plan::get().is_some_and(|plan| plan.owns(pid, url))
+}
+
+/// Every relay address and port `pid` has now, on any node (see [`plan::Plan::relay_addresses`]).
+#[must_use]
+pub fn relay_addresses(pid: u32, client: IpAddr) -> Vec<(IpAddr, u16)> {
+    plan::get().map(|plan| plan.relay_addresses(pid, client)).unwrap_or_default()
 }
 
 pub use plan::local_server_for;
@@ -460,5 +530,31 @@ mod tests {
         assert!(ports_from(Some("21133-21130"), 21031).is_err());
         assert!(ports_from(Some("lots"), 21031).is_err());
         assert!(ports_from(Some("1000-2000"), 21031).is_err(), "too many");
+    }
+
+    /// The kernel's default sets "don't fragment" on what fits the path; the relay's sockets don't.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relay_socket_sets_no_dont_fragment_flag() {
+        use std::os::fd::AsRawFd;
+        let discover = |socket: &UdpSocket| {
+            let mut value: libc::c_int = -1;
+            let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::c_int>()).unwrap();
+            // SAFETY: the socket is open, and `value` and `len` are an int and its size, as the option reads.
+            let result = unsafe {
+                libc::getsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU_DISCOVER,
+                    std::ptr::from_mut(&mut value).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            assert_eq!(result, 0);
+            value
+        };
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        allow_fragments(&socket).unwrap();
+        assert_eq!(discover(&socket), libc::IP_PMTUDISC_DONT);
     }
 }

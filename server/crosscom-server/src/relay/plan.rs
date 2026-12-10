@@ -539,6 +539,8 @@ pub struct Plan {
     failed: Mutex<HashMap<u32, Instant>>,
     /// Pairs whose pins conflicted, told once each.
     conflicts: Mutex<HashSet<(u32, u32)>>,
+    /// The node each conflicting pair was last carried by (to tell when it changes).
+    decided: Mutex<HashMap<(u32, u32), String>>,
     /// The node each pair neither of whom is pinned meets on, by the pair with the lower pid
     /// first.
     unpinned: Mutex<HashMap<(u32, u32), NodeId>>,
@@ -593,6 +595,7 @@ impl Plan {
             pins: Mutex::new(HashMap::new()),
             failed: Mutex::new(HashMap::new()),
             conflicts: Mutex::new(HashSet::new()),
+            decided: Mutex::new(HashMap::new()),
             unpinned: Mutex::new(HashMap::new()),
             carriers: Mutex::new(HashMap::new()),
             push: OnceLock::new(),
@@ -723,9 +726,19 @@ impl Plan {
             kept.insert(key, node.clone());
         }
         if let Some((x, y)) = &pairing.conflict {
+            let carried = node.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
             if lock(&self.conflicts).insert(key) {
-                let carried = node.as_ref().map_or_else(|| "none".to_owned(), ToString::to_string);
                 info!(self.logger, "relay_conflict {:#x} {:#x} {x} {y}: carried by {carried}", key.0, key.1);
+            }
+            // The node of a pair with pins that conflict is worked out again at every call, from
+            // who the host is then (which isn't always known: a session being made or torn down):
+            // told when it changes, or a pair would move between nodes without a word.
+            let mut decided = lock(&self.decided);
+            if decided.len() >= MAX_CARRIERS {
+                decided.clear();
+            }
+            if decided.insert(key, carried.clone()).is_some_and(|before| before != carried) {
+                info!(self.logger, "relay_conflict {:#x} {:#x}: now carried by {carried} (host {:?})", key.0, key.1, self.host_of(a, b));
             }
         }
         node
@@ -744,6 +757,20 @@ impl Plan {
                 (false, true) => Some(b),
                 _ => None,
             })
+    }
+
+    /// Every relay address and port `pid` has now, on the server's own relay (as a game reaching
+    /// the server from `client` finds it) and on each node: the ports it was given for the pairs
+    /// it is in. Nothing is allocated.
+    pub fn relay_addresses(&self, pid: u32, client: IpAddr) -> Vec<(IpAddr, u16)> {
+        let mut all = Vec::new();
+        if let Some(relay) = &self.local {
+            if let Some(port) = relay.port_of(pid) {
+                all.push((relay.server_for(client), port));
+            }
+        }
+        all.extend(self.nodes().remotes.iter().filter_map(|r| r.port_of(pid).map(|port| (r.address, port))));
+        all
     }
 
     /// Whether `url` is `pid`'s relay URL on any node.
@@ -1345,6 +1372,27 @@ mod tests {
         plan.nodes().register("seoul", ip(NODE_IP), vec![30000]);
         assert!(!plan.available(now));
         assert_eq!(plan.pair(1, Some(ip("203.0.113.1")), 2, Some(ip("203.0.113.2")), now), None);
+    }
+
+    /// A player's ports on every node it has one on are listed, and none is made for it.
+    #[test]
+    fn a_players_relay_addresses_are_the_ports_it_has_on_every_node() {
+        const A: u32 = 0x7e57_0011;
+        const B: u32 = 0x7e57_0012;
+        let sessions = Arc::new(Sessions::default());
+        let relay = local_relay(&sessions);
+        let plan = Plan::new(Some(Arc::clone(&relay)), Arc::clone(&sessions), false, logger());
+        node(&mut plan.nodes(), "seoul", 30000..=30003, Instant::now());
+        let client = ip("203.0.113.2");
+        assert!(plan.relay_addresses(A, client).is_empty(), "no port yet, and none is made");
+        assert!(plan.nodes().get_mut("seoul").unwrap().port_of(A).is_none());
+        let seoul_port = plan.nodes().get_mut("seoul").unwrap().introduce(A, B, ip("203.0.113.9")).unwrap();
+        let local_port = relay.introduce(A, B, ip("203.0.113.9")).unwrap();
+        let all = plan.relay_addresses(A, client);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.iter().any(|(_, p)| *p == seoul_port && ip(NODE_IP) == all.iter().find(|(_, q)| *q == seoul_port).unwrap().0));
+        assert!(all.iter().any(|(_, p)| *p == local_port));
+        assert!(plan.relay_addresses(B, client).is_empty(), "another player's");
     }
 
     #[test]

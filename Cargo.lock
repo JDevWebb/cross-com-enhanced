@@ -541,6 +541,7 @@ dependencies = [
  "crosscom-identity",
  "crosscom-release",
  "grfs_protocols",
+ "libc",
  "quazal",
  "rand",
  "rcgen",

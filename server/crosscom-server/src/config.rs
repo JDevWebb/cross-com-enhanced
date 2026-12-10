@@ -99,6 +99,78 @@ pub struct Config {
     /// The relay nodes this server, as the matchmaking server, tells whom to forward between
     /// (`[relay_nodes]`, see `relay_link.rs`). None by default; a relay node ignores them.
     pub relay_nodes: RelayNodes,
+    /// Netcode behaviours the rig can switch one at a time (`[relay]`); all off by default.
+    pub relay: RelayTuning,
+    /// Session-handling behaviours the rig can switch one at a time (`[session]`).
+    pub session: SessionTuning,
+}
+
+/// Relay behaviours that can each be turned off: `[relay]` (both on by default). A relay node
+/// reads the same table from its own settings, so a node that carries pairs needs the same
+/// switches as the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelayTuning {
+    /// Forward a player's packet at once when the other player's address is known from any
+    /// earlier packet of its own, instead of dropping it until the other has sent to this port.
+    pub forward_early: bool,
+    /// Keep a player's relay port while it lives, give it the same one again if it signs in
+    /// again within 35 s, and do not give a just-freed port to another player for 35 s.
+    pub sticky_ports: bool,
+}
+
+impl Default for RelayTuning {
+    fn default() -> Self {
+        Self { forward_early: true, sticky_ports: true }
+    }
+}
+
+/// Session behaviours that can each be turned off or changed: `[session]` (on by default; the
+/// takeover threshold is 25 s).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionTuning {
+    /// How many seconds a host's game must be silent (no packet of any kind, pings included)
+    /// before a session member may take its session over. 25 by default; the game's own idle ping
+    /// is every 10 s, so the old 8 could take a quiet healthy host's session.
+    pub gone_after_secs: u64,
+    /// Do not offer a session a search could join once its host marked it closed (see
+    /// `closed_properties`) or a member was taken out of it a moment ago.
+    pub hide_closed: bool,
+    /// Session properties that mean "not taking joiners" when the host sets them, as `ID=VALUE`
+    /// (`["117=1"]`). Empty by default: which property the game uses is not known to the server;
+    /// with `hide_closed` it logs every property change of a session so it can be found.
+    pub closed_properties: Vec<String>,
+    /// A player whose pair is on a relay is given that pair's relay address and no other: no
+    /// direct address, no address on its own network (unless both are behind one public address)
+    /// and no relay address of another node. Without it a game is given every address a game
+    /// registered and dials them all.
+    pub trim_urls: bool,
+}
+
+impl Default for SessionTuning {
+    fn default() -> Self {
+        Self {
+            gone_after_secs: 25,
+            hide_closed: true,
+            trim_urls: true,
+            closed_properties: Vec::new(),
+        }
+    }
+}
+
+impl SessionTuning {
+    /// `closed_properties` as (id, value) pairs.
+    pub fn closed(&self) -> Result<Vec<(u32, u32)>, String> {
+        self.closed_properties
+            .iter()
+            .map(|entry| {
+                let bad = || format!("session.closed_properties is entries of ID=VALUE (numbers), not {entry:?}");
+                let (id, value) = entry.split_once('=').ok_or_else(bad)?;
+                Ok((id.trim().parse().map_err(|_| bad())?, value.trim().parse().map_err(|_| bad())?))
+            })
+            .collect()
+    }
 }
 
 /// The relay nodes a matchmaking server serves: `[relay_nodes]`.
@@ -290,6 +362,8 @@ impl Default for Config {
             role: Role::Server,
             relay_role: RelayRole::default(),
             relay_nodes: RelayNodes::default(),
+            relay: RelayTuning::default(),
+            session: SessionTuning::default(),
         }
     }
 }
@@ -312,7 +386,10 @@ impl Config {
     /// `CROSSCOM_RELAY_MM_ADDRESS`, `CROSSCOM_RELAY_NODE_ID`, `CROSSCOM_RELAY_KEY_FILE`,
     /// `CROSSCOM_RELAY_LINK` (`relay_nodes.link`), `CROSSCOM_RELAY_FORCE` (more of
     /// `relay_nodes.force`, for tests: `ACCOUNT=NODE` or `ADDRESS=NODE`, separated by commas or
-    /// spaces). `var` looks one up.
+    /// spaces), and the netcode switches `CROSSCOM_RELAY_FORWARD_EARLY`, `CROSSCOM_RELAY_STICKY_PORTS`,
+    /// `CROSSCOM_SESSION_GONE_AFTER_SECS`, `CROSSCOM_SESSION_HIDE_CLOSED` and
+    /// `CROSSCOM_SESSION_CLOSED_PROPERTIES` (`ID=VALUE`, separated by commas or spaces). `var`
+    /// looks one up.
     pub fn with_env(mut self, var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let var = |name: &str| var(name).filter(|v| !v.trim().is_empty());
         if let Some(address) = var("CROSSCOM_PUBLIC_ADDRESS") {
@@ -359,6 +436,27 @@ impl Config {
         }
         if let Some(all) = var("CROSSCOM_RELAY_ALL") {
             self.relay_all = flag("CROSSCOM_RELAY_ALL", &all)?;
+        }
+        if let Some(v) = var("CROSSCOM_RELAY_FORWARD_EARLY") {
+            self.relay.forward_early = flag("CROSSCOM_RELAY_FORWARD_EARLY", &v)?;
+        }
+        if let Some(v) = var("CROSSCOM_RELAY_STICKY_PORTS") {
+            self.relay.sticky_ports = flag("CROSSCOM_RELAY_STICKY_PORTS", &v)?;
+        }
+        if let Some(v) = var("CROSSCOM_SESSION_GONE_AFTER_SECS") {
+            self.session.gone_after_secs = v
+                .trim()
+                .parse()
+                .map_err(|_| format!("CROSSCOM_SESSION_GONE_AFTER_SECS is a number of seconds, not {v:?}"))?;
+        }
+        if let Some(v) = var("CROSSCOM_SESSION_TRIM_URLS") {
+            self.session.trim_urls = flag("CROSSCOM_SESSION_TRIM_URLS", &v)?;
+        }
+        if let Some(v) = var("CROSSCOM_SESSION_HIDE_CLOSED") {
+            self.session.hide_closed = flag("CROSSCOM_SESSION_HIDE_CLOSED", &v)?;
+        }
+        if let Some(v) = var("CROSSCOM_SESSION_CLOSED_PROPERTIES") {
+            self.session.closed_properties = v.split([',', ' ']).filter(|e| !e.is_empty()).map(str::to_owned).collect();
         }
         if let Some(role) = var("CROSSCOM_ROLE") {
             self.role = match role.trim() {
@@ -444,6 +542,10 @@ impl Config {
         }
         self.trusted_proxies()?;
         self.min_client()?;
+        self.session.closed()?;
+        if !(1..=3600).contains(&self.session.gone_after_secs) {
+            return Err("session.gone_after_secs is between 1 and 3600 seconds".into());
+        }
         crate::federation::settings(self)?;
         let relay = self.relay_ports()?;
         if [self.auth_port, self.secure_port].iter().any(|p| relay.contains(p)) {
@@ -508,6 +610,30 @@ mod tests {
         assert_eq!(config.public_ip().unwrap(), "203.0.113.7".parse::<IpAddr>().unwrap());
         assert_eq!(config.auth_port, 21030);
         assert_eq!(config.http_port, 80);
+    }
+
+    #[test]
+    fn the_netcode_switches_are_on_by_default_and_set_by_file_or_environment() {
+        let config = Config::default();
+        assert!(config.relay.forward_early && config.relay.sticky_ports && config.session.hide_closed && config.session.trim_urls);
+        assert_eq!(config.session.gone_after_secs, 25);
+        let config: Config = toml::from_str("[relay]\nforward_early = false\n[session]\ngone_after_secs = 8\nclosed_properties = [\"117=1\"]").unwrap();
+        assert!(!config.relay.forward_early && config.relay.sticky_ports);
+        assert_eq!(config.session.gone_after_secs, 8);
+        assert_eq!(config.session.closed().unwrap(), vec![(117, 1)]);
+        assert!(toml::from_str::<Config>("[relay]\nforward_earlier = true").is_err(), "unknown settings are refused");
+        let env = |name: &str| match name {
+            "CROSSCOM_RELAY_STICKY_PORTS" => Some("false".to_string()),
+            "CROSSCOM_SESSION_GONE_AFTER_SECS" => Some("12".to_string()),
+            "CROSSCOM_SESSION_CLOSED_PROPERTIES" => Some("5=1, 6=2".to_string()),
+            _ => None,
+        };
+        let config = Config::default().with_env(env).unwrap();
+        assert!(!config.relay.sticky_ports);
+        assert_eq!(config.session.gone_after_secs, 12);
+        assert_eq!(config.session.closed().unwrap(), vec![(5, 1), (6, 2)]);
+        assert!(Config::default().with_env(|n| (n == "CROSSCOM_SESSION_CLOSED_PROPERTIES").then(|| "x".into())).is_err());
+        assert!(Config::default().with_env(|n| (n == "CROSSCOM_SESSION_GONE_AFTER_SECS").then(|| "0".into())).is_err());
     }
 
     #[test]
