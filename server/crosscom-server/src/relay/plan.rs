@@ -536,7 +536,9 @@ pub struct Plan {
     pins: Mutex<HashMap<u32, NodeId>>,
     /// Players relayed since a join of theirs failed or their games reached each other through
     /// the relay, and when.
-    failed: Mutex<HashMap<u32, Instant>>,
+    /// Pairs of players whose games need the relay (they couldn't reach each other, or did
+    /// through it), by pair: a player is never pulled onto the relay for its other pairs.
+    needing: Mutex<HashMap<(u32, u32), Instant>>,
     /// Pairs whose pins conflicted, told once each.
     conflicts: Mutex<HashSet<(u32, u32)>>,
     /// The node each conflicting pair was last carried by (to tell when it changes).
@@ -593,7 +595,7 @@ impl Plan {
             all,
             nodes: Mutex::new(Nodes::default()),
             pins: Mutex::new(HashMap::new()),
-            failed: Mutex::new(HashMap::new()),
+            needing: Mutex::new(HashMap::new()),
             conflicts: Mutex::new(HashSet::new()),
             decided: Mutex::new(HashMap::new()),
             unpinned: Mutex::new(HashMap::new()),
@@ -871,15 +873,40 @@ impl Plan {
         lock(&self.carriers).get(&(a.min(b), a.max(b))).map(|(node, _)| node.clone())
     }
 
-    /// `a` and `b` need the relay (see [`Plan::echo`]): told once, with `why`.
+    /// `a` and `b` need the relay between them: told once, with `why`. Only that pair: each
+    /// goes on playing its other pairs directly unless they need the relay too.
     pub fn needs(&self, logger: &Logger, a: u32, b: u32, why: &str) {
-        let mut failed = lock(&self.failed);
-        failed.retain(|_, at| at.elapsed() < AFTER_FAILED_JOIN);
-        let now = Instant::now();
-        let new = [a, b].into_iter().filter(|p| failed.insert(*p, now).is_none()).count();
-        if new > 0 && !self.all {
+        let mut needing = lock(&self.needing);
+        needing.retain(|_, at| at.elapsed() < AFTER_FAILED_JOIN);
+        if needing.len() >= MAX_CARRIERS {
+            return;
+        }
+        if needing.insert((a.min(b), a.max(b)), Instant::now()).is_none() && !self.all {
             info!(logger, "{a:#x} and {b:#x} {why}: the relay carries their games from their next lobby");
         }
+    }
+
+    /// Whether the pair `a`, `b` is carried by the relay (and its games given the relay route
+    /// alone): it was before (see [`Plan::needs`]), or either player can't be reached directly:
+    /// a router that needs it (see [`Plan::echo`]), a relayed network, a LAN or VPN address.
+    /// Every other pair plays directly, whoever else the players are paired with.
+    pub fn pair_relayed(&self, a: u32, b: u32) -> bool {
+        if self.all {
+            return true;
+        }
+        let key = (a.min(b), a.max(b));
+        if lock(&self.needing).get(&key).is_some_and(|at| at.elapsed() < AFTER_FAILED_JOIN) {
+            return true;
+        }
+        let pins = lock(&self.pins);
+        [a, b].into_iter().any(|pid| {
+            // A player the address echo gave its relay URL: its game announces the relay as its
+            // own address (so what the server sees of it is no longer where it really is).
+            pins.contains_key(&pid)
+                || self.sessions.needs_relay(pid)
+                || self.sessions.seen(pid).is_none_or(|ip| !crate::here::is_public(ip) || relayed_network(ip).is_some())
+                || crate::here::player_on_machine(pid)
+        })
     }
 
     /// Whether the pins of `a` and `b` conflicted (see [`pair_node`]) since both signed in.
@@ -976,8 +1003,7 @@ impl Plan {
         };
         let hello = self.local.as_ref().and_then(|relay| relay.hello_from(client));
         let pid = echo_player(&players, &in_network, hello)?;
-        let failed = lock(&self.failed).get(&pid).is_some_and(|at| at.elapsed() < AFTER_FAILED_JOIN);
-        if !(self.all || failed || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
+        if !(self.all || self.sessions.needs_relay(pid) || relayed_network(seen).is_some()) {
             return None;
         }
         let node = self.home(pid, seen)?;
@@ -1006,6 +1032,7 @@ impl Plan {
         }
         lock(&self.pins).remove(&pid);
         lock(&self.carriers).retain(|&(a, b), _| a != pid && b != pid);
+        lock(&self.needing).retain(|&(a, b), _| a != pid && b != pid);
         if self.no_remotes() {
             return;
         }

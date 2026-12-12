@@ -287,6 +287,16 @@ fn avoided(all: &[StationURL], relayed: &crate::relay::RelayUrl, mate: u32, same
         .collect()
 }
 
+/// Where `viewer` (seen at `seen`) reaches `mate` directly: the address of its game as the
+/// viewer is given it, a public one before a private one, as `address:port`.
+fn direct_route(sessions: &Sessions, mate: u32, seen: IpAddr) -> Option<String> {
+    let urls = sessions.urls_seen_from(mate, seen);
+    let udp = || urls.iter().filter(|u| u.scheme == "udp" && !loopback(u));
+    // Two players behind one public address reach each other on their network's.
+    let best = if sessions.seen(mate) == Some(seen) { udp().find(|u| private(u)) } else { udp().find(|u| !private(u)) }.or_else(|| udp().next())?;
+    Some(format!("{}:{}", best.address, best.port))
+}
+
 /// The addresses `pid`'s game is not to send to, as `address:port`: for each player it shares a
 /// session with and reaches through a relay (a pair on the same relay node), that player's
 /// registered addresses other than the relay route (see [`trim_to_route`]): the game takes them
@@ -306,7 +316,20 @@ pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: 
     for mate in sessions.mates(pid) {
         let all = sessions.urls(mate);
         let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
-        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else { continue };
+        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else {
+            // A pair that plays directly: the mate's ports on the relay are for its other pairs
+            // (the host's list names one for another player, say), and a packet meant for one
+            // goes to the mate's own address.
+            if let Some(direct) = direct_route(sessions, mate, seen) {
+                for (address, port) in crate::relay::relay_addresses(mate, client) {
+                    let text = format!("{address}:{port}");
+                    if text != direct && !avoid.iter().any(|(t, _)| *t == text) {
+                        avoid.push((text, Some(direct.clone())));
+                    }
+                }
+            }
+            continue;
+        };
         let same_public = sessions.seen(mate) == Some(seen);
         // The route is one of the mate's own registered addresses (the game already has a live
         // connection to it, which redirected replies would starve): its other addresses are
@@ -344,7 +367,19 @@ pub(crate) fn route_by_rvcid(sessions: &Sessions, pid: u32, client: IpAddr, seen
         let all = sessions.urls(mate);
         let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
         let Some(rvcid) = all.iter().find_map(|u| u.params.get("RVCID").cloned()) else { continue };
-        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else { continue };
+        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else {
+            // Plays directly: the game dials it at its own address, not at a relay address
+            // another player's list names for it.
+            if crate::relay::relay_addresses(mate, client).is_empty() {
+                continue;
+            }
+            if let Some(direct) = direct_route(sessions, mate, seen) {
+                if !routes.iter().any(|(r, _)| *r == rvcid) {
+                    routes.push((rvcid, direct));
+                }
+            }
+            continue;
+        };
         if !routes.iter().any(|(r, _)| *r == rvcid) {
             routes.push((rvcid, format!("{}:{}", relayed.url.address, relayed.url.port)));
         }
