@@ -49,6 +49,7 @@ SH
 chmod 755 "$t/bin/systemctl"
 "$t/bin/systemctl" restart cross-com.service
 
+# shellcheck disable=SC2120  # the optional key argument (a different public key) is not used by the call below
 install_updater() {
   "$here/deploy/linux/install-updater.sh" --root "$t/root" --key "${1:-$t/pub.pem}" --download-base "file://$t/dl" \
     --health-url "http://127.0.0.1:$port/api/info" --health-wait 4 --systemctl "$t/bin/systemctl" --no-systemd --release 0.1.9 >/dev/null

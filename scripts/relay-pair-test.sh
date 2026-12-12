@@ -24,7 +24,7 @@
 # namespaces, never this machine's). The run's containers and network are removed at the end.
 # Builds crosscom-server and crosscom-testbot in the build image (IMAGE, TARGET as check.sh).
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 . scripts/build-container.sh
 image=${IMAGE:-fes-build:local}
 target=${TARGET:-/target}
@@ -49,7 +49,7 @@ mm=$net.10 nx=$net.11 ny=$net.12
 ports=21032-21035
 fail=0
 cleanup() {
-  docker rm -f $(docker ps -aq --filter "name=^$run-") >/dev/null 2>&1
+  docker ps -aq --filter "name=^$run-" | xargs -r docker rm -f >/dev/null 2>&1
   docker network rm "$run" >/dev/null 2>&1
 }
 trap cleanup EXIT
@@ -174,6 +174,7 @@ pair p botp1 botp2 "$nx" "$nx" "$nx"
 check "the host's game hears the joiner's through node-x, and none of what was sent alone" 'exited botp1'
 check "the joiner's game hears the host's through node-x" 'exited botp2'
 check "a stranger's packets to every relay port go nowhere" 'exited stranger-p'
+# shellcheck disable=SC2034  # used by the checks below, which run their command strings with eval
 hp=$(pid_of botp1) jp=$(pid_of botp2)
 check "node-x relays the pair" 'has node-x "Relaying \($hp\|$jp\)"'
 check "both were homed on node-x, as forced" '[ "$(logs mm | grep -c "relay home: node-x (forced)")" -ge 2 ]'
