@@ -404,7 +404,10 @@ fn the_real_node_and_mm_link_a_protocol_apart_but_not_two() {
         let link = UdpSocket::bind("127.0.0.1:0").unwrap();
         let node = crate::relay_node::start(&node_said.logger(), &settings, vec![port], link, 5_000).unwrap();
         if links {
-            wait("the node a protocol ahead to be up", || plan.nodes().is_up("t5", Instant::now()));
+            // MM can call the node up before the node has logged that it linked.
+            wait("the node a protocol ahead to be up and say so", || {
+                plan.nodes().is_up("t5", Instant::now()) && !node_said.lines("Linked to MM").is_empty()
+            });
             assert!(node_said.lines("Linked to MM").iter().any(|l| l.contains(&format!("protocol {}", link::PROTOCOL))));
         } else {
             wait("both ends to say why they don't link", || {
