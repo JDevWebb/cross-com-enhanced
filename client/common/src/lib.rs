@@ -9,6 +9,7 @@ pub mod exe;
 pub mod http;
 pub mod lobby_join;
 pub mod logging;
+pub mod net_trace;
 pub mod profiles;
 pub mod quick_match;
 pub mod runs;

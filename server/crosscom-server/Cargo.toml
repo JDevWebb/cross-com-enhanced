@@ -9,6 +9,7 @@ name = "crosscom-server"
 path = "src/main.rs"
 
 [dependencies]
+compat81 = { path = "../../compat81" }
 argon2 = "0.5"
 byteorder = { workspace = true }
 grfs_protocols = { path = "../grfs_protocols" }
@@ -16,6 +17,10 @@ quazal = { path = "../../quazal" }
 rand = { workspace = true }
 # Players' identities: their accounts are theirs by key, with no password (accounts.rs).
 crosscom-identity = { path = "../../identity" }
+# Updating itself on Windows (self_update.rs): the release lookup, its signature checks and the swap.
+crosscom-release = { path = "../../release" }
+# Reporting to the network's coordinator (federation.rs): HTTPS with rustls, as the launcher does.
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 # Game tokens are kept as SHA-256 hashes (accounts.rs).
 sha2 = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -24,6 +29,10 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring"] }
 socket2 = "0.6"
+# The relay sockets' "don't fragment" option (relay.rs), on Linux.
+libc = "0.2"
+# The relay link's HMAC-SHA256 (link.rs); the same ring rustls already builds on.
+ring = "0.17"
 serde = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
@@ -34,3 +43,5 @@ toml = { workspace = true }
 tempfile = "3"
 # The client's address echo and reach packets, checked against what the server reads and sends.
 crosscom-client-net = { path = "../../client/net" }
+# A real coordinator, for what a member reports and is told (federation.rs).
+crosscom-coordinator = { path = "../../coordinator" }

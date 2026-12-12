@@ -806,6 +806,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat81"
+version = "0.1.0"
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -991,6 +995,7 @@ dependencies = [
  "base64 0.22.1",
  "crosscom-client-common",
  "crosscom-identity",
+ "crosscom-release",
  "memchr",
  "ring",
  "serde",
@@ -1005,6 +1010,7 @@ dependencies = [
 name = "crosscom-launcher-app"
 version = "0.1.0"
 dependencies = [
+ "compat81",
  "crosscom-client-common",
  "crosscom-client-net",
  "crosscom-launcher",
@@ -1014,6 +1020,17 @@ dependencies = [
  "slint",
  "slint-build",
  "winres",
+]
+
+[[package]]
+name = "crosscom-release"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ring",
+ "serde",
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]
@@ -1930,8 +1947,6 @@ dependencies = [
 [[package]]
 name = "i-slint-backend-winit"
 version = "1.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae4fcf1b19e9cb109984d2af87d2b9485388c619265bff71dd523133888bee2"
 dependencies = [
  "accesskit",
  "accesskit_winit",

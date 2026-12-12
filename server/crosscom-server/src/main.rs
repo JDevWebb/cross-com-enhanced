@@ -6,6 +6,8 @@
 //! - the auth server, where the game signs in and gets a ticket for the secure server;
 //! - the secure server, where the game's online services are.
 //!
+//! With `role = "relay"`, only a relay node instead (`relay_node.rs`).
+//!
 //! ```text
 //! crosscom-server [--config crosscom-server.toml]
 //! crosscom-server [--config crosscom-server.toml] add-account NAME [PASSWORD | -]
@@ -23,13 +25,16 @@ mod clients;
 mod config;
 mod connections;
 mod dares;
+mod federation;
 mod fixed;
 mod friends;
 mod game_session;
+mod geo;
 mod here;
 mod imports;
 mod invitations;
 mod leaderboard;
+mod link;
 mod logs;
 mod maps;
 mod menu;
@@ -44,7 +49,10 @@ mod proxy;
 mod rate_limit;
 mod reach;
 mod relay;
+mod relay_link;
+mod relay_node;
 mod secure;
+mod self_update;
 mod sessions;
 mod signup;
 mod social;
@@ -67,6 +75,7 @@ use quazal::secretbox;
 use quazal::Context;
 use slog::error;
 use slog::info;
+use slog::warn;
 use slog::Logger;
 use sloggers::terminal::Destination;
 use sloggers::terminal::TerminalLoggerBuilder;
@@ -93,9 +102,14 @@ enum Command {
     ListImports,
     /// Puts an account's statistics back as they were before its import (`imports undo NAME`).
     UndoImport(String),
+    /// Asks the root updater for a release, or says how the last update went (`update`).
+    Update {
+        version: Option<String>,
+        rollback: bool,
+    },
 }
 
-const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT] | connections [DAYS] | imports [list | undo NAME]]";
+const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT] | connections [DAYS] | imports [list | undo NAME] | update [VERSION [--rollback]]]";
 
 fn parse_args() -> Result<(PathBuf, Command), String> {
     parse(std::env::args().skip(1))
@@ -130,6 +144,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Command), S
         [cmd] if cmd == "imports" => Command::ListImports,
         [cmd, sub] if cmd == "imports" && sub == "list" => Command::ListImports,
         [cmd, sub, name] if cmd == "imports" && sub == "undo" => Command::UndoImport(name.clone()),
+        [cmd] if cmd == "update" => Command::Update { version: None, rollback: false },
+        [cmd, version] if cmd == "update" => Command::Update {
+            version: Some(version.clone()),
+            rollback: false,
+        },
+        [cmd, version, flag] if cmd == "update" && flag == "--rollback" => Command::Update {
+            version: Some(version.clone()),
+            rollback: true,
+        },
         _ => return Err(USAGE.into()),
     };
     Ok((config, command))
@@ -145,6 +168,12 @@ fn logger(level: &str) -> Logger {
 }
 
 fn main() -> ExitCode {
+    compat81::keep();
+    // Before the settings are read: the updater's installer asks which release this is.
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        println!("crosscom-server {}", clients::RELEASE);
+        return ExitCode::SUCCESS;
+    }
     let (config_path, command) = match parse_args() {
         Ok(args) => args,
         Err(e) => {
@@ -159,6 +188,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if cfg!(windows) && config.auto_update && matches!(command, Command::Serve) && self_update::update_on_start(&logger(&config.log_level)) {
+        return ExitCode::SUCCESS;
+    }
+    // The server an update started leaves the old program (`.old`) alone: the old one is still
+    // running, watching whether this one stays up, and is deleted at the next ordinary start.
+    if cfg!(windows) && std::env::var_os(self_update::JUST_UPDATED).is_none() {
+        std::thread::spawn(crosscom_release::clean_up);
+    }
     match &command {
         Command::ListLogs => {
             print!("{}", logs::listing(&logs::list(&config.logs_dir)));
@@ -181,7 +218,20 @@ fn main() -> ExitCode {
                 }
             };
         }
+        Command::Update { version, rollback } => {
+            let (said, worked) = self_update::command(config.auto_update, &config.update_dir, &config.update_status, version.as_deref(), *rollback);
+            print!("{said}");
+            return if worked { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        }
         Command::Serve | Command::AddAccount { .. } | Command::Connections(_) | Command::ListImports | Command::UndoImport(_) => {}
+    }
+    // A relay node opens no database at all.
+    if config.role == config::Role::Relay {
+        if matches!(command, Command::Serve) {
+            return relay_node::serve(&config);
+        }
+        eprintln!("this server is a relay node (role = \"relay\"): it keeps no accounts or records");
+        return ExitCode::FAILURE;
     }
     let accounts = match Accounts::open(&config.database) {
         Ok(accounts) => Arc::new(accounts),
@@ -221,7 +271,7 @@ fn main() -> ExitCode {
             }
         }
         Command::ListImports | Command::UndoImport(_) => imports(&config, &accounts, &command),
-        Command::ListLogs | Command::ShowLog(_) => ExitCode::SUCCESS,
+        Command::ListLogs | Command::ShowLog(_) | Command::Update { .. } => ExitCode::SUCCESS,
     }
 }
 
@@ -357,6 +407,8 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     // The game sessions (secure server); the auth server takes out a restarted host's lobbies.
     let sessions = Arc::new(sessions::Sessions::default());
     // Checked as the settings were read.
+    relay::configure(config.relay);
+    game_session::configure(&config.session);
     relay::start(
         &logger,
         config.listen_ip,
@@ -365,6 +417,18 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
         Arc::clone(&sessions),
         config.relay_all,
     );
+    // Relay nodes, when this server is their matchmaking server (`[relay_nodes]`; checked as the
+    // settings were read). Without the link, the server's own relay carries everyone.
+    let node_link = match (relay_link::settings(config), relay::plan::get()) {
+        (Ok(Some(settings)), Some(plan)) => match relay_link::start(&logger, plan, settings) {
+            Ok(running) => Some(Arc::clone(&running.core)),
+            Err(e) => {
+                error!(logger, "{e}: no relay node is used");
+                None
+            }
+        },
+        _ => None,
+    };
     if let Err(e) = announce::start(&logger, Arc::clone(&sessions)) {
         error!(logger, "couldn't start checking players' announced addresses: {e}");
     }
@@ -405,7 +469,8 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
             .with_stats(Arc::clone(&stats))
             .with_sessions(Arc::clone(&sessions))
             .with_udp_ports(vec![config.auth_port, config.secure_port])
-            .with_reason_trace(config.reason_trace),
+            .with_reason_trace(config.reason_trace)
+            .with_updates(config.auto_update.then(|| config.update_status.clone())),
         // Checked as the settings were read.
         proxies: config.trusted_proxies().unwrap_or_default(),
         logs: logs::Logs::new(config.logs(), Arc::clone(&accounts), Arc::clone(&online)),
@@ -446,6 +511,20 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Choosing relay nodes: a player's friends and squadmates are kept on one node with it, and
+    // players forced onto a node for tests are known by their account names.
+    if let Some(plan) = relay::plan::get() {
+        let (friends, clans) = (Arc::clone(&friends), Arc::clone(&clans));
+        plan.set_related(move |pid| {
+            let mut related = friends.list(pid, friends::FRIEND, false).unwrap_or_default();
+            if let Some(clan) = clans.clan_of(pid).ok().filter(|&c| c != 0) {
+                related.extend(clans.members(clan).unwrap_or_default().into_iter().map(|m| m.pid));
+            }
+            related
+        });
+        let accounts = Arc::clone(&accounts);
+        plan.set_names(move |pid| accounts.name(pid).ok().flatten());
+    }
     let news = config.news.clone();
     // The DLC packs players say they have (at sign-in, on the auth server) and their lobbies use
     // (on the secure server): searches go by them.
@@ -455,6 +534,27 @@ fn serve(config: &Config, accounts: Arc<Accounts>) -> ExitCode {
     if let Some((port, front)) = config.https_port.zip(front.clone()).filter(|(port, _)| *port != config.http_port) {
         let listen = SocketAddr::new(config.listen_ip, port);
         spawn("https", logger.clone(), move |logger| tls::serve(&logger, listen, front).map_err(std::io::Error::other));
+    }
+    // A member of a network: reports to its coordinator, which says when to update (Linux).
+    match federation::settings(config) {
+        Ok(Some(_)) if cfg!(windows) => warn!(
+            logger,
+            "A Windows server isn't a member of a network (it updates itself as it starts): coordinator is ignored"
+        ),
+        Ok(Some(settings)) => {
+            let (online, logger) = (Arc::clone(&online), logger.clone());
+            // With relay nodes, it's their matchmaking server, and says how it sees them.
+            let load = move || federation::Load {
+                role: node_link.is_some().then_some("mm"),
+                players: u32::try_from(online.count()).unwrap_or(u32::MAX),
+                relay_ports_in_use: 0,
+                protocol: node_link.is_some().then_some(link::PROTOCOL),
+                relay_nodes: node_link.as_ref().map(|core| core.health(std::time::Instant::now())).unwrap_or_default(),
+            };
+            std::thread::spawn(move || federation::run(&logger, settings, load));
+        }
+        Ok(None) => {}
+        Err(e) => error!(logger, "{e}"),
     }
     let threads = [
         spawn("online config", logger.clone(), move |logger| online_config::serve(&logger, http_listen, http)),

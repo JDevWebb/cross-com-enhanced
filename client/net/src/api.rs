@@ -17,6 +17,8 @@ use serde::Serialize;
 
 pub const FORWARD_PATH: &str = "/api/forward";
 pub const REACH_PATH: &str = "/api/reach";
+/// `POST /api/avoid`: the addresses the game is not to send to (see [`avoid`]).
+pub const AVOID_PATH: &str = "/api/avoid";
 /// What the server's packet for `/api/reach` starts with, before the nonce.
 pub const REACH_PREFIX: &[u8] = b"crosscom-reach ";
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -148,4 +150,61 @@ mod tests {
         assert!(!is_reach(b"crosscom-reach 0011aabc", "0011aabb"));
         assert!(!is_reach(b"0011aabb", "0011aabb"));
     }
+}
+
+/// `POST /api/avoid`'s body.
+#[derive(Serialize)]
+struct AvoidRequest<'a> {
+    account: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token: Option<&'a str>,
+}
+
+/// `POST /api/avoid`'s answer.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct AvoidAnswer {
+    avoid: Vec<String>,
+    /// For an address in `avoid`, the relay address a packet for it goes to instead (absent from
+    /// an older server).
+    routes: std::collections::HashMap<String, String>,
+    /// For a player's connection ID (its game's `RVCID`), the relay route to it (absent from an
+    /// older server).
+    rvcids: std::collections::HashMap<String, String>,
+}
+
+/// What the server says about the addresses a game dials (see [`avoid`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AvoidList {
+    /// Addresses not to send to, each with the relay route to send to instead, if the server names one.
+    pub addresses: Vec<(SocketAddrV4, Option<SocketAddrV4>)>,
+    /// Connection ID of a player the pair reaches through a relay, and the route to it.
+    pub rvcids: Vec<(u32, SocketAddrV4)>,
+}
+
+/// The addresses the server says this player's game is not to send to: other addresses of the
+/// players its games reach through a relay, which each game announces to the other and the other
+/// probes, though only the relay carries the match. An address the server wrote that isn't an
+/// IPv4 address and port is left out. Each comes with the relay route to send to instead, when
+/// the server names one.
+///
+/// # Errors
+/// What the server or the connection said, when it couldn't be asked (an older server has no such
+/// call).
+pub fn avoid(server: &str, account: &str, token: Option<&str>) -> Result<AvoidList, String> {
+    let answer = post_json(server, AVOID_PATH, &AvoidRequest { account, token })?;
+    let answer: AvoidAnswer = serde_json::from_slice(&answer).map_err(|e| format!("{AVOID_PATH}: {e}"))?;
+    let mut rvcids: Vec<(u32, SocketAddrV4)> = answer.rvcids.iter().filter_map(|(id, route)| Some((id.parse().ok()?, route.parse().ok()?))).collect();
+    rvcids.sort_unstable();
+    Ok(AvoidList {
+        addresses: answer
+            .avoid
+            .iter()
+            .filter_map(|a| {
+                let address: SocketAddrV4 = a.parse().ok()?;
+                Some((address, answer.routes.get(a).and_then(|r| r.parse().ok())))
+            })
+            .collect(),
+        rvcids,
+    })
 }

@@ -92,8 +92,9 @@ const fonts = fs
 const text = `Cross-Com Enhanced: third-party notices
 ${rule}
 
-The release files (crosscom-launcher.exe, uplay_r1_loader.dll, ubiorbitapi_r2_loader.dll and
-crosscom-server-linux-x86_64) are built with the open source libraries below, which are used
+The release files (crosscom-launcher.exe, crosscom-launcher-linux-x86_64, uplay_r1_loader.dll,
+ubiorbitapi_r2_loader.dll, crosscom-server-linux-x86_64, crosscom-server-windows-x86_64.exe and
+crosscom-coordinator-linux-x86_64) are built with the open source libraries below, which are used
 under their own licences. This file lists each licence once, the libraries under it (name and
 version), and the licences' full texts as the libraries give them. A library offered under a
 choice of licences is listed under the one used; one under several licences at once is listed
@@ -108,7 +109,8 @@ ${summary}
 Fonts: IBM Plex Sans, Sans Condensed and Mono (SIL Open Font License 1.1), in the launcher and
 the client's overlay.
 
-SQLite, which the server builds in (through libsqlite3-sys), is in the public domain.
+SQLite, which the server and the coordinator build in (through libsqlite3-sys), is in the public
+domain.
 
 ${sections.join('\n')}
 ${rule}

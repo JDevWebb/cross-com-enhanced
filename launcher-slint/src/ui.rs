@@ -1403,7 +1403,9 @@ fn wire(w: &AppWindow, l: &Arc<Launcher>) {
         });
     }
     w.on_play(on(play));
-    w.on_update_now(on(|w, _| crate::update::now(w)));
+    w.on_update_now(on(crate::update::now));
+    w.on_update_confirm(on(crate::update::confirmed));
+    w.on_update_cancel(on(|w, _| crate::update::cancelled(w)));
     w.on_update_notes(on(|_, _| crate::update::notes()));
     w.on_update_later(on(|w, _| crate::update::later(w)));
     w.on_check_update(on(|w, _| crate::update::check(w)));

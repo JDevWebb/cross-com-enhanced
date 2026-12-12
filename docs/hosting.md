@@ -482,9 +482,11 @@ packets on. No setting is needed on the players' side; it works with any client.
   their first lobby; and
   two players whose join failed within seconds, or whose games already reached each other through
   the relay, for the next two hours (from their next lobby: the game learns where it's reached as
-  it opens Multiplayer). The relay's address is also offered to every player as a last resort,
-  after their own. `relay_all = true` (`CROSSCOM_RELAY_ALL`) puts everyone through it, for
-  players whose direct connections mostly fail.
+  it opens Multiplayer). The relay is chosen for each pair: a player who needs it is carried with
+  every player it meets, and two players who don't are given their own addresses, whoever else is in
+  the match. A pair that isn't carried is not offered the relay at all, so its first join ends if
+  the direct path doesn't work; that pair is carried from its next lobby. `relay_all = true`
+  (`CROSSCOM_RELAY_ALL`) puts everyone through it, for players whose direct connections mostly fail.
 - **What it costs:** the server carries those players' match traffic, a few KiB a second each
   (bursts as a match loads), and each takes a port while it plays; with every port taken, the
   quietest player's goes to the next. Matches through it go by way of the server, so they're
@@ -497,6 +499,211 @@ packets on. No setting is needed on the players' side; it works with any client.
   carrying two players (`Relaying ...`) and when it decides a pair needs it, and warns, at most
   once a minute, when players needed a port while every one was in use (`Relay full: ...`): more
   ports are the answer.
+
+### Netcode switches
+
+Changes to how a match's traffic and sessions are handled; each is on by default and can be
+turned off, or set back to its old value, one at a time (for a test rig, or to find which one a
+problem comes from). They are in the `[relay]` and `[session]` tables of `crosscom-server.toml` (or
+in the environment).
+
+- **`relay.forward_early`** (`CROSSCOM_RELAY_FORWARD_EARLY`, on): a packet to a player who hasn't
+  yet sent to the sender's port is dropped (counted as "not yet") until it has. With this on (the default), it goes
+  on at once when the destination's address is known from its other packets (a packet to another
+  port, to its own port, or its client's hello) and the destination was introduced to the sender's
+  port; that address then stands for the destination's packets to that port until a real one comes.
+  Nothing is learnt from packets of players the port wasn't introduced to. When a pair of players
+  ends (a player signs out, or both fall quiet for a minute) the log says, in one line, how many
+  packets went through, how many of them early, how many were dropped (not yet, over the limits),
+  the largest datagram and how long the first took (`Relay pair ... ended after ...`). A relay node
+  reads the same setting from its own file.
+- **`relay.sticky_ports`** (`CROSSCOM_RELAY_STICKY_PORTS`, on): without it, the lowest free port goes
+  to the next player at once, which may be the port the game of the last one is still closing a
+  connection on. With it, a freed port rests for 35 s (the game's own wait for a half-made
+  connection) and goes back to its player if it asks again; with every other port taken, the one that
+  rested longest is given anyway, before another player's port is taken for being quiet, and the log
+  says so. This applies to the server's own ports and to its mirror of each relay node's (the nodes
+  take whatever the server tells them).
+- **Fragments:** the relay's sockets allow datagrams to be fragmented (Linux's default sets the
+  "don't fragment" flag on what fits the path), as the game's packets go up to 2048 bytes. Nothing
+  to switch; the pair line above has the largest datagram.
+- **`session.gone_after_secs`** (`CROSSCOM_SESSION_GONE_AFTER_SECS`, 25): how long a host's game may be
+  silent (any packet, pings included, counts as hearing it) before another member may take its
+  session over. The game pings every 10 s, so the old 8 could take a healthy quiet host's session; 25 cannot.
+  Above 15, a member that asks too early is told no and may ask again after 5 s instead of a minute.
+  Lobbies stop being offered to searches after 20 s of silence whatever this is.
+- **`session.trim_urls`** (`CROSSCOM_SESSION_TRIM_URLS`, on): a game registers several addresses (one per
+  network adapter, its public one), and the server used to give a player all of them, plus the pair's relay
+  address, and the game dials each. With this on, a player whose pair is on a relay is given that relay's
+  address and no other: not the other player's public address (a path that answers the game's handshake and then
+  carries nothing ends the match), not an address on its own network, and not the relay of another node. Two
+  players behind one public address keep their addresses on their own network next to the relay. Pairs not on a
+  relay are given their addresses as before.
+- **`session.hide_closed`** (`CROSSCOM_SESSION_HIDE_CLOSED`, on) and
+  **`session.closed_properties`** (`CROSSCOM_SESSION_CLOSED_PROPERTIES`, `ID=VALUE` entries, none):
+  a host's game that has closed its lobby (or whose match started) refuses a joiner with a code the
+  joiner reports as "reason 10". With `hide_closed`, searches and the waiting list leave out a session
+  with one of `closed_properties` set to its value, and one a member went out of less than 5 s ago
+  (the host's own count of free places comes back as it notices the leave). The server cannot add
+  the joiner to a session itself, so only offering is held back. `closed_properties` is empty
+  because which property carries "closed" (or the match having started) is not known to the server: with `hide_closed` on, each
+  `UpdateSession` that changes properties is logged (`updated session ...: ID: before -> after`).
+
+### Relay nodes
+
+A relay node is the same program with `role = "relay"`: it only forwards match traffic, near
+players who are far from the network's main server, for the players that server (the
+matchmaking server) introduces to it. It has no database, sign-in, HTTP or game services, and
+nothing to back up.
+
+```toml
+role = "relay"                        # CROSSCOM_ROLE
+public_address = "203.0.113.10"       # the node's public IP address (not a name)
+relay_ports = "21032-21047"
+
+[relay_role]
+mm_address = "203.0.113.1:21049"      # the matchmaking server's link port; CROSSCOM_RELAY_MM_ADDRESS
+node_id = "relay-1"                   # its name there; CROSSCOM_RELAY_NODE_ID
+key_file = "relay-link.key"           # CROSSCOM_RELAY_KEY_FILE
+```
+
+- **The key:** 32 random bytes (`head -c 32 /dev/urandom > relay-link.key && chmod 600
+  relay-link.key`), in the folder of `database` unless the path says otherwise. The matchmaking
+  server's entry for the node has the same key. The node also keeps `relay-link.epoch` there.
+- **Ports:** only `relay_ports` (UDP) open to players. The link to the matchmaking server is
+  opened by the node, so nothing else needs to be open; the matchmaking server's link port must
+  take it from the node's address.
+- **Limits:** a node forwards less than a full server by default, as it often shares its machine:
+  500 packets and 1 MiB a second per port, 5000 packets and 2.5 MB (20 Mbit/s) a second for the
+  node (`port_packets_per_second`, `port_bytes_per_second`, `node_packets_per_second`,
+  `node_bytes_per_second` in `[relay_role]`). Its memory is a few MB plus 64 KiB per port.
+- **What it knows:** the players it's told of, by account number and the address the matchmaking
+  server sees them at, in memory only, for as long as they play through it. Its log names
+  accounts, not addresses.
+- **If it restarts,** it tells the matchmaking server, which sends its table again; a match
+  through it loses well under a second. If the matchmaking server restarts, the node forgets its
+  table and is sent the new one. `crosscom-server` commands other than serving (`add-account`
+  and the like) don't run on a relay node.
+
+**On the matchmaking server**, each node is listed in `[relay_nodes]`, with the UDP port their
+links come to. Without `link` (the default) the server uses no nodes, only its own relay.
+
+```toml
+[relay_nodes]
+link = "0.0.0.0:21049"                # UDP; CROSSCOM_RELAY_LINK
+
+[[relay_nodes.nodes]]
+id = "relay-1"                        # the node's node_id
+address = "203.0.113.10"              # its public_address: players reach it there, its link comes from it
+ports = "21032-21047"                 # optional: its relay ports must then be exactly these
+key_file = "relay-1.key"              # the node's key (or key = "64 hex digits")
+region = "Singapore"                  # optional, for the log
+```
+
+- **Firewall:** the link port takes UDP from the nodes' addresses only; nothing else is opened.
+  A datagram from another address, or not sealed with that node's key, is dropped.
+- **The log** says when a node links, says hello (its release and ports) and is up, and when it
+  goes down (`Relay node ... down`: silent for 15 seconds; new pairs then go to another node, or
+  to the server's own relay). A node whose address or ports aren't as configured is refused
+  (`... not used`). Every ten minutes, a node that did something gets a line of counters: packets
+  forwarded, pairs relayed, refusals, packets that came before their introduction.
+- **Restarts:** the server keeps `relay-link-mm.epoch` beside the database. After it restarts,
+  each node forgets its table at its next report (within 5 seconds), so matches relayed by a
+  node end with a restart of the matchmaking server, as they do through its own relay.
+- **Which node:** each node lists the players it's the home of, by country. A player who needs
+  the relay is homed by the address the server sees it at, by the regional internet registries'
+  public statistics (built into the server, see `scripts/ipv4-countries.py`; nothing is looked
+  up as it runs):
+
+  ```toml
+  [relay_nodes]
+  default = "local"                     # the home of players no node takes (the default)
+
+  [[relay_nodes.nodes]]
+  id = "relay-1"
+  # ...
+  countries = ["KR", "JP", "TW"]        # ISO codes (the United Kingdom is GB)
+  registries = ["apnic"]                # and the rest of a registry's countries: afrinic, apnic,
+                                        # arin, lacnic, ripencc (a country another node names stays its)
+  except_countries = ["AU", "NZ"]       # but these (they go to the default)
+
+  [[relay_nodes.homes]]                 # before countries: a network placed in the wrong country
+  address = "198.51.100.0/24"
+  node = "local"                        # a node's id, or local
+  ```
+
+  The server refuses a country or registry two nodes name, a code the statistics don't have, or a
+  node that isn't listed; it logs whose home each node is as it starts.
+- **What can change it:**
+  - players on the server's machine, its LAN or a VPN, or on a relayed network such as WARP
+    always use the server's own relay (a node knows players only by the address the server sees);
+  - a player whose friend, squadmate or session mate is already on another node goes there
+    too, so a party plays through one node;
+  - a node that's down or full: the next node up with room, then the server's own relay;
+  - with `relay_all`, everyone uses the server's own relay.
+
+  A player stays on its node while that node is up, however often its game asks; it's logged
+  (`0x1234's relay home: relay-1 (country KR)`). Two players meet on one node: the one either was
+  homed on, or the host's when they were homed on different ones (logged as `relay_conflict`, and
+  counted in the connection records: one of them may then not reach the match). Two players
+  neither of whom was homed meet on the node both would be homed on (kept for the pair while it's
+  up), else the server's own relay. When no entry names a node (`countries`, `registries`,
+  `default`, `homes` or `force`) everyone stays on the server's own relay and the nodes only link
+  and report; with `relay_ports = "off"` there, players who need a relay go to the first node up
+  with room.
+- **Testing aid, not for players:** `[[relay_nodes.force]]` puts a player on a node whatever its
+  country, friends or `relay_all`, by account name (`account = "testbot-1"`) or address (`address
+  = "203.0.113.7"`), with `node = "relay-1"` or `"local"`; or from the environment,
+  `CROSSCOM_RELAY_FORCE="testbot-1=relay-1 203.0.113.7=local"`. Each one is logged as the server
+  starts. Forcing chooses the node only: a player is relayed at all only with `relay_all`, after a
+  failed join, when its client reports a router that needs it, or on WARP, so a test rig runs
+  with `relay_all = true`. The server must see the players at public addresses: a player at a
+  private, loopback or VPN address can't use a node, forced or not. A player keeps the node it's
+  given first until it signs out (or the node goes down).
+- **Releases:** a node and its matchmaking server may run different releases. They link while
+  the relay link protocols they speak meet (each release speaks its own and the one before). If
+  they have none in common, both logs say so (`... speaks relay link protocol ...: Update the
+  older of the two`), the node is down at once and its players use the server's own relay.
+
+#### Installing a relay node
+
+A relay node fits on a small Linux machine that already runs another service (x86-64, the GNU C
+library 2.35 or newer, 300 MB of memory free). `deploy/linux/install-relay.sh`, run as root from
+a checkout of the release, installs it next to that service and touches nothing of the
+service's:
+
+```sh
+sudo deploy/linux/install-relay.sh --id relay-1 --public-ip 203.0.113.10 \
+    --mm 203.0.113.1:21049 --release 0.2.0 \
+    --coordinator https://coordinator.example.org --token-file join-token
+```
+
+- It makes a `crosscom` user, downloads the release and installs it in `/opt/cross-com` only if
+  its signature matches the release key. It writes `/etc/cross-com.toml`, makes the link key
+  once (`/var/lib/cross-com/relay-link.key`) and installs `cross-com.service`
+  (`deploy/linux/cross-com-relay.service`).
+- **Limits:** the unit gives the node at most 128 MB of memory and a low CPU weight, and under
+  memory pressure the kernel stops it before the machine's own service. It runs with no
+  privileges and can write only `/var/lib/cross-com`.
+- **Output:** it prints the `[[relay_nodes.nodes]]` entry for the matchmaking server's settings,
+  with the key, and the coordinator commands that make the node a relay. Pass the key on over
+  SSH only.
+- **Firewall:** players need UDP `--ports` (21032-21047 by default). With ufw active, it adds
+  one rule and records it, and `--uninstall` removes it. Otherwise it changes no firewall and
+  prints the command to run. A node needs no HTTPS name, web server or reverse proxy, and the
+  script never touches their settings.
+- **Running it again** with the same options changes nothing. With new options it rewrites the
+  settings, keeps the old file beside them and keeps the key. Once the node has joined the
+  network, a new run removes the join token from the settings.
+- **Updates:** it installs the root updater (see "Updating itself"). The node reports to the
+  coordinator, and it is told about a new release before its matchmaking server is. It installs
+  that release only while no match goes through it: no relay port has carried a packet for two
+  minutes. The updater checks that the new release came up at `http://127.0.0.1:8091/api/info`,
+  which the node serves on loopback only (`info_address` in `[relay_role]`, `--info`).
+- `--uninstall` removes what it put there and keeps the key and membership. `--purge` removes
+  those and the user too.
+- `scripts/relay-node-selftest.sh` runs the whole install in a throw-away container with no
+  network, against a release signed with a throw-away key.
 
 ## Connection records
 
@@ -516,7 +723,12 @@ seconds is recorded as `unreached`. Each record also has what both
 players' clients said about their routers: whether they forward the game's port, and how they map
 ports (consistent, or symmetric: a port per destination, which other players mostly can't punch
 through). Records name players by account, with no addresses, and are kept in the database for
-90 days. A join that ends early is also logged (`... ended after 33 s: left`).
+90 days. A join that ends early is also logged (`... ended after 33 s: left`). When the two
+players' games reached each other through a relay, the record names it (`local` for the
+server's own, else the relay node's id) and the summary counts joins by it; it's the relay
+their games last went through while both were signed in, so a join made directly between two
+players relayed earlier that evening may be counted as relayed. A join between two players homed
+on different relay nodes is marked too, and the summary counts those and how many ended early.
 
 **Reading them:**
 
@@ -650,6 +862,18 @@ cargo run -p crosscom-testbot -- SERVER_ADDRESS NAME PASSWORD             # an a
 cargo run -p crosscom-testbot -- SERVER_ADDRESS NEWNAME x --signup CODE    # a new identity's account
 ```
 
+**Updates:** the Windows server looks for a newer release each time it starts, checks it against
+the release key as the launcher does (the signature names the version, the file matches
+`SHA256SUMS`), puts it in its own place and starts it with the same arguments. The old server waits 20
+seconds to see that the new one stays up: if it stops (or doesn't start), the old exe is put
+back, the server goes on as it was, and that release isn't tried again (a `.update-failed` file
+beside the exe names it; a newer release is). The old exe stays beside the new one as `.old`
+until the next ordinary start. It's on by default; `auto_update = false`
+(`CROSSCOM_AUTO_UPDATE=false`) turns it off, and so does a build between releases. It never
+updates while it runs, so nobody is dropped: restart it when you want the new release. The
+server the launcher hosts is the launcher's own copy and doesn't look: it moves with the
+launcher.
+
 Two bots, or a bot and the game, test matchmaking: one runs with `--host 60`, the other with
 `--join`. `--reach` checks what the client does about players' routers: the address echo on both
 UDP ports, the router report and the reach packet (run it on the server's own machine, at
@@ -663,6 +887,105 @@ docker compose -f docker/compose.yaml up -d --build
 ```
 
 Accounts and statistics stay in the volume.
+
+## Updating itself
+
+A server on Linux can move itself to each new release, checked against the release key. It stays
+unprivileged: a small root service, the updater, does the installing, so a flaw in the server
+can't have it run anything but a release the key signed.
+
+1. Install the updater, from a checkout of the release you run (as root; the server is
+   `/opt/cross-com/crosscom-server`, run by `cross-com.service`):
+   ```sh
+   sudo deploy/linux/install-updater.sh --config /etc/cross-com.toml
+   ```
+2. Set `auto_update = true` (`CROSSCOM_AUTO_UPDATE`), and `update_dir` to the server's own folder
+   if that isn't where it runs from (`/var/lib/cross-com` there).
+3. Ask for a release, or see how the last one went:
+   ```sh
+   sudo -u crosscom crosscom-server --config /etc/cross-com.toml update 0.2.0
+   sudo -u crosscom crosscom-server --config /etc/cross-com.toml update
+   ```
+
+The server writes the release to `update-request`; the updater takes it, downloads that release
+from GitHub, and checks `SHA256SUMS.sig` against the release key (the signature names the
+version) and the program against `SHA256SUMS`. It keeps the running program in
+`/opt/cross-com/previous/`, swaps in the new one, restarts the service and waits 90 seconds for
+`/api/info` to say the new release. If it doesn't, the old program goes back and the release isn't
+tried again for an hour. It never installs an older release than the one running, except the kept
+copy for 14 days (`update 0.1.9 --rollback`), and never one below `/etc/cross-com/min-release`
+(the release before the last update). `/api/info` shows `updates` with how the last one went.
+`scripts/updater-test.sh` checks all of this against fake releases.
+
+### Being part of a network
+
+A Linux server can join a network's coordinator, which then rolls each new signed release out to
+the network's servers. A server is told to move when nobody is playing on it (or two hours into
+the rollout, whatever); one whose updater failed or went back isn't told the same release again.
+An admin can pause, halt or roll back (every server back to the release before). This needs the
+updater above and `auto_update = true`; without them the server still reports in, and says it
+wasn't able to.
+
+```toml
+coordinator = "https://coordinator.example"   # https only (or this machine): the server's secret goes there
+coordinator_token = "…"                       # the network's join token, from its admin; needed once
+server_id = "eu1"                             # 1-64 letters, digits, hyphens; from public_address if unset
+```
+
+(`CROSSCOM_COORDINATOR`, `CROSSCOM_COORDINATOR_TOKEN`, `CROSSCOM_SERVER_ID`.) The server joins as
+it starts and keeps the secret it's given in `coordinator-credentials` beside its database, so the
+token can come out of the settings afterwards. It reports its release, whether it takes updates,
+how many players are on it and how its updater did, every 30 seconds. The coordinator only names
+the release and when: the updater checks it against the release key, so a coordinator can't have
+a server run anything unsigned. A Windows server isn't a member: it updates itself as it starts.
+
+What a server is in the network (its role: `mm`, `relay` or `game`), its region, its relay ports,
+whether matchmaking may use it, and the one address it may report from are set by the network's
+admin on the coordinator, never by the server. A server pinned to an address is refused from any
+other. A relay's ports in use count as players for updates: a relay node isn't told to update
+while matches go through it, however long the rollout has run (and it checks again itself before
+it asks its updater).
+
+In a network with relay nodes, the relay nodes get a new release first and the matchmaking server
+gets it last. The matchmaking server is told only when every relay node that reports in and takes
+updates runs the release, or has failed it. It waits for that for two hours at most. After four
+hours it's told even with players on it. Each one still waits until it's empty. A node and the
+server always share a relay link protocol in this order, as long as no release skips one (see
+`docs/releasing.md`).
+
+Each heartbeat also says what the server thinks it is and the relay link protocol it speaks. A
+matchmaking server also says how it sees each relay node: up or down, and on which protocol.
+The coordinator only shows this; the admin's settings decide. `crosscom-coordinator status` lists
+each member as up or down (silent for three minutes), with its role, region, release, players,
+relay ports in use and how matchmaking sees it.
+
+The token only ever makes a new member: an id that has joined is taken again only with that
+server's own secret, however long it has been silent. A server that lost `coordinator-credentials`
+says so in its log; the network's admin then runs `crosscom-coordinator reset-server ID`, which
+kills the old secret and lets the next join with the token (put it back in the settings if it was
+taken out) take the id, once. The admin does the same when a server's host may have been
+compromised.
+
+### Running a coordinator
+
+Each release carries the coordinator for Linux x86_64, `crosscom-coordinator-linux-x86_64`,
+signed with the rest. Download it with `SHA256SUMS` and `SHA256SUMS.sig`, check them with
+`verify-release.sh` ([releasing.md](releasing.md#checking-a-download)), and install it. It isn't
+a member of itself, so nothing updates it: a new release is put in the same way, then its service
+restarted. It keeps everything in one SQLite file, and the admin's commands work on that file
+(`crosscom-coordinator` with no command lists them).
+
+```sh
+crosscom-coordinator --db /var/lib/cross-com-coordinator/coordinator.db serve \
+  --listen 127.0.0.1:8710 --trusted-proxies 127.0.0.1,::1
+crosscom-coordinator --db /var/lib/cross-com-coordinator/coordinator.db join-token --new
+```
+
+It listens on loopback, for a reverse proxy on the same machine to give it HTTPS. Name that proxy
+in `--trusted-proxies`, as for a server's `trusted_proxies`: the join limit, the log and pinned
+addresses then go by the caller's address from `X-Forwarded-For`, which is believed from those
+addresses only. A server on the same machine can reach it straight, at `http://127.0.0.1:8710`;
+pin that one to `127.0.0.1`.
 
 ### Older clients
 

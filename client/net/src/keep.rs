@@ -30,6 +30,8 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU16;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::thread;
@@ -48,6 +50,21 @@ use crate::portmap;
 
 /// The port the game binds for its peer-to-peer traffic.
 pub const GAME_PEER_PORT: u16 = 2346;
+
+/// The port this game really has: [`GAME_PEER_PORT`], unless another game on this PC held it and
+/// the client gave this one another (`set_peer_port`), which the game then tells other players.
+static PEER_PORT: AtomicU16 = AtomicU16::new(GAME_PEER_PORT);
+
+/// The port this game's peer-to-peer socket is on.
+#[must_use]
+pub fn peer_port() -> u16 {
+    PEER_PORT.load(Ordering::Relaxed)
+}
+
+/// This game's peer-to-peer socket is on `port`, not the game's own.
+pub fn set_peer_port(port: u16) {
+    PEER_PORT.store(port, Ordering::Relaxed);
+}
 /// How long the router is asked to keep the forward, and how often it's renewed.
 const LEASE: u32 = 30 * 60;
 const RENEW: Duration = Duration::from_secs(10 * 60);
@@ -154,6 +171,136 @@ impl Reachable {
 }
 
 static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
+/// The addresses the server says the game is not to send to (see [`api::avoid`]), and when it
+/// last said.
+static AVOID: Mutex<(Option<Instant>, Vec<(std::net::SocketAddrV4, Option<std::net::SocketAddrV4>)>)> = Mutex::new((None, Vec::new()));
+/// The relay route to each player the pair reaches through a relay, by its game's connection ID.
+static ROUTES: Mutex<(Option<Instant>, Vec<(u32, std::net::SocketAddrV4)>)> = Mutex::new((None, Vec::new()));
+/// How often the server is asked, how soon again when it couldn't be (the last list is kept), and
+/// how long a list is trusted without hearing again.
+const AVOID_EVERY: Duration = Duration::from_secs(3);
+const AVOID_AFTER_ERROR: Duration = Duration::from_secs(5);
+const AVOID_TRUSTED: Duration = Duration::from_secs(90);
+
+/// Wakes the loop that asks the server for the list (see [`route_when_fresh`]).
+static ASK_NOW: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+/// Whether that loop runs in this process (no waiting for it when it doesn't).
+static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A table this young is as good as one just asked for.
+const FRESH: Duration = Duration::from_secs(4);
+
+/// [`route_for_rvcid`], for a game that is about to dial that player: the table the server last
+/// gave must be a few seconds old at most, else the server is asked now and up to `wait` is given
+/// for the answer (a game that joined a match late learns its routes after it is told the other
+/// games' addresses, and a pair can move to another node while a match loads). Whatever is known
+/// then, if the server doesn't answer in time.
+#[must_use]
+pub fn route_when_fresh(rvcid: u32, wait: Duration) -> Option<std::net::SocketAddrV4> {
+    let age = || ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.map(|at| at.elapsed());
+    if ASKING.load(std::sync::atomic::Ordering::Relaxed) && !age().is_some_and(|a| a < FRESH) {
+        let asked = Instant::now();
+        {
+            *ASK_NOW.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            ASK_NOW.1.notify_all();
+        }
+        let until = asked + wait;
+        while Instant::now() < until && !ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_some_and(|at| at >= asked) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        info!("The relay routes were {} when the game's peers' addresses came in", if age().is_some_and(|a| a < FRESH) { "asked for again and answered" } else { "asked for again, and not answered in time" });
+    }
+    route_for_rvcid(rvcid)
+}
+
+/// Whether the server says the game is not to send to `address`.
+#[must_use]
+pub fn avoided(address: std::net::SocketAddrV4) -> bool {
+    let list = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) && list.1.iter().any(|(a, _)| *a == address)
+}
+
+/// The relay route to the player whose game's connection ID is `rvcid`, when the server names one
+/// (the game dials a peer by that ID, at the addresses the peer announced).
+#[must_use]
+pub fn route_for_rvcid(rvcid: u32) -> Option<std::net::SocketAddrV4> {
+    let list = ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) {
+        list.1.iter().find(|(id, _)| *id == rvcid).map(|(_, r)| *r)
+    } else {
+        None
+    }
+}
+
+/// The relay address a packet for `address` goes to instead, when the server says not to send to
+/// `address` and names one (a game that announced its direct addresses before its pair had a
+/// relay dials them again when a match loads; the relay carries the match).
+#[must_use]
+pub fn route_of(address: std::net::SocketAddrV4) -> Option<std::net::SocketAddrV4> {
+    let list = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if list.0.is_some_and(|at| at.elapsed() < AVOID_TRUSTED) {
+        list.1.iter().find(|(a, _)| *a == address).and_then(|(_, r)| *r)
+    } else {
+        None
+    }
+}
+
+/// Asks the server for the addresses the game is not to send to, every few seconds, for as long
+/// as the process runs; says in the log when the list changes.
+fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
+    let mut failed = false;
+    ASKING.store(true, std::sync::atomic::Ordering::Relaxed);
+    loop {
+        match api::avoid(server, account, token) {
+            Ok(answer) => {
+                let list = answer.addresses;
+                {
+                    let mut routes = ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if routes.1 != answer.rvcids {
+                        if !answer.rvcids.is_empty() {
+                            info!("The server names relay routes by connection ID: {}", answer.rvcids.iter().map(|(id, r)| format!("{id} -> {r}")).collect::<Vec<_>>().join(", "));
+                        }
+                        routes.1 = answer.rvcids;
+                    }
+                    routes.0 = Some(Instant::now());
+                }
+                if failed {
+                    debug!("avoid list: the server answers again");
+                }
+                failed = false;
+                let mut now = AVOID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if now.1 != list {
+                    if list.is_empty() {
+                        info!("The server no longer names addresses the game is not to send to");
+                    } else {
+                        info!(
+                            "The server names addresses the game is not to send to (players it reaches through the relay announce others that carry nothing): {}",
+                            list.iter()
+                                .map(|(a, r)| r.map_or_else(|| a.to_string(), |r| format!("{a} (sent to {r} instead)")))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                    }
+                    now.1 = list;
+                }
+                now.0 = Some(Instant::now());
+            }
+            Err(e) => {
+                // The last list is kept (and trusted for a while): an error is not "avoid nothing".
+                if !failed {
+                    debug!("avoid list: {e}");
+                }
+                failed = true;
+            }
+        }
+        // Until the next time, or until somebody needs the answer now.
+        let wait = if failed { AVOID_AFTER_ERROR } else { AVOID_EVERY };
+        let mut asked = ASK_NOW.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !*asked {
+            asked = ASK_NOW.1.wait_timeout(asked, wait).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        *asked = false;
+    }
+}
 static STATUS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 /// What the client found so far (none before it has looked at the router).
@@ -211,6 +358,12 @@ fn update(change: impl FnOnce(&mut Connection)) {
 pub fn spawn(server: String, account: String, token: Option<String>, game_dir: Option<PathBuf>) {
     if let Some(dir) = game_dir {
         let _ = STATUS_PATH.set(dir.join(STATUS_FILE));
+    }
+    // With the player's token if it has one: the server then knows the call is the player's own;
+    // without, it takes it from where the player's game is seen.
+    {
+        let (server, account, token) = (server.clone(), account.clone(), token.clone());
+        let _ = thread::Builder::new().name("avoid list".into()).spawn(move || keep_avoiding(&server, &account, token.as_deref()));
     }
     let started = thread::Builder::new().name("port forward".into()).spawn(move || run(&server, &account, token.as_deref()));
     if let Err(e) = started {
@@ -317,7 +470,7 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
     let report = |forward: Option<api::Forward>| api::ForwardReport {
         account: account.to_owned(),
         token: token.filter(|t| crosscom_client_common::config::is_game_token(t)).map(str::to_owned),
-        local: format!("{local}:{GAME_PEER_PORT}"),
+        local: format!("{local}:{}", peer_port()),
         forward,
         nat: nat.as_str().into(),
         relay_tag: Some(format!("{:016x}", relay_tag())),
@@ -340,7 +493,8 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
             }
         }
     };
-    let mut ask = portmap::port_to_ask(GAME_PEER_PORT, Some(seen));
+    let game_port = peer_port();
+    let mut ask = portmap::port_to_ask(game_port, Some(seen));
     let mut checked = false;
     // What the server last said about reaching the game from outside, logged as it changes.
     let mut open = None;
@@ -359,12 +513,12 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
         Err(e) => warn!("port forward: couldn't tell the server: {e}"),
     };
     loop {
-        match portmap::map_as(GAME_PEER_PORT, ask, Some(local), LEASE, DESCRIPTION) {
+        match portmap::map_as(game_port, ask, Some(local), LEASE, DESCRIPTION) {
             Ok(mapping) => {
                 if !checked && beside {
                     checked = true;
                     info!(
-                        "port forward: {} forwards {} to {local}:{GAME_PEER_PORT} (not tested: the server is on this network)",
+                        "port forward: {} forwards {} to {local}:{game_port} (not tested: the server is on this network)",
                         mapping.how, mapping.public
                     );
                 }
@@ -382,7 +536,7 @@ fn keep(server: &str, account: &str, token: Option<&str>) -> Ended {
                         continue;
                     }
                     checked = true;
-                    info!("port forward: {} forwards {} to {local}:{GAME_PEER_PORT}", mapping.how, mapping.public);
+                    info!("port forward: {} forwards {} to {local}:{game_port}", mapping.how, mapping.public);
                 }
                 // Renewed as it is: the same port each time.
                 ask = mapping.public.port();

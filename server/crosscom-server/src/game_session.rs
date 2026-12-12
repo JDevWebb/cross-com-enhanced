@@ -2,7 +2,12 @@
 //! and finds, joins and leaves. The sessions themselves are in `sessions`.
 
 use std::net::IpAddr;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
 
 use grfs_protocols::game_session_service::game_session_protocol::*;
 use grfs_protocols::game_session_service::types::GameSessionInvitationReceived;
@@ -33,28 +38,90 @@ use crate::sessions;
 use crate::sessions::Sessions;
 use crate::ticket::player;
 
-/// How long a host's game has been silent when another player may take over hosting. A game asks
-/// about 10 s after losing its host, and pings every 10 s: so a live host may now and then have
-/// been quiet this long too. That's accepted, and bounded: only a player in the match may, once
-/// a minute (`Sessions::take_over`). What it gains is the session's listing here (its settings and
-/// who is listed in it), not the match itself, which the players' games run between them.
-const GONE_AFTER: std::time::Duration = std::time::Duration::from_secs(8);
+/// How long a host's game has been silent when another player may take over hosting, unless
+/// `session.gone_after_secs` says another. A game asks about 10 s after losing its host, and
+/// pings every 10 s: so with this old value a live host may now and then have been quiet this
+/// long too. That's accepted, and bounded: only a player in the match may, once a minute
+/// (`Sessions::take_over`). What it gains is the session's listing here (its settings and who is
+/// listed in it), not the match itself, which the players' games run between them.
+const GONE_AFTER_DEFAULT: u64 = 8;
+static GONE_AFTER_SECS: AtomicU64 = AtomicU64::new(GONE_AFTER_DEFAULT);
 
-/// Whether `pid`'s game has gone (not heard from for [`GONE_AFTER`], or never).
-fn gone(pid: u32) -> bool {
-    quazal::last_heard(pid).is_none_or(|t| t.elapsed() > GONE_AFTER)
+/// A host quiet longer than this is not a live one: the game pings every 10 s, so even a late
+/// ping keeps it below. With a takeover threshold above this, refusing a member that asks too
+/// early costs nothing but a short wait, instead of the minute that keeps a quiet-but-live
+/// host's listing from being taken by a spammer.
+const LIVE_HOST_QUIET_MAX: Duration = Duration::from_secs(15);
+
+/// The takeover threshold.
+fn gone_after() -> Duration {
+    Duration::from_secs(GONE_AFTER_SECS.load(Ordering::Relaxed))
 }
 
-/// How long a host's game may have been silent and its lobby still be offered. Longer than
-/// [`GONE_AFTER`]: a search mustn't miss a live host between two pings (every 10 s, so two of
-/// them fit). A host whose game has gone (it crashed, or its PC lost the connection) keeps its
-/// listing for host migration, until its connection expires, but nobody new is sent to it.
-const OFFERED_WHILE_HEARD: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long a member refused a takeover waits before asking again (see `Sessions::take_over`).
+fn takeover_retry() -> Duration {
+    if gone_after() > LIVE_HOST_QUIET_MAX {
+        Duration::from_secs(5)
+    } else {
+        sessions::RETRY_AFTER
+    }
+}
+
+/// Whether `pid`'s game has gone: not heard from for the takeover threshold, or never. Heard
+/// from is any packet of its connections to the server, pings included (`quazal::last_heard`), so
+/// a host whose link is alive is never gone, however quiet its match.
+fn gone(pid: u32) -> bool {
+    quazal::last_heard(pid).is_none_or(|t| t.elapsed() > gone_after())
+}
+
+/// How long a host's game may have been silent and its lobby still be offered. A search mustn't
+/// miss a live host between two pings (every 10 s, so two of them fit). A host whose game has
+/// gone (it crashed, or its PC lost the connection) keeps its listing for host migration, until
+/// its connection expires, but nobody new is sent to it. (With a takeover threshold above this,
+/// a lobby stops being offered a while before its host may be replaced.)
+const OFFERED_WHILE_HEARD: Duration = Duration::from_secs(20);
 
 /// Whether `pid`'s game was heard from lately enough for its lobby to be offered (to a search,
 /// and in `/api/info`'s waiting lobbies).
 pub(crate) fn heard_lately(pid: u32) -> bool {
     quazal::last_heard(pid).is_some_and(|t| t.elapsed() < OFFERED_WHILE_HEARD)
+}
+
+/// Whether searches leave out sessions their host closed, or whose member just left
+/// (`session.hide_closed`), and the properties that mean closed (`session.closed_properties`).
+static HIDE_CLOSED: AtomicBool = AtomicBool::new(false);
+/// Whether a pair on a relay is given the relay's address and no other (`session.trim_urls`).
+static TRIM_URLS: AtomicBool = AtomicBool::new(true);
+
+/// `session.trim_urls`.
+pub(crate) fn trimming() -> bool {
+    TRIM_URLS.load(Ordering::Relaxed)
+}
+static CLOSED_PROPERTIES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+fn closed_properties() -> Vec<(u32, u32)> {
+    CLOSED_PROPERTIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
+/// Whether a search leaves `s` out for being closed to joiners (see
+/// [`sessions::Session::hidden_from_search`]); never without `session.hide_closed`.
+fn hidden(s: &sessions::Session) -> bool {
+    HIDE_CLOSED.load(Ordering::Relaxed) && s.hidden_from_search(&closed_properties())
+}
+
+/// Whether a lobby is listed in `/api/info` and offered to searches as far as its host goes: heard
+/// lately, and not closed (see [`hidden`]).
+pub(crate) fn offerable(s: &sessions::Session) -> bool {
+    heard_lately(s.host) && !hidden(s)
+}
+
+/// Sets what the settings ask for (`[session]`): the takeover threshold, and what a search
+/// leaves out.
+pub fn configure(tuning: &crate::config::SessionTuning) {
+    GONE_AFTER_SECS.store(tuning.gone_after_secs, Ordering::Relaxed);
+    HIDE_CLOSED.store(tuning.hide_closed, Ordering::Relaxed);
+    TRIM_URLS.store(tuning.trim_urls, Ordering::Relaxed);
+    *CLOSED_PROPERTIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = tuning.closed().unwrap_or_default();
 }
 
 /// Results a search returns at most, and players one invitation may go to.
@@ -176,6 +243,150 @@ fn host_first(urls: &mut Vec<StationURL>, pid: u32, at: Option<IpAddr>, local_po
     }
 }
 
+/// `urls` (one player's, as a viewer is given them) cut to the route the pair's relay gives: the
+/// pair's relay address; and, for two players behind one public address, the addresses on their
+/// network too, which they reach each other at. Nothing is cut when that would leave none.
+fn trim_to_route(urls: Vec<StationURL>, relayed: &crate::relay::RelayUrl, pid: u32, same_public: bool) -> Vec<StationURL> {
+    let is_route = |u: &StationURL| u.address == relayed.url.address && u.port == relayed.url.port || relayed.is(pid, u);
+    let keep = |u: &StationURL| is_route(u) || (same_public && !crate::relay::owns(pid, u) && !loopback(u) && private(u));
+    let kept: Vec<StationURL> = urls.iter().filter(|u| keep(u)).cloned().collect();
+    if kept.iter().any(is_route) { kept } else { urls }
+}
+
+/// Whether `url` is at a private address (an address on a home or office network).
+pub(crate) fn private(url: &StationURL) -> bool {
+    match url.address.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
+/// Tells the log which addresses each participant was given to `viewer` (what the game dials).
+fn log_participants(logger: &Logger, viewer: u32, call: &str, participants: &[GameSessionParticipant]) {
+    for p in participants.iter().filter(|p| p.pid != viewer) {
+        info!(logger, "{viewer:#x} is given {:#x}'s addresses ({call}): {}", p.pid, urls_text(&p.station_urls.0));
+    }
+}
+
+/// Whether `u`, one of `mate`'s registered URLs, is the relay route itself.
+fn is_route_url(u: &StationURL, relayed: &crate::relay::RelayUrl, mate: u32) -> bool {
+    (u.address == relayed.url.address && u.port == relayed.url.port) || relayed.is(mate, u)
+}
+
+/// The addresses in `all` (a mate's registered URLs) a game is not to send to when the pair is
+/// on the relay `relayed`: every UDP one but the relay route, and (for two players behind one
+/// public address) the private ones. The route need not be in `all`: the mate may be homed on
+/// another node, and it is never what is avoided.
+fn avoided(all: &[StationURL], relayed: &crate::relay::RelayUrl, mate: u32, same_public: bool) -> Vec<String> {
+    let is_route = |u: &StationURL| is_route_url(u, relayed, mate);
+    let kept_private = |u: &StationURL| same_public && !crate::relay::owns(mate, u) && !loopback(u) && private(u);
+    all.iter()
+        .filter(|u| u.scheme == "udp" && !is_route(u) && !kept_private(u))
+        .map(|u| format!("{}:{}", u.address, u.port))
+        .collect()
+}
+
+/// Where `viewer` (seen at `seen`) reaches `mate` directly: the address of its game as the
+/// viewer is given it, a public one before a private one, as `address:port`.
+fn direct_route(sessions: &Sessions, mate: u32, seen: IpAddr) -> Option<String> {
+    let urls = sessions.urls_seen_from(mate, seen);
+    let udp = || urls.iter().filter(|u| u.scheme == "udp" && !loopback(u));
+    // Two players behind one public address reach each other on their network's.
+    let best = if sessions.seen(mate) == Some(seen) { udp().find(|u| private(u)) } else { udp().find(|u| !private(u)) }.or_else(|| udp().next())?;
+    Some(format!("{}:{}", best.address, best.port))
+}
+
+/// The addresses `pid`'s game is not to send to, as `address:port`: for each player it shares a
+/// session with and reaches through a relay (a pair on the same relay node), that player's
+/// registered addresses other than the relay route (see [`trim_to_route`]): the game takes them
+/// from the player's own announcement and probes them all, and none of them carries the match.
+/// `client` is where the server sees `pid`'s game connect from, and `seen` its public address.
+/// With, for each address, the relay route of the player it belongs to (`address:port`): where
+/// a packet meant for the address goes instead; none when the route is one of that player's own
+/// registered addresses. A game that announced
+/// its direct addresses before the pair had a relay (the relay is only learned when a lobby
+/// forms) is dialled at them again when a match loads, and a client that sends them on to the
+/// route is answered there.
+pub(crate) fn avoid_routes(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<(String, Option<String>)> {
+    let mut avoid: Vec<(String, Option<String>)> = Vec::new();
+    if !trimming() {
+        return avoid;
+    }
+    for mate in sessions.mates(pid) {
+        let all = sessions.urls(mate);
+        let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
+        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else {
+            // A pair that plays directly: the mate's ports on the relay are for its other pairs
+            // (the host's list names one for another player, say), and a packet meant for one
+            // goes to the mate's own address.
+            if let Some(direct) = direct_route(sessions, mate, seen) {
+                for (address, port) in crate::relay::relay_addresses(mate, client) {
+                    let text = format!("{address}:{port}");
+                    if text != direct && !avoid.iter().any(|(t, _)| *t == text) {
+                        avoid.push((text, Some(direct.clone())));
+                    }
+                }
+            }
+            continue;
+        };
+        let same_public = sessions.seen(mate) == Some(seen);
+        // The route is one of the mate's own registered addresses (the game already has a live
+        // connection to it, which redirected replies would starve): its other addresses are
+        // dropped, not sent on.
+        let route = (!all.iter().any(|u| is_route_url(u, &relayed, mate))).then(|| format!("{}:{}", relayed.url.address, relayed.url.port));
+        for text in avoided(&all, &relayed, mate, same_public) {
+            if !avoid.iter().any(|(t, _)| *t == text) {
+                avoid.push((text, route.clone()));
+            }
+        }
+        // The mate's ports on the other nodes (it has one for each pair it is in): a game that
+        // was handed one (another player's list, forwarded, names the route of that pair) dials
+        // it, and nothing there answers for this pair. Packets meant for one go to the route.
+        let on_route = format!("{}:{}", relayed.url.address, relayed.url.port);
+        for (address, port) in crate::relay::relay_addresses(mate, client) {
+            let text = format!("{address}:{port}");
+            if text != on_route && !avoid.iter().any(|(t, _)| *t == text) {
+                avoid.push((text, route.clone()));
+            }
+        }
+    }
+    avoid
+}
+
+/// For each player `pid` shares a session with and reaches through a relay: that player's
+/// connection ID (the `RVCID` its game announces in its URLs) and the relay route to it
+/// (`address:port`). The game dials a peer by that ID when a match loads, at the addresses the
+/// peer announced; a client that knows the ID puts the route there.
+pub(crate) fn route_by_rvcid(sessions: &Sessions, pid: u32, client: IpAddr, seen: IpAddr) -> Vec<(String, String)> {
+    let mut routes: Vec<(String, String)> = Vec::new();
+    if !trimming() {
+        return routes;
+    }
+    for mate in sessions.mates(pid) {
+        let all = sessions.urls(mate);
+        let Some(template) = all.iter().find(|u| u.scheme == "udp").cloned() else { continue };
+        let Some(rvcid) = all.iter().find_map(|u| u.params.get("RVCID").cloned()) else { continue };
+        let Some(relayed) = crate::relay::url(mate, pid, seen, client, &template) else {
+            // Plays directly: the game dials it at its own address, not at a relay address
+            // another player's list names for it.
+            if crate::relay::relay_addresses(mate, client).is_empty() {
+                continue;
+            }
+            if let Some(direct) = direct_route(sessions, mate, seen) {
+                if !routes.iter().any(|(r, _)| *r == rvcid) {
+                    routes.push((rvcid, direct));
+                }
+            }
+            continue;
+        };
+        if !routes.iter().any(|(r, _)| *r == rvcid) {
+            routes.push((rvcid, format!("{}:{}", relayed.url.address, relayed.url.port)));
+        }
+    }
+    routes
+}
+
 impl GameSessions {
     /// `pid`'s URLs as `viewer` is given them: [`Sessions::urls_seen_from`], and its relay URL
     /// last (see `relay`), which lets the viewer's packets through to it. (A player the relay
@@ -187,9 +398,12 @@ impl GameSessions {
         // reaches every one of its addresses, and keeps the URL as announced: it's where the
         // other game says it is when a match starts, and one address for both keeps it one peer.
         let viewer_here = crate::here::on_this_machine(viewer.client);
-        if let Some(relay) = crate::relay::get().filter(|_| !viewer_here) {
-            for url in urls.iter_mut().filter(|u| crate::relay::owns(pid, u)) {
-                url.address = relay.server_for(viewer.client).to_string();
+        // (Only the server's own relay's: a node's URL names the node, as everyone reaches it.)
+        if !viewer_here {
+            for url in urls.iter_mut().filter(|u| crate::relay::owns_locally(pid, u)) {
+                if let Some(server) = crate::relay::local_server_for(viewer.client) {
+                    url.address = server.to_string();
+                }
             }
         }
         // A game on the server's own machine (the hosting player's): first at the server's
@@ -197,12 +411,19 @@ impl GameSessions {
         // one adapter's address only, which a friend on another of its networks can't reach.
         let at = crate::here::host_game_for(pid, viewer.client);
         host_first(&mut urls, pid, at, at.and_then(|_| self.sessions.local_port(pid)), viewer.client);
-        if let (Some(relay), Some(asking)) = (crate::relay::get(), viewer.pid) {
+        if let Some(asking) = viewer.pid {
             let template = urls.iter().find(|u| u.scheme == "udp").or(urls.first()).cloned();
-            if let Some(url) = template.and_then(|t| relay.url(pid, asking, viewer.seen, viewer.client, &t)) {
+            if let Some(relayed) = template.and_then(|t| crate::relay::url(pid, asking, viewer.seen, viewer.client, &t)) {
                 // Not twice, for a game that announces it itself.
-                if !urls.iter().any(|u| u.port == url.port && crate::relay::owns(pid, u)) {
-                    urls.push(url);
+                if !urls.iter().any(|u| relayed.is(pid, u)) {
+                    urls.push(relayed.url.clone());
+                }
+                // The pair is on a relay: the game is given that route and no other. Every other
+                // address is one it would dial too, and one that answers handshakes and then
+                // carries nothing, or names another node, ends the match.
+                if TRIM_URLS.load(Ordering::Relaxed) && !viewer_here {
+                    let same_public = self.sessions.seen(pid) == Some(viewer.seen);
+                    urls = trim_to_route(urls, &relayed, pid, same_public);
                 }
             }
         }
@@ -281,7 +502,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
 
     fn update_session(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: UpdateSessionRequest,
@@ -293,7 +514,19 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         match self.sessions.update(pid, key(&update.session_key), &properties(&update.attributes)) {
             // The game updates a match once more as it leaves it, after the session ended with
             // its last player: there's nothing left to update, and that's not an error.
-            Ok(()) | Err(sessions::Error::NotFound) => Ok(UpdateSessionResponse),
+            Err(sessions::Error::NotFound) => Ok(UpdateSessionResponse),
+            // With `session.hide_closed`, what changed is told: that is how the property a host
+            // sets when it stops taking joiners is found (`session.closed_properties`).
+            Ok(changed) => {
+                if HIDE_CLOSED.load(Ordering::Relaxed) && !changed.is_empty() {
+                    let list: Vec<String> = changed
+                        .iter()
+                        .map(|(id, before, after)| format!("{id}: {} -> {after}", before.map_or_else(|| "unset".to_owned(), |b| b.to_string())))
+                        .collect();
+                    info!(logger, "{pid:#x} updated session {:?}: {}", key(&update.session_key), list.join(", "));
+                }
+                Ok(UpdateSessionResponse)
+            }
             Err(e) => Err(error(e)),
         }
     }
@@ -328,7 +561,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         let pid = player(ci)?;
         let k = key(&request.game_session_key);
         let before = self.sessions.get(k).map(|s| s.host);
-        if self.sessions.take_over(k, pid, gone) {
+        if self.sessions.take_over_after(k, pid, gone, takeover_retry()) {
             if before != Some(pid) {
                 info!(logger, "{pid:#x} hosts session {k:?} now, after {:#x}", before.unwrap_or_default());
             }
@@ -394,12 +627,12 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
         let pid = player(ci)?;
         let query = &request.game_session_query;
         // Only lobbies the player's game can load: their packs and their mode's (see `packs`).
-        let playable = |s: &crate::sessions::Session| s.host != pid && heard_lately(s.host) && self.packs.offer(pid, s.host, s.attribute(crate::packs::MODE));
+        let playable = |s: &crate::sessions::Session| s.host != pid && offerable(s) && self.packs.offer(pid, s.host, s.attribute(crate::packs::MODE));
         // A player who can't punch through (a symmetric NAT, no forward) only to hosts that can
         // be reached from anywhere: a lobby whose host can't be would end in a failed join, and
         // with none found the game hosts its own (see `announce`).
         // With the relay, every lobby is: it carries what the players' games can't.
-        let strict = self.sessions.punches_poorly(pid) && crate::relay::get().is_none();
+        let strict = self.sessions.punches_poorly(pid) && !crate::relay::available();
         let (found, held) = offered(&self.sessions, query.type_id, &properties(&query.parameters), strict, playable, crate::announce::open);
         if held > 0 {
             info!(
@@ -711,7 +944,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
 
     fn get_participants(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: GetParticipantsRequest,
@@ -727,7 +960,8 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             .skip(range.offset as usize)
             .take(range.size as usize)
             .map(|&p| self.participant(Viewer::of(ci), &session, p))
-            .collect();
+            .collect::<Vec<_>>();
+        log_participants(logger, pid, "participants", &participants);
         Ok(GetParticipantsResponse {
             participants: QList(participants),
         })
@@ -837,7 +1071,7 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
 
     fn get_participants_urls(
         &self,
-        _logger: &Logger,
+        logger: &Logger,
         _ctx: &Context,
         ci: &mut ClientInfo<CI>,
         request: GetParticipantsUrLsRequest,
@@ -853,7 +1087,8 @@ impl<CI> GameSessionProtocolServerTrait<CI> for GameSessions {
             .filter(|p| session.participants.contains(p))
             .take(MAX_RESULTS)
             .map(|&p| self.participant(Viewer::of(ci), &session, p))
-            .collect();
+            .collect::<Vec<_>>();
+        log_participants(logger, pid, "participants' urls", &participants);
         Ok(GetParticipantsUrLsResponse {
             participants: QList(participants),
         })
@@ -1001,5 +1236,67 @@ mod tests {
             assert_eq!(list.first().map(String::as_str), Some("26.142.163.136:2346"), "seen at {seen}: {list:?}");
             assert!(!list.iter().any(|u| u.starts_with("127.")), "no loopback for another PC: {list:?}");
         }
+    }
+
+    fn url(address: &str, port: u16) -> StationURL {
+        StationURL { scheme: "udp".into(), address: address.into(), port, params: Default::default() }
+    }
+
+    fn node(address: &str, port: u16) -> crate::relay::RelayUrl {
+        crate::relay::RelayUrl { url: url(address, port), node: crate::relay::plan::NodeId::Remote("syd".into()) }
+    }
+
+    /// A pair on a relay is given that relay's address and no other: not the player's public
+    /// address, not an address on its own network, and not the relay of another node.
+    #[test]
+    fn a_pair_on_a_relay_is_given_only_that_relay() {
+        let relay = node("139.180.170.19", 21033);
+        let urls = vec![
+            url("10.99.0.2", 2346),
+            url("45.76.147.234", 2346),
+            url("141.164.50.35", 21032),
+            url("139.180.170.19", 21033),
+        ];
+        let kept = trim_to_route(urls, &relay, 7, false);
+        assert_eq!(kept.iter().map(|u| (u.address.as_str(), u.port)).collect::<Vec<_>>(), vec![("139.180.170.19", 21033)]);
+    }
+
+    /// Two players behind one public address reach each other on their own network: those
+    /// addresses stay, the public one does not.
+    #[test]
+    fn housemates_keep_their_own_network_next_to_the_relay() {
+        let relay = node("139.180.170.19", 21033);
+        let urls = vec![url("192.168.1.20", 2346), url("203.0.113.9", 2346), url("139.180.170.19", 21033)];
+        let kept = trim_to_route(urls, &relay, 7, true);
+        assert_eq!(
+            kept.iter().map(|u| u.address.as_str()).collect::<Vec<_>>(),
+            vec!["192.168.1.20", "139.180.170.19"]
+        );
+    }
+
+    /// With the pair's relay address not among them, nothing is cut: a game is never left with
+    /// no address.
+    #[test]
+    fn nothing_is_cut_when_the_relay_address_is_not_there() {
+        let relay = node("139.180.170.19", 21033);
+        let urls = vec![url("203.0.113.9", 2346)];
+        assert_eq!(trim_to_route(urls, &relay, 7, false).len(), 1);
+    }
+
+    /// A mate homed on another node than the pair's relay (it registered only that node's URL and
+    /// its own network's): both are avoided; the pair's relay address, which its list doesn't
+    /// hold, is not in the answer. Housemates keep their own-network address.
+    #[test]
+    fn the_avoid_list_holds_every_address_but_the_relay_route() {
+        let relay = node("139.180.170.19", 21033);
+        let all = vec![url("141.164.50.35", 21032), url("10.99.0.2", 2346)];
+        assert_eq!(avoided(&all, &relay, 7, false), vec!["141.164.50.35:21032", "10.99.0.2:2346"]);
+        let with_route = vec![url("141.164.50.35", 21032), url("139.180.170.19", 21033)];
+        assert_eq!(avoided(&with_route, &relay, 7, false), vec!["141.164.50.35:21032"]);
+        let house = vec![url("192.168.1.20", 2346), url("203.0.113.9", 2346)];
+        assert_eq!(avoided(&house, &relay, 7, true), vec!["203.0.113.9:2346"]);
+        // The route among the mate's own addresses: its game already talks to it.
+        assert!(all.iter().all(|u| !is_route_url(u, &relay, 7)));
+        assert!(with_route.iter().any(|u| is_route_url(u, &relay, 7)));
     }
 }

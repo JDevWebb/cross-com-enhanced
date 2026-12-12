@@ -1,0 +1,10 @@
+[package]
+name = "compat81"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Lets the Windows builds start on Windows 8.1 (see src/lib.rs)"
+
+[features]
+# Every function uses its fallback even where the system has the real one (for testing).
+force-fallback = []

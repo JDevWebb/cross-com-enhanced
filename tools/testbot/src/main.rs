@@ -3,7 +3,7 @@
 //! ticket, RegisterEx, and the privileges list. A wrong password must be refused.
 //!
 //! ```text
-//! crosscom-testbot SERVER_IP NAME PASSWORD [HTTP_PORT] [--signup [CODE]] [--host SECONDS | --join | --friend NAME SECONDS | --answer SECONDS | --reach | --keep SECONDS HOST]
+//! crosscom-testbot SERVER_IP NAME PASSWORD [HTTP_PORT] [--signup [CODE]] [--host SECONDS | --join | --friend NAME SECONDS | --answer SECONDS | --reach | --keep SECONDS HOST | --relay-pair host|join OTHER HOME_IP PAIR_IP [SECONDS]]
 //! ```
 //!
 //! With `--signup`, it first makes the account over HTTP for a new identity, as the launcher does,
@@ -29,10 +29,15 @@
 //! With `--reach` it registers its station, then does what the client does about its router:
 //! the address echo on both of the server's UDP ports, the router report (`/api/forward`),
 //! matched to its station, and the reach packet (`/api/reach`) to a socket of its own.
+//!
+//! With `--relay-pair host|join OTHER HOME_IP PAIR_IP [SECONDS]` it plays one game of a pair
+//! through a relay node, with OTHER (see `relay_pair`); `--stranger` and `--link-tap` are the
+//! rest of that test's rig.
 
 // Shared with other tests; not every helper is used here.
 #[allow(dead_code)]
 mod conn;
+mod relay_pair;
 
 use std::net::IpAddr;
 use std::net::SocketAddr;
@@ -202,8 +207,13 @@ async fn main() -> Result<()> {
             return connection_test(server.clone()).await;
         }
     }
+    match args.first().map(String::as_str) {
+        Some("--stranger") => return relay_pair::stranger(&args[1..]),
+        Some("--link-tap") => return relay_pair::link_tap(&args[1..]),
+        _ => {}
+    }
     let [server, name, password, rest @ ..] = args.as_slice() else {
-        bail!("usage: crosscom-testbot SERVER_IP NAME PASSWORD [HTTP_PORT] [--signup [CODE]] [--host SECONDS | --join | --friend NAME SECONDS | --answer SECONDS | --reach | --keep SECONDS HOST]");
+        bail!("usage: crosscom-testbot SERVER_IP NAME PASSWORD [HTTP_PORT] [--signup [CODE]] [--host SECONDS | --join | --friend NAME SECONDS | --answer SECONDS | --reach | --keep SECONDS HOST | --relay-pair host|join OTHER HOME_IP PAIR_IP [SECONDS]]");
     };
     let server: IpAddr = server.parse()?;
     let mut rest = rest.iter().map(String::as_str).peekable();
@@ -227,7 +237,20 @@ async fn main() -> Result<()> {
         (Some("--answer"), Some(secs)) => Mode::Answer(secs.parse()?),
         (Some("--reach"), None) => Mode::Reach,
         (Some("--keep"), Some(secs)) => Mode::Keep(secs.parse()?, rest.next().ok_or_else(|| eyre!("--keep SECONDS HOST"))?.to_owned()),
-        _ => bail!("usage: crosscom-testbot SERVER_IP NAME PASSWORD [HTTP_PORT] [--signup [CODE]] [--host SECONDS | --join | --friend NAME SECONDS | --answer SECONDS | --reach | --keep SECONDS HOST]"),
+        (Some("--relay-pair"), Some(role)) => {
+            let usage = || eyre!("--relay-pair host|join OTHER HOME_IP PAIR_IP [SECONDS]");
+            let role = match role {
+                "host" => relay_pair::Role::Host,
+                "join" => relay_pair::Role::Join,
+                _ => return Err(usage()),
+            };
+            let other = rest.next().ok_or_else(usage)?.to_owned();
+            let home = rest.next().ok_or_else(usage)?.parse()?;
+            let pair = rest.next().ok_or_else(usage)?.parse()?;
+            let secs = rest.next().map_or(Ok(60), str::parse)?;
+            Mode::RelayPair(other, relay_pair::Expect { role, home, pair, secs })
+        }
+        _ => bail!("usage: crosscom-testbot SERVER_IP NAME PASSWORD [HTTP_PORT] [--signup [CODE]] [--host SECONDS | --join | --friend NAME SECONDS | --answer SECONDS | --reach | --keep SECONDS HOST | --relay-pair host|join OTHER HOME_IP PAIR_IP [SECONDS]]"),
     };
 
     let config = online_config(server, http_port).await?;
@@ -305,6 +328,7 @@ async fn main() -> Result<()> {
         Mode::Answer(secs) => answer(&mut conn, secs).await?,
         Mode::Reach => reach(&mut conn, pid, &registered, &format!("{server}:{http_port}"), name).await?,
         Mode::Keep(secs, host) => keep(&mut conn, pid, &registered, host, secs, name).await?,
+        Mode::RelayPair(other, expect) => relay_pair::run(&mut conn, pid, &registered, auth, name, &other, &expect).await?,
     }
 
     conn.disconnect().await?;
@@ -320,6 +344,7 @@ enum Mode {
     Answer(u64),
     Reach,
     Keep(u64, String),
+    RelayPair(String, relay_pair::Expect),
 }
 
 /// What the game's quick match searches with, and the match it makes when it finds none: a Conflict

@@ -70,6 +70,8 @@ pub struct Api {
     udp_ports: Vec<u16>,
     sessions: Option<Arc<crate::sessions::Sessions>>,
     reason_trace: bool,
+    /// Where the updater leaves its status, for a server that updates itself.
+    updates: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -96,6 +98,9 @@ struct Info {
     /// Whether players' games may trace which code of the game's library ends a lobby; the
     /// launcher passes it on to the game's settings (`reason_trace`).
     reason_trace: bool,
+    /// That it updates itself, and how the last update went (`self_update`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    updates: Option<crate::self_update::Shown>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +141,7 @@ impl Api {
             udp_ports: Vec::new(),
             sessions: None,
             reason_trace: true,
+            updates: None,
         }
     }
 
@@ -159,6 +165,14 @@ impl Api {
     #[must_use]
     pub fn with_udp_ports(mut self, ports: Vec<u16>) -> Self {
         self.udp_ports = ports;
+        self
+    }
+
+    /// Says in `/api/info` that this server updates itself, and how the last update went (the
+    /// updater's status file).
+    #[must_use]
+    pub fn with_updates(mut self, status: Option<PathBuf>) -> Self {
+        self.updates = status;
         self
     }
 
@@ -214,12 +228,13 @@ impl Api {
             version: env!("CROSSCOM_RELEASE"),
             players_online: self.online.count(),
             players_today: self.online.today(),
-            waiting: self.sessions.as_ref().map(|s| s.waiting(crate::game_session::heard_lately)).unwrap_or_default(),
+            waiting: self.sessions.as_ref().map(|s| s.waiting(crate::game_session::offerable)).unwrap_or_default(),
             news: news::shown(&news::load(&self.news, logger), now),
             udp_ports: self.udp_ports.clone(),
             public_address: crate::here::public().map(|ip| ip.to_string()),
             min_client: crate::clients::minimum(),
             reason_trace: self.reason_trace,
+            updates: self.updates.as_deref().and_then(|path| crate::self_update::shown(true, path)),
         };
         serde_json::to_string(&info).unwrap_or_default()
     }
@@ -360,6 +375,21 @@ pub(crate) mod tests {
         let said = |api: &Api| serde_json::from_str::<serde_json::Value>(&api.info(&logger)).unwrap()["reason_trace"].clone();
         assert_eq!(said(&api), true, "on by default");
         assert_eq!(said(&api.with_reason_trace(false)), false);
+    }
+
+    #[test]
+    fn info_says_a_server_updates_itself_only_when_it_does() {
+        let (api, _online) = api();
+        let none: serde_json::Value = serde_json::from_str(&api.info(&slog::Logger::root(slog::Discard, slog::o!()))).unwrap();
+        assert!(none.get("updates").is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let status = dir.path().join("update-status.json");
+        std::fs::write(&status, r#"{"state":"rolled-back","version":"0.2.0","from":"0.1.9","at":5,"message":"private reason"}"#).unwrap();
+        let text = api.with_updates(Some(status)).info(&slog::Logger::root(slog::Discard, slog::o!()));
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["updates"]["enabled"], true);
+        assert_eq!(json["updates"]["last"]["state"], "rolled-back");
+        assert!(!text.contains("private reason"));
     }
 
     #[test]
