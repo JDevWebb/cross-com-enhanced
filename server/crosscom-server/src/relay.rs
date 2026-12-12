@@ -422,13 +422,23 @@ pub use plan::RelayUrl;
 /// scheme and parameters) at that node's address and `owner`'s port there.
 #[must_use]
 pub fn url(owner: u32, peer: u32, seen: IpAddr, client: IpAddr, template: &StationURL) -> Option<RelayUrl> {
-    plan::get()?.url(owner, peer, seen, client, template)
+    let plan = plan::get()?;
+    // Only a pair the relay carries is given its route: any other plays directly, and is not
+    // offered a route its game might take instead.
+    if !plan.pair_relayed(owner, peer) {
+        return None;
+    }
+    plan.url(owner, peer, seen, client, template)
 }
 
 /// For a NAT probe of `other` for `caller`: lets `caller` send to `other`'s port, and gives
 /// `caller`'s relay URL for `other` (with `template`), both on the node the two meet on.
 pub fn probe(caller: u32, caller_seen: IpAddr, other: u32, other_seen: IpAddr, other_client: IpAddr, template: Option<&StationURL>) -> Option<StationURL> {
-    plan::get()?.probe(caller, caller_seen, other, other_seen, other_client, template)
+    let plan = plan::get()?;
+    if !plan.pair_relayed(caller, other) {
+        return None;
+    }
+    plan.probe(caller, caller_seen, other, other_seen, other_client, template)
 }
 
 /// The player an address echo is for: the one seen at the address it came from; of several, the one

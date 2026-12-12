@@ -482,9 +482,11 @@ packets on. No setting is needed on the players' side; it works with any client.
   their first lobby; and
   two players whose join failed within seconds, or whose games already reached each other through
   the relay, for the next two hours (from their next lobby: the game learns where it's reached as
-  it opens Multiplayer). The relay's address is also offered to every player as a last resort,
-  after their own. `relay_all = true` (`CROSSCOM_RELAY_ALL`) puts everyone through it, for
-  players whose direct connections mostly fail.
+  it opens Multiplayer). The relay is chosen for each pair: a player who needs it is carried with
+  every player it meets, and two players who don't are given their own addresses, whoever else is in
+  the match. A pair that isn't carried is not offered the relay at all, so its first join ends if
+  the direct path doesn't work; that pair is carried from its next lobby. `relay_all = true`
+  (`CROSSCOM_RELAY_ALL`) puts everyone through it, for players whose direct connections mostly fail.
 - **What it costs:** the server carries those players' match traffic, a few KiB a second each
   (bursts as a match loads), and each takes a port while it plays; with every port taken, the
   quietest player's goes to the next. Matches through it go by way of the server, so they're
