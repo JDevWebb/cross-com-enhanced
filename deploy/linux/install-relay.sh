@@ -127,7 +127,7 @@ fi
 
 # --- The release: its checksums signed by the release key, then the program. ---
 if [ -n "$key" ]; then pem="$(cat "$key")"
-else pem="$(awk '/-----BEGIN PUBLIC KEY-----/{p=1} p{print} /-----END PUBLIC KEY-----/{exit}' "$here/../../scripts/verify-release.sh")"; fi
+else pem="$(awk '/-----BEGIN PUBLIC KEY-----/{p=1; sub(/^.*-----BEGIN/, "-----BEGIN")} p{sub(/-----END PUBLIC KEY-----.*$/, "-----END PUBLIC KEY-----"); print} /-----END PUBLIC KEY-----/{exit}' "$here/../../scripts/verify-release.sh")"; fi
 case "$pem" in "-----BEGIN PUBLIC KEY-----"*"-----END PUBLIC KEY-----") ;; *) die "no release key found";; esac
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 get() { curl -fsSL --proto '=https,file' --max-time 300 --max-filesize "$3" -o "$work/$2" "$base/v$release/$1" 2>/dev/null; }
