@@ -740,7 +740,13 @@ impl Plan {
                 decided.clear();
             }
             if decided.insert(key, carried.clone()).is_some_and(|before| before != carried) {
-                info!(self.logger, "relay_conflict {:#x} {:#x}: now carried by {carried} (host {:?})", key.0, key.1, self.host_of(a, b));
+                info!(
+                    self.logger,
+                    "relay_conflict {:#x} {:#x}: now carried by {carried} (host {:?})",
+                    key.0,
+                    key.1,
+                    self.host_of(a, b)
+                );
             }
         }
         node
@@ -938,7 +944,12 @@ impl Plan {
             // announce on one node, the host's (a host keeps its pin: its mates follow it). (A player forced onto a node, for testing, stays there.)
             let stale = up && !matches!(self.wanted(pid, seen), Some((_, Why::Forced))) && {
                 let pins = lock(&self.pins);
-                self.sessions.mates(pid).iter().filter(|&&m| m != pid && self.host_of(pid, m) != Some(pid)).filter_map(|m| pins.get(m)).any(|n| n != pinned)
+                self.sessions
+                    .mates(pid)
+                    .iter()
+                    .filter(|&&m| m != pid && self.host_of(pid, m) != Some(pid))
+                    .filter_map(|m| pins.get(m))
+                    .any(|n| n != pinned)
             };
             if up && !stale {
                 return Some(pinned.clone());
@@ -1417,7 +1428,9 @@ mod tests {
         let local_port = relay.introduce(A, B, ip("203.0.113.9")).unwrap();
         let all = plan.relay_addresses(A, client);
         assert_eq!(all.len(), 2, "{all:?}");
-        assert!(all.iter().any(|(_, p)| *p == seoul_port && ip(NODE_IP) == all.iter().find(|(_, q)| *q == seoul_port).unwrap().0));
+        assert!(all
+            .iter()
+            .any(|(_, p)| *p == seoul_port && ip(NODE_IP) == all.iter().find(|(_, q)| *q == seoul_port).unwrap().0));
         assert!(all.iter().any(|(_, p)| *p == local_port));
         assert!(plan.relay_addresses(B, client).is_empty(), "another player's");
     }

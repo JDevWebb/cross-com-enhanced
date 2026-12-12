@@ -371,7 +371,12 @@ mod tests {
     }
 
     fn station(address: &str, port: u16) -> StationURL {
-        StationURL { scheme: "udp".into(), address: address.into(), port, params: Default::default() }
+        StationURL {
+            scheme: "udp".into(),
+            address: address.into(),
+            port,
+            params: Default::default(),
+        }
     }
 
     /// A pair on a relay is sent to the relay only: the caller's public address, which may answer

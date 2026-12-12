@@ -297,17 +297,16 @@ impl Reach {
         // address the call comes from (as `forward` takes a report: anyone behind that address
         // can name the player, and what they get is where the player's session mates are, which
         // the player's own game is told).
-        let proven = self.accounts.pid(account).ok().flatten().filter(|&pid| {
-            request.token.as_deref().is_some_and(|t| self.accounts.token_owner(account, t).ok().flatten() == Some(pid))
-                || self.sessions.seen(pid) == Some(seen)
-        });
+        let proven =
+            self.accounts.pid(account).ok().flatten().filter(|&pid| {
+                request.token.as_deref().is_some_and(|t| self.accounts.token_owner(account, t).ok().flatten() == Some(pid)) || self.sessions.seen(pid) == Some(seen)
+            });
         let Some(pid) = proven else {
             return error("401 Unauthorized", "not this account's token, nor from where its game is");
         };
         let pairs = crate::game_session::avoid_routes(&self.sessions, pid, client, seen);
         let list: Vec<&str> = pairs.iter().map(|(a, _)| a.as_str()).collect();
-        let routes: serde_json::Map<String, serde_json::Value> =
-            pairs.iter().filter_map(|(a, r)| r.as_ref().map(|r| (a.clone(), json!(r)))).collect();
+        let routes: serde_json::Map<String, serde_json::Value> = pairs.iter().filter_map(|(a, r)| r.as_ref().map(|r| (a.clone(), json!(r)))).collect();
         let rvcids: serde_json::Map<String, serde_json::Value> = crate::game_session::route_by_rvcid(&self.sessions, pid, client, seen)
             .into_iter()
             .map(|(id, route)| (id, json!(route)))

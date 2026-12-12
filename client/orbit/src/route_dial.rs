@@ -16,9 +16,9 @@
 //!
 //! Only on a known game build, checked by its bytes: otherwise the game is left as it is.
 
-use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
 use log::info;
 use log::warn;
@@ -227,7 +227,12 @@ pub(crate) fn install() -> bool {
         let Some(delta) = crate::memory::exe_base_delta() else {
             return false;
         };
-        let Some(at) = RECEIVE.iter().map(|(at, pattern)| (at.wrapping_add(delta), pattern)).find(|(at, p)| found(*at, p)).map(|(at, _)| at) else {
+        let Some(at) = RECEIVE
+            .iter()
+            .map(|(at, pattern)| (at.wrapping_add(delta), pattern))
+            .find(|(at, p)| found(*at, p))
+            .map(|(at, _)| at)
+        else {
             warn!("The game's address-list code isn't a known build: its peers are dialled at the addresses they announce");
             return false;
         };
@@ -250,7 +255,6 @@ pub(crate) fn install() -> bool {
         true
     })
 }
-
 
 /// Hooks the dial, in the build whose bytes are found.
 fn install_dial(delta: usize) {

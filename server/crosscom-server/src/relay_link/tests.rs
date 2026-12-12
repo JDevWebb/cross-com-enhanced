@@ -856,8 +856,11 @@ fn only_the_pair_that_needs_the_relay_is_relayed() {
     let rig = Rig::new(2, true);
     let (a, b, c) = (0x7e57_0d01, 0x7e57_0d02, 0x7e57_0d03);
     for (pid, at) in [(a, "203.0.113.41"), (b, "203.0.113.42"), (c, "203.0.113.43")] {
-        rig.sessions
-            .set_urls(pid, format!("prudp:/address={at};port=3074").parse().unwrap(), vec![format!("udp:/address={at};port=3074;PID={pid};RVCID=5").parse().unwrap()]);
+        rig.sessions.set_urls(
+            pid,
+            format!("prudp:/address={at};port=3074").parse().unwrap(),
+            vec![format!("udp:/address={at};port=3074;PID={pid};RVCID=5").parse().unwrap()],
+        );
     }
     assert!(!rig.plan.pair_relayed(a, b), "two ordinary players play directly");
     assert!(!rig.plan.pair_relayed(b, c));
@@ -867,8 +870,11 @@ fn only_the_pair_that_needs_the_relay_is_relayed() {
     assert!(!rig.plan.pair_relayed(b, c), "the others play each other directly");
     // A join of two others failed: those two only.
     let d = 0x7e57_0d04;
-    rig.sessions
-        .set_urls(d, "prudp:/address=203.0.113.44;port=3074".parse().unwrap(), vec!["udp:/address=203.0.113.44;port=3074;PID=1;RVCID=5".parse().unwrap()]);
+    rig.sessions.set_urls(
+        d,
+        "prudp:/address=203.0.113.44;port=3074".parse().unwrap(),
+        vec!["udp:/address=203.0.113.44;port=3074;PID=1;RVCID=5".parse().unwrap()],
+    );
     // A player the echo gave a relay URL stays relayed whatever address it is seen at.
     rig.plan.pin(d, NodeId::Local);
     assert!(rig.plan.pair_relayed(d, b));

@@ -580,7 +580,11 @@ mod hooks {
         // SAFETY: `frames` holds the 12 pointers asked for.
         let got = unsafe { RtlCaptureStackBackTrace(2, 12, frames.as_mut_ptr(), std::ptr::null_mut()) };
         let delta = crate::memory::exe_base_delta().unwrap_or(0);
-        frames[..usize::from(got)].iter().map(|f| format!("{:#x}", (*f as usize).wrapping_sub(delta))).collect::<Vec<_>>().join(" ")
+        frames[..usize::from(got)]
+            .iter()
+            .map(|f| format!("{:#x}", (*f as usize).wrapping_sub(delta)))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn sent(s: Socket, to: *const u8, len: i32, data: usize, size: usize) {
@@ -589,7 +593,10 @@ mod hooks {
             let mut new = false;
             with(|t| new = !t.knows(peer));
             if new {
-                info!("Peer {peer}: its first packet is sent from the game's code, calls up the stack (exe addresses): {}", callers());
+                info!(
+                    "Peer {peer}: its first packet is sent from the game's code, calls up the stack (exe addresses): {}",
+                    callers()
+                );
             }
             let packet = head(data, size);
             with(|t| t.sent(peer, Instant::now(), &packet, size));
@@ -710,7 +717,6 @@ mod hooks {
         }
         true
     }
-
 
     /// Addresses the game was sent to by way of a relay route (the route and the address the game
     /// dialled).

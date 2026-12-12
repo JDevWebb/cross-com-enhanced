@@ -121,7 +121,10 @@ pub struct RelayTuning {
 
 impl Default for RelayTuning {
     fn default() -> Self {
-        Self { forward_early: true, sticky_ports: true }
+        Self {
+            forward_early: true,
+            sticky_ports: true,
+        }
     }
 }
 

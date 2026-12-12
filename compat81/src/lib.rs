@@ -26,7 +26,8 @@
 mod imp {
     use core::cell::UnsafeCell;
     use core::ffi::c_void;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::AtomicUsize;
+    use core::sync::atomic::Ordering;
 
     #[link(name = "kernel32")]
     extern "system" {

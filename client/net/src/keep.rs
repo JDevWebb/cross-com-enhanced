@@ -173,9 +173,13 @@ impl Reachable {
 static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
 /// The addresses the server says the game is not to send to (see [`api::avoid`]), and when it
 /// last said.
-static AVOID: Mutex<(Option<Instant>, Vec<(std::net::SocketAddrV4, Option<std::net::SocketAddrV4>)>)> = Mutex::new((None, Vec::new()));
+static AVOID: Mutex<AvoidList> = Mutex::new((None, Vec::new()));
+/// When the list was last answered, and the list: an address and the route its packets go to instead, if any.
+type AvoidList = (Option<Instant>, Vec<(std::net::SocketAddrV4, Option<std::net::SocketAddrV4>)>);
 /// The relay route to each player the pair reaches through a relay, by its game's connection ID.
-static ROUTES: Mutex<(Option<Instant>, Vec<(u32, std::net::SocketAddrV4)>)> = Mutex::new((None, Vec::new()));
+static ROUTES: Mutex<RouteList> = Mutex::new((None, Vec::new()));
+/// When the routes were last answered, and the routes: a connection ID and its relay address.
+type RouteList = (Option<Instant>, Vec<(u32, std::net::SocketAddrV4)>);
 /// How often the server is asked, how soon again when it couldn't be (the last list is kept), and
 /// how long a list is trusted without hearing again.
 const AVOID_EVERY: Duration = Duration::from_secs(3);
@@ -197,17 +201,24 @@ const FRESH: Duration = Duration::from_secs(4);
 #[must_use]
 pub fn route_when_fresh(rvcid: u32, wait: Duration) -> Option<std::net::SocketAddrV4> {
     let age = || ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.map(|at| at.elapsed());
-    if ASKING.load(std::sync::atomic::Ordering::Relaxed) && !age().is_some_and(|a| a < FRESH) {
+    if ASKING.load(std::sync::atomic::Ordering::Relaxed) && age().is_none_or(|a| a >= FRESH) {
         let asked = Instant::now();
         {
             *ASK_NOW.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             ASK_NOW.1.notify_all();
         }
         let until = asked + wait;
-        while Instant::now() < until && !ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_some_and(|at| at >= asked) {
+        while Instant::now() < until && ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_none_or(|at| at < asked) {
             thread::sleep(Duration::from_millis(50));
         }
-        info!("The relay routes were {} when the game's peers' addresses came in", if age().is_some_and(|a| a < FRESH) { "asked for again and answered" } else { "asked for again, and not answered in time" });
+        info!(
+            "The relay routes were {} when the game's peers' addresses came in",
+            if age().is_some_and(|a| a < FRESH) {
+                "asked for again and answered"
+            } else {
+                "asked for again, and not answered in time"
+            }
+        );
     }
     route_for_rvcid(rvcid)
 }
@@ -257,7 +268,10 @@ fn keep_avoiding(server: &str, account: &str, token: Option<&str>) {
                     let mut routes = ROUTES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     if routes.1 != answer.rvcids {
                         if !answer.rvcids.is_empty() {
-                            info!("The server names relay routes by connection ID: {}", answer.rvcids.iter().map(|(id, r)| format!("{id} -> {r}")).collect::<Vec<_>>().join(", "));
+                            info!(
+                                "The server names relay routes by connection ID: {}",
+                                answer.rvcids.iter().map(|(id, r)| format!("{id} -> {r}")).collect::<Vec<_>>().join(", ")
+                            );
                         }
                         routes.1 = answer.rvcids;
                     }
@@ -363,7 +377,9 @@ pub fn spawn(server: String, account: String, token: Option<String>, game_dir: O
     // without, it takes it from where the player's game is seen.
     {
         let (server, account, token) = (server.clone(), account.clone(), token.clone());
-        let _ = thread::Builder::new().name("avoid list".into()).spawn(move || keep_avoiding(&server, &account, token.as_deref()));
+        let _ = thread::Builder::new()
+            .name("avoid list".into())
+            .spawn(move || keep_avoiding(&server, &account, token.as_deref()));
     }
     let started = thread::Builder::new().name("port forward".into()).spawn(move || run(&server, &account, token.as_deref()));
     if let Err(e) = started {
