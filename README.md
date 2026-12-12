@@ -31,6 +31,7 @@
 What that means for you:
 
 - **Logs are sent to the server after each game you play online**, so problems can be found without you having to describe them. What's sent and how to turn it off: [What's sent, and when](#whats-sent-and-when).
+- **Each release refuses older ones.** The community test network takes only the newest release (0.2.0 now): the launcher offers an update in the bar under its title, and **Update** installs it.
 - **Accounts and stats may be reset** before a later build. Don't get attached to your leaderboard rank yet.
 - **Microsoft Defender removes the launcher** as soon as it's downloaded, calling it `Trojan:Win32/Bearfoos.B!ml`. That's a false positive: the files aren't code-signed yet. [Antivirus warnings](#antivirus-warnings) says how to check the download and get it back.
 
@@ -40,7 +41,7 @@ What that means for you:
 
 <table>
 <tr><td><b>Address</b></td><td><code>grfs-test.jdevwebb.net</code>: the launcher's default</td></tr>
-<tr><td><b>Where</b></td><td>Germany, in Europe (from 0.1.4; before, the United States)</td></tr>
+<tr><td><b>Where</b></td><td>Germany, in Europe (from 0.1.4; before, the United States), with <a href="#the-relay">relay nodes</a> in Seoul, Singapore, North America and Santiago (from 0.2.0)</td></tr>
 <tr><td><b>Modes</b></td><td>Every adversarial mode, ranked and player matches, the campaign and Guerrilla in co-op</td></tr>
 <tr><td><b>Your account</b></td><td>Made in the launcher, the first time you play: you choose a name, and there's no password (see <a href="#your-identity">Your identity</a>)</td></tr>
 <tr><td><b>Logs</b></td><td>Each online game's log goes to the network, so problems can be found (see <a href="#whats-sent-and-when">What's sent, and when</a>)</td></tr>
@@ -50,7 +51,7 @@ To play on another server (your group's own, or one on your LAN), see [Play](#pl
 
 ## Play
 
-You need **Ghost Recon: Future Soldier on PC** (Ubisoft Connect or Steam) on Windows 10 or 11, or on Linux under Wine or Proton ([On Linux](#on-linux)).
+You need **Ghost Recon: Future Soldier on PC** (Ubisoft Connect or Steam) on Windows 10 or 11 (7 and 8.1 start too since 0.2.0, but are untested: send us what you find), or on Linux under Wine or Proton ([On Linux](#on-linux)).
 
 1. **Download** `crosscom-launcher.exe` from the [latest release](https://github.com/JDevWebb/cross-com-enhanced/releases). It's one file: keep it in a folder of your own, such as your Desktop or Documents (not Program Files), so it can update itself.
 2. **Run it.** It finds the game by itself (Ubisoft Connect and Steam installs, or a folder you choose), and the [community test network](#the-community-test-network) is already picked.
@@ -65,7 +66,7 @@ The launcher installs Cross-Com's client into the game and keeps the game's own 
 
 ### On Linux
 
-The game runs under Wine or Steam's Proton, and the launcher has a Linux build of its own: **`crosscom-launcher-linux-x86_64`**, in the same releases (not yet in 0.1.3). Download it into a folder of your own, make it runnable (`chmod +x crosscom-launcher-linux-x86_64`) and run it. It finds the game in Steam's libraries (native, Flatpak and Snap) and in Wine prefixes (`~/.wine`, Lutris's and Heroic's games, Bottles' bottles), or in a folder you choose.
+The game runs under Wine or Steam's Proton, and the launcher has a Linux build of its own: **`crosscom-launcher-linux-x86_64`**, in the same releases. Download it into a folder of your own, make it runnable (`chmod +x crosscom-launcher-linux-x86_64`) and run it. It finds the game in Steam's libraries (native, Flatpak and Snap) and in Wine prefixes (`~/.wine`, Lutris's and Heroic's games, Bottles' bottles), or in a folder you choose.
 
 - **A Steam copy** starts through Steam (`steam -applaunch`), so it runs in the Proton you chose for it, with its own prefix.
 - **Any other copy** starts with `wine` in the prefix the game's folder is in (the folder above its `drive_c`). To use another Wine (Lutris's, a Proton build), set `CROSSCOM_WINE` to it.
@@ -155,7 +156,11 @@ If the test says another router or your internet provider is in front of yours (
 
 Some connections can't be reached directly at all: Cloudflare's WARP, many mobile networks and some providers give every destination a port of their own, and two players on them can't join each other ("Failed to join friend. Unable to establish connection to host"). For them the server **relays** the match: their games send to the server, and it passes their traffic on. There's nothing to set up.
 
-The server picks the players who need it: players whose connection gives each destination a port of its own (seen as they sign in), on Cloudflare's WARP, or reported as strict by the client, from their first lobby, and two players whose join just failed. It applies from your next lobby, so **if a join fails, go back to the main menu, open Multiplayer again and try once more**. A relayed match goes by way of the server, so it can lag more than a direct one between players near each other. A server's host can also put everyone's matches through the relay ([Hosting](docs/hosting.md#the-relay)).
+The server picks the players who need it: players whose connection gives each destination a port of its own (seen as they sign in), on Cloudflare's WARP, or reported as strict by the client, from their first lobby, and two players whose join just failed. It applies from your next lobby, so **if a join fails, go back to the main menu, open Multiplayer again and try once more**.
+
+**The relay is chosen for each pair of players** (0.2.0). Only a pair that needs it goes through it: in a match with one relayed player, the others still play each other directly, and a direct player is never pulled into a relay because someone else needs one.
+
+**Relay nodes** (0.2.0). A relay can sit near the players it carries. On the community test network, small relay nodes in Seoul, Singapore, North America and Santiago carry matches for players in their part of the world (by country, nearest node first); Europe, the Middle East, Africa and Central Asia use the main server's own relay. Two players on different nodes can play together. Anyone can run a node for a server ([Hosting](docs/hosting.md#relay-nodes)). A relayed match goes by way of a node or the server, so it can lag more than a direct one between players near each other. A server's host can also put everyone's matches through the relay ([Hosting](docs/hosting.md#the-relay)).
 
 ### Antivirus warnings
 
@@ -202,7 +207,7 @@ Tested end to end on real copies of the game, on Windows 11 and under Wine on Li
 <tr><td><b>News</b></td><td>The server's own news in the main menu's Ghost Feed and on Community Messages.</td></tr>
 <tr><td><b>Leaderboards</b></td><td>The game's own Leaderboards screen can't be opened on PC, so the overlay has its own: every player on the server, by mode.</td></tr>
 <tr><td><b>Your own server</b></td><td>One click in the launcher's <b>Host</b> screen runs a server on your PC for friends on your network, a VPN or the internet, with a join code to send them. Or run the server on its own, on Windows or Linux. See <a href="#host-a-server">Host a server</a>.</td></tr>
-<tr><td><b>Hosting matches</b></td><td>Players host their matches as they always did; the server introduces them, through home routers too, and the client asks your router to forward the game's port when it can. Players whose games can't reach each other (WARP, many mobile networks) play through the server's <a href="#the-relay">relay</a>. If the host leaves, the match moves to another player. <a href="#your-connection">Settings › Network</a> tests how reachable you are.</td></tr>
+<tr><td><b>Hosting matches</b></td><td>Players host their matches as they always did; the server introduces them, through home routers too, and the client asks your router to forward the game's port when it can. Players whose games can't reach each other (WARP, many mobile networks) play through a <a href="#the-relay">relay</a>, near them where there is a relay node, and only the pairs that need it. If the host leaves, the match moves to another player. <a href="#your-connection">Settings › Network</a> tests how reachable you are.</td></tr>
 </table>
 
 <table>
@@ -266,11 +271,13 @@ A join code is the server's address, its port, and its own HTTPS certificate's f
 
 Future Soldier's PC version talks to Ubisoft's Quazal-based online services, the same family *Splinter Cell: Blacklist* uses. Cross-Com Enhanced answers in their place:
 
-- **The server** speaks the game's online protocols: sign-in, profiles and stats, matchmaking and sessions, friends, squads, challenges, news and NAT traversal, and relays matches between players who can't reach each other. Its HTTP side gives the game its online config, and the launcher and overlay their API.
+- **The server** speaks the game's online protocols: sign-in, profiles and stats, matchmaking and sessions, friends, squads, challenges, news and NAT traversal, and relays matches between players who can't reach each other, through a relay node near them where the network has one. Its HTTP side gives the game its online config, and the launcher and overlay their API.
 - **The client DLLs** replace the game's two Ubisoft libraries, so the game signs in to a Cross-Com server, and carry the in-game overlay.
 - **The launcher** finds the game, installs the client, signs you in and starts the game, and can host a server for your friends.
 
-Matches themselves are still hosted by the players, as they always were; only relayed ones go by way of the server.
+Matches themselves are still hosted by the players, as they always were; only relayed ones go by way of a relay.
+
+**A network of servers** (0.2.0): a server can be one of several that share players, with a main server for sign-in and matchmaking and relay nodes that only forward traffic. A Linux server or relay node can update itself to each new signed release, never while players are in a match, and a coordinator rolls a release out to a network's servers. [Hosting](docs/hosting.md#updating-itself) has the details.
 
 ## Documentation
 
