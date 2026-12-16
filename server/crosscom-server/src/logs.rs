@@ -5,7 +5,8 @@
 //! The body is the log (`text/plain`, the client has already taken the Windows user name and the
 //! password out), at most 4 MiB. Headers say what's known about it, all optional:
 //! `X-Crosscom-Account`, `-Client` (version), `-Launcher` (version), `-Exe` (`DX11` or `DX9`),
-//! `-Os`, `-Run` (the run's file name) and `-Exit` (the game's exit code).
+//! `-Os`, `-Run` (the run's file name), `-Exit` (the game's exit code) and `-Exit-Reason` (why
+//! the code is unknown: `no_launcher`, `relaunch_timeout` or `still_open`).
 //!
 //! A log is only taken from an address the account it names signed in to the game from in the
 //! last 24 hours (`Online::played_from`): the client DLL sends them and doesn't hold the player's
@@ -74,6 +75,8 @@ const MAX_BYTES_PER_ACCOUNT: u64 = 64 * 1024 * 1024;
 const ACCOUNT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// The longest header value kept.
 const MAX_VALUE: usize = 128;
+/// The longest exit reason kept.
+const MAX_REASON: usize = 32;
 /// The longest account name in a file name.
 const MAX_NAME: usize = 32;
 
@@ -103,6 +106,10 @@ pub struct Report {
     pub os: Option<String>,
     pub run: Option<String>,
     pub exit: Option<i64>,
+    /// Why `exit` is unknown, when the sender said (`no_launcher`, `relaunch_timeout`,
+    /// `still_open`); old reports have none.
+    #[serde(default)]
+    pub exit_reason: Option<String>,
     pub bytes: u64,
 }
 
@@ -164,6 +171,15 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 /// A header value as kept: no control characters, at most [`MAX_VALUE`] characters.
 fn text(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).take(MAX_VALUE).collect::<String>().trim().to_owned()
+}
+
+/// An exit reason as kept: printable, on one line, at most [`MAX_REASON`] characters. The
+/// values the launcher sends are `no_launcher`, `relaunch_timeout` and `still_open`.
+fn reason(value: &str) -> Option<String> {
+    let value = text(value);
+    let value: String = value.chars().take(MAX_REASON).collect();
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// Part of a file name: only `A-Z a-z 0-9 . _ -`, not starting with a dot, at most `max`
@@ -364,6 +380,7 @@ impl Logs {
             os: value("x-crosscom-os"),
             run,
             exit: value("x-crosscom-exit").and_then(|v| v.parse().ok()),
+            exit_reason: header(head, "x-crosscom-exit-reason").and_then(reason),
             bytes: body.len() as u64,
         };
         let _store = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -526,6 +543,38 @@ pub fn find(dir: &Path, id: &str) -> Option<PathBuf> {
         .map(|(_, path, _)| path)
 }
 
+/// The report kept for `id` (the JSON beside its log), if it's kept.
+#[must_use]
+pub fn report(dir: &Path, id: &str) -> Option<Report> {
+    if !valid_id(id) {
+        return None;
+    }
+    let prefix = format!("{id}-");
+    files(&dir.join(day_of(id)))
+        .into_iter()
+        .filter(|(name, ..)| name.starts_with(&prefix) && name.ends_with(".json"))
+        .find_map(|(_, path, _)| serde_json::from_slice(&fs::read(path).ok()?).ok())
+}
+
+/// A report's metadata, as `logs show REPORT` prints it above the log.
+#[must_use]
+pub fn detail(report: &Report) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Report: {}", report.id);
+    let _ = writeln!(out, "Received: {}", report.received_utc);
+    let _ = writeln!(out, "Account: {}", report.account);
+    let _ = writeln!(out, "Address: {}", report.address);
+    let _ = writeln!(out, "Client: {}", report.client.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "Launcher: {}", report.launcher.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "Exe: {}", report.exe.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "OS: {}", report.os.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "Run: {}", report.run.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "Exit: {}", report.exit.map_or_else(|| "-".to_owned(), exit_text));
+    let _ = writeln!(out, "Exit reason: {}", report.exit_reason.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "Bytes: {}", report.bytes);
+    out
+}
+
 /// `crosscom-server logs list`: the reports, newest first, one a line.
 #[must_use]
 pub fn listing(reports: &[Report]) -> String {
@@ -543,10 +592,15 @@ pub fn listing(reports: &[Report]) -> String {
             r.bytes,
             r.exe.as_deref().unwrap_or("-"),
             r.client.as_deref().unwrap_or("-"),
-            r.exit.map_or_else(|| "-".to_owned(), exit_text)
+            exit_column(r.exit, r.exit_reason.as_deref())
         ));
     }
     out
+}
+
+/// An exit code as people know it, or `- (reason)` when it's unknown for a recorded reason.
+fn exit_column(exit: Option<i64>, reason: Option<&str>) -> String {
+    exit.map_or_else(|| reason.map_or_else(|| "-".to_owned(), |why| format!("- ({why})")), exit_text)
 }
 
 /// A game's exit code as people know it: a Windows crash's in hex (0xC0000005, with what it
@@ -567,6 +621,1169 @@ fn exit_text(code: i64) -> String {
         _ => " (crash)",
     };
     format!("0x{crash:08X}{what}")
+}
+
+use std::collections::BTreeMap;
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+/// How many signatures `logs stats` shows in full, and in its list of new ones.
+const STATS_TOP: usize = 20;
+/// What a signature shows for a stack frame or last action its log doesn't have.
+const STATS_NONE: &str = "-";
+
+/// Today's date in UTC as `YYYY-MM-DD`: `logs stats`'s reference day.
+#[must_use]
+pub fn today() -> String {
+    day(now_secs())
+}
+
+/// Days since 1970-01-01 of a real `YYYY-MM-DD` day, if it is one.
+fn stats_day_number(day: &str) -> Option<i64> {
+    if !is_day(day) {
+        return None;
+    }
+    let year: i64 = day[..4].parse().ok()?;
+    let month: u32 = day[5..7].parse().ok()?;
+    let date: u32 = day[8..10].parse().ok()?;
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(date) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    // Reject days that aren't on the calendar (2026-02-31 and the like).
+    (crate::news::civil_from_days(days) == (year, month, date)).then_some(days)
+}
+
+/// A day since 1970-01-01 as `YYYY-MM-DD`.
+fn stats_day_text(number: i64) -> String {
+    let (y, m, d) = crate::news::civil_from_days(number);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The UTC day a report belongs to: its ID starts with when it came (the JSON's `received_utc`
+/// or `received` stand in for a hand-made report with no valid ID).
+fn report_day(report: &Report) -> Option<String> {
+    if valid_id(&report.id) {
+        return Some(day_of(&report.id));
+    }
+    if let Some(day) = report.received_utc.get(..10).filter(|d| is_day(d)) {
+        return Some(day.to_owned());
+    }
+    (report.received != 0).then(|| day(report.received))
+}
+
+/// The message of a client log line (`1794746096.000 ERROR orbit ...`): the timestamp, level
+/// and target/source are stripped. A line without that prefix is its own message.
+fn log_message(line: &str) -> &str {
+    let line = line.trim_end_matches('\r');
+    let trimmed = line.trim();
+    let Some((when, rest)) = take_token(trimmed) else {
+        return "";
+    };
+    let stamp = when.split_once('.').map_or(when, |(seconds, _)| seconds);
+    if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed;
+    }
+    if let Some((_, millis)) = when.split_once('.') {
+        if millis.is_empty() || !millis.bytes().all(|b| b.is_ascii_digit()) {
+            return trimmed;
+        }
+    }
+    let Some((level, rest)) = take_token(rest) else {
+        return trimmed;
+    };
+    if !matches!(level, "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE") {
+        return trimmed;
+    }
+    let Some((_target, message)) = take_token(rest) else {
+        return trimmed;
+    };
+    message.trim()
+}
+
+/// `text`'s first whitespace-delimited token and what follows, skimming whitespace around both.
+fn take_token(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    Some((&text[..end], text[end..].trim_start()))
+}
+
+/// The first frame of a `Stack: ...` message (the top of the stack), as `module+offset`; a bare
+/// address becomes `<address>`, since it moves with ASLR from run to run.
+fn first_stack_frame(message: &str) -> Option<String> {
+    let list = message.strip_prefix("Stack:")?.trim();
+    let first = list.split(',').next()?.trim();
+    // Stack frames are written like `[esp+0x0] module+offset`; the slot isn't part of the frame.
+    let first = match first.strip_prefix('[') {
+        Some(rest) => rest.split_once(']').map_or(rest, |(_, frame)| frame.trim()),
+        None => first,
+    };
+    let first = first.trim();
+    if first.is_empty() {
+        return None;
+    }
+    // crash.rs logs `0x<absolute> (<module>+0x<offset>)`: keep the module-relative part, which
+    // doesn't move with ASLR.
+    if let Some(open) = first.rfind('(') {
+        if let Some(inner) = first[open + 1..].strip_suffix(')') {
+            let inner = inner.trim();
+            if inner.contains('+') {
+                return Some(inner.to_owned());
+            }
+        }
+    }
+    if first.starts_with("0x") || first.starts_with("0X") {
+        return Some("<address>".to_owned());
+    }
+    Some(first.to_owned())
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn boundary_before(bytes: &[u8], i: usize) -> bool {
+    i == 0 || !is_word_byte(bytes[i - 1])
+}
+
+fn boundary_after(bytes: &[u8], end: usize) -> bool {
+    end >= bytes.len() || !is_word_byte(bytes[end])
+}
+
+/// `text` with whole-word occurrences of the report's own account name (3+ ASCII characters)
+/// replaced by `<account>`: the same action signed in as two players is one signature. Matching
+/// is case-insensitive, and an account name inside another word (`Kozak2`) isn't touched.
+fn replace_account(text: &str, account: &str) -> String {
+    let account = account.trim();
+    if account.chars().count() < 3 || !account.is_ascii() {
+        return text.to_owned();
+    }
+    let needle = account.to_ascii_lowercase();
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    let mut from = 0;
+    while let Some(relative) = lower[from..].find(&needle) {
+        let start = from + relative;
+        let end = start + needle.len();
+        if boundary_before(bytes, start) && boundary_after(bytes, end) {
+            out.push_str(&text[last..start]);
+            out.push_str("<account>");
+            last = end;
+            from = end;
+        } else {
+            from = start + 1;
+        }
+    }
+    if last == 0 {
+        return text.to_owned();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// How a last action is grouped: one line, control characters and repeated whitespace
+/// collapsed, the report's account name replaced by `<account>`, and the changing parts of a
+/// message replaced by placeholders:
+/// - IPv4 addresses (with an optional port) and bracketed IPv6 addresses: `<ip>`;
+/// - `YYYY-MM-DD` dates and `HH:MM:SS[.fff]` or epoch times: `<date>` and `<time>`;
+/// - `0x` hex values (addresses, register values, protocol IDs): `<hex>`;
+/// - report/run IDs (`YYYYMMDD-HHMMSS[-xxxxxx]`), compact date-times and UUIDs: `<id>`;
+/// - standalone decimal numbers (`1280x720` and digits inside words such as `Dx11` stay):
+///   `<num>`.
+///
+/// Resolutions (`1280x720`), short numbers, other words and punctuation stay as they are.
+fn normalise_action(message: &str, account: &str) -> String {
+    let flat = message.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+    let named = replace_account(&flat, account);
+    let bytes = named.as_bytes();
+    let mut out = String::with_capacity(named.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some((end, placeholder)) = volatile_at(&named, i) {
+            out.push_str(placeholder);
+            i = end;
+        } else {
+            let ch = named[i..].chars().next().unwrap_or('\u{fffd}');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// What changing part of an action starts at byte `i`, as the end of it and its placeholder.
+fn volatile_at(text: &str, i: usize) -> Option<(usize, &'static str)> {
+    let bytes = text.as_bytes();
+    let byte = *bytes.get(i)?;
+    if byte == b'[' {
+        return bracketed_ipv6_end(bytes, i).map(|end| (end, "<ip>"));
+    }
+    if byte.is_ascii_digit() {
+        if let Some(end) = ipv4_end(bytes, i) {
+            return Some((end, "<ip>"));
+        }
+        if let Some(end) = id_end(bytes, i) {
+            return Some((end, "<id>"));
+        }
+        if iso_date_at(bytes, i) {
+            return Some((i + 10, "<date>"));
+        }
+        if let Some(end) = clock_end(bytes, i) {
+            return Some((end, "<time>"));
+        }
+        if let Some(end) = epoch_end(bytes, i) {
+            return Some((end, "<time>"));
+        }
+    }
+    if byte.is_ascii_hexdigit() {
+        if let Some(end) = uuid_end(bytes, i) {
+            return Some((end, "<id>"));
+        }
+    }
+    if byte == b'0' && bytes.get(i + 1).is_some_and(|next| *next == b'x' || *next == b'X') {
+        if let Some(end) = hex_end(bytes, i) {
+            return Some((end, "<hex>"));
+        }
+    }
+    if byte.is_ascii_digit() {
+        if let Some(end) = decimal_end(bytes, i) {
+            return Some((end, "<num>"));
+        }
+    }
+    None
+}
+
+/// A dotted-quad IPv4 address (each octet 0–255) and an optional `:port`, at byte `i`.
+fn ipv4_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if i > 0 && (is_word_byte(bytes[i - 1]) || bytes[i - 1] == b'.' || bytes[i - 1] == b':') {
+        return None;
+    }
+    let mut j = i;
+    for octet in 0..4 {
+        let start = j;
+        let mut value: u32 = 0;
+        while j < bytes.len() && bytes[j].is_ascii_digit() && j - start < 3 {
+            value = value * 10 + u32::from(bytes[j] - b'0');
+            j += 1;
+        }
+        if j == start || value > 255 || (j < bytes.len() && bytes[j].is_ascii_digit()) {
+            return None;
+        }
+        if octet < 3 {
+            if bytes.get(j) != Some(&b'.') {
+                return None;
+            }
+            j += 1;
+        }
+    }
+    let mut end = j;
+    if bytes.get(end) == Some(&b':') {
+        let start = end + 1;
+        let mut p = start;
+        while p < bytes.len() && bytes[p].is_ascii_digit() && p - start < 5 {
+            p += 1;
+        }
+        if p > start && !(p < bytes.len() && bytes[p].is_ascii_digit()) {
+            end = p;
+        }
+    }
+    if end < bytes.len() && (bytes[end] == b'.' || bytes[end].is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(end)
+}
+
+/// A bracketed IPv6 address (`[2001:db8::1]:3074`), at byte `i`.
+fn bracketed_ipv6_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    let close = bytes.iter().skip(i + 1).take(64).position(|b| *b == b']')? + i + 1;
+    let inner = &bytes[i + 1..close];
+    let colons = inner.iter().filter(|b| **b == b':').count();
+    let shape = inner.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b':' | b'.' | b'%' | b'-' | b'_'));
+    if colons < 2 || !shape {
+        return None;
+    }
+    let mut end = close + 1;
+    if bytes.get(end) == Some(&b':') {
+        let start = end + 1;
+        let mut p = start;
+        while p < bytes.len() && bytes[p].is_ascii_digit() && p - start < 5 {
+            p += 1;
+        }
+        if p > start && !(p < bytes.len() && bytes[p].is_ascii_digit()) {
+            end = p;
+        }
+    }
+    Some(end)
+}
+
+fn fixed_digits(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
+    let end = start.checked_add(count)?;
+    let digits = bytes.get(start..end)?;
+    if digits.iter().all(|b| b.is_ascii_digit()) && !(end < bytes.len() && bytes[end].is_ascii_digit()) {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn fixed_hex(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
+    let end = start.checked_add(count)?;
+    let digits = bytes.get(start..end)?;
+    digits.iter().all(|b| b.is_ascii_hexdigit()).then_some(end)
+}
+
+/// A report ID (`20261215-123456-ab12cd`), run ID (`20261215-123456`) or UUID, at byte `i`.
+fn id_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !boundary_before(bytes, i) {
+        return None;
+    }
+    let end8 = fixed_digits(bytes, i, 8)?;
+    if bytes.get(end8) != Some(&b'-') {
+        return None;
+    }
+    let middle = fixed_digits(bytes, end8 + 1, 6)?;
+    if bytes.get(middle) == Some(&b'-') {
+        if let Some(end) = fixed_hex(bytes, middle + 1, 6) {
+            if boundary_after(bytes, end) {
+                return Some(end);
+            }
+        }
+    }
+    boundary_after(bytes, middle).then_some(middle)
+}
+
+/// A UUID (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`), at byte `i`.
+fn uuid_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !boundary_before(bytes, i) {
+        return None;
+    }
+    let mut pos = i;
+    for (n, len) in [8usize, 4, 4, 4, 12].into_iter().enumerate() {
+        if n > 0 {
+            if bytes.get(pos) != Some(&b'-') {
+                return None;
+            }
+            pos += 1;
+        }
+        let end = pos.checked_add(len)?;
+        let part = bytes.get(pos..end)?;
+        if !part.iter().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        pos = end;
+    }
+    boundary_after(bytes, pos).then_some(pos)
+}
+
+/// A real calendar date `YYYY-MM-DD`, at byte `i` (the ten bytes are all ASCII).
+fn iso_date_at(bytes: &[u8], i: usize) -> bool {
+    if !boundary_before(bytes, i) || i + 10 > bytes.len() {
+        return false;
+    }
+    let b = &bytes[i..i + 10];
+    let shape =
+        b[..4].iter().all(|c| c.is_ascii_digit()) && b[4] == b'-' && b[5..7].iter().all(|c| c.is_ascii_digit()) && b[7] == b'-' && b[8..10].iter().all(|c| c.is_ascii_digit());
+    shape && std::str::from_utf8(b).ok().and_then(stats_day_number).is_some()
+}
+
+fn digits_value(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0u32, |n, b| n * 10 + u32::from(b - b'0'))
+}
+
+/// A clock time `HH:MM:SS` (optionally `.fff`), at byte `i`.
+fn clock_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !boundary_before(bytes, i) {
+        return None;
+    }
+    let mut j = i;
+    while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 2 {
+        j += 1;
+    }
+    if j == i {
+        return None;
+    }
+    let hours = digits_value(&bytes[i..j]);
+    if bytes.get(j) != Some(&b':') {
+        return None;
+    }
+    let minutes_at = j + 1;
+    let minutes_end = fixed_digits(bytes, minutes_at, 2)?;
+    let minutes = digits_value(&bytes[minutes_at..minutes_end]);
+    if bytes.get(minutes_end) != Some(&b':') {
+        return None;
+    }
+    let seconds_at = minutes_end + 1;
+    let seconds_end = fixed_digits(bytes, seconds_at, 2)?;
+    let seconds = digits_value(&bytes[seconds_at..seconds_end]);
+    if hours > 23 || minutes > 59 || seconds > 60 {
+        return None;
+    }
+    let mut end = seconds_end;
+    if bytes.get(end) == Some(&b'.') {
+        let mut p = end + 1;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p > end + 1 {
+            end = p;
+        }
+    }
+    if end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(end)
+}
+
+/// A Unix timestamp (nine or more digits, optionally with fractional seconds), at byte `i`.
+fn epoch_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !boundary_before(bytes, i) {
+        return None;
+    }
+    let mut j = i;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j - i < 9 {
+        return None;
+    }
+    if bytes.get(j) == Some(&b'.') {
+        let mut p = j + 1;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p > j + 1 {
+            j = p;
+        }
+    }
+    if j < bytes.len() && is_word_byte(bytes[j]) {
+        return None;
+    }
+    Some(j)
+}
+
+/// An `0x` hex value (an address, register value or protocol ID), at byte `i`.
+fn hex_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !boundary_before(bytes, i) || bytes.get(i) != Some(&b'0') {
+        return None;
+    }
+    if !bytes.get(i + 1).is_some_and(|next| *next == b'x' || *next == b'X') {
+        return None;
+    }
+    let mut j = i + 2;
+    while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    if j == i + 2 || (j < bytes.len() && is_word_byte(bytes[j])) {
+        return None;
+    }
+    Some(j)
+}
+
+/// A standalone decimal number (a count, duration, request ID or frame number), at byte `i`.
+/// A number touching a letter (`1280x720`, `Dx11`, `F1`) isn't one.
+fn decimal_end(bytes: &[u8], i: usize) -> Option<usize> {
+    if !boundary_before(bytes, i) {
+        return None;
+    }
+    let mut j = i;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    boundary_after(bytes, j).then_some(j)
+}
+
+/// One report's log, as a signature sees it.
+#[derive(Default)]
+struct LogFacts {
+    top_frame: Option<String>,
+    last_action: Option<String>,
+    missing: bool,
+}
+
+/// Reads the report's log beside it. A log that isn't there or can't be read leaves its frames
+/// and action unknown; the report still counts.
+fn read_facts(dir: &Path, report: &Report) -> LogFacts {
+    let Some(path) = find(dir, &report.id) else {
+        return LogFacts {
+            missing: true,
+            ..LogFacts::default()
+        };
+    };
+    let Ok(bytes) = fs::read(&path) else {
+        return LogFacts {
+            missing: true,
+            ..LogFacts::default()
+        };
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut facts = LogFacts::default();
+    for line in text.lines() {
+        let message = log_message(line);
+        if message.is_empty() {
+            continue;
+        }
+        if message.starts_with("Stack:") {
+            // The last stack logged is the one the run ended on.
+            facts.top_frame = first_stack_frame(message);
+            continue;
+        }
+        if message.starts_with("Access violation") {
+            // The crash report itself isn't an action; the line before it is the last action.
+            continue;
+        }
+        let action = normalise_action(message, &report.account);
+        if !action.is_empty() {
+            facts.last_action = Some(action);
+        }
+    }
+    facts
+}
+
+/// The five grouping fields of a crash signature.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Signature {
+    exit: Option<i64>,
+    top_frame: String,
+    last_action: String,
+    client: String,
+    exe: String,
+}
+
+impl Signature {
+    fn of(report: &Report, facts: &LogFacts) -> Self {
+        let field = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("unknown").to_owned();
+        Self {
+            exit: report.exit,
+            top_frame: facts.top_frame.clone().unwrap_or_else(|| STATS_NONE.to_owned()),
+            last_action: facts.last_action.clone().unwrap_or_else(|| STATS_NONE.to_owned()),
+            client: field(report.client.as_deref()),
+            exe: field(report.exe.as_deref()),
+        }
+    }
+
+    fn exit_label(&self) -> String {
+        self.exit.map_or_else(|| "unknown".to_owned(), exit_text)
+    }
+}
+
+#[derive(Default)]
+struct AccountStats {
+    display: String,
+    count: usize,
+    days: BTreeMap<String, usize>,
+}
+
+#[derive(Default)]
+struct Group {
+    count: usize,
+    accounts: BTreeMap<String, AccountStats>,
+    days: BTreeMap<String, usize>,
+}
+
+impl Group {
+    /// The most frequent account in the signature, by count, then by name if there's a tie.
+    fn top_account(&self) -> Option<(&str, &AccountStats)> {
+        self.accounts
+            .iter()
+            .max_by(|(a_name, a), (b_name, b)| a.count.cmp(&b.count).then_with(|| b_name.cmp(a_name)))
+            .map(|(_, account)| (account.display.as_str(), account))
+    }
+}
+
+/// One report inside the window.
+struct WindowReport {
+    day: String,
+    signature: Signature,
+    account: String,
+}
+
+fn report_count(count: usize) -> String {
+    if count == 1 {
+        "1 report".to_owned()
+    } else {
+        format!("{count} reports")
+    }
+}
+
+/// Writes comma-separated `items` after `label`, wrapping at about 100 columns with `indent`
+/// continuing the line.
+fn write_items(out: &mut String, label: &str, indent: &str, items: &[String]) {
+    let _ = write!(out, "{label}");
+    let mut column = label.chars().count();
+    for (i, item) in items.iter().enumerate() {
+        let extra = item.chars().count() + usize::from(i > 0) * 2;
+        if i > 0 && column + extra > 100 {
+            let _ = writeln!(out);
+            let _ = write!(out, "{indent}");
+            column = indent.chars().count();
+        } else if i > 0 {
+            let _ = write!(out, ", ");
+            column += 2;
+        }
+        let _ = write!(out, "{item}");
+        column += item.chars().count();
+    }
+    let _ = writeln!(out);
+}
+
+/// `crosscom-server logs stats [--days N]`: players' logs over the last `days` UTC days up to
+/// `now_day` (inclusive), grouped into crash signatures by `(exit, top stack frame, last
+/// action, client, exe)`.
+///
+/// A report's day is its ID's UTC date prefix. A signature is NEW when its first report is on
+/// the newest day that has reports in the window and no report supplied for it is older (even
+/// outside the window); older reports are used only for that check, never counted.
+#[must_use]
+pub fn stats(reports: &[Report], dir: &Path, days: u32, now_day: &str) -> String {
+    let now_day = now_day.trim();
+    let Some(anchor) = stats_day_number(now_day) else {
+        return format!("logs stats: {now_day:?} isn't a UTC day (YYYY-MM-DD)\n");
+    };
+    if days == 0 {
+        return "logs stats: at least 1 day is needed\n".into();
+    }
+    let cutoff = anchor - (i64::from(days) - 1);
+    let cutoff_text = stats_day_text(cutoff);
+    let span = if days == 1 { "1 day".to_owned() } else { format!("{days} days") };
+    let mut out = String::new();
+    let _ = writeln!(out, "Player logs: crash signatures over the last {span} ({cutoff_text} to {now_day} UTC)");
+
+    let mut window: Vec<WindowReport> = Vec::new();
+    let mut missing_logs = 0usize;
+    for report in reports {
+        let Some(day) = report_day(report) else {
+            continue;
+        };
+        let Some(number) = stats_day_number(&day) else {
+            continue;
+        };
+        if number < cutoff || number > anchor {
+            continue;
+        }
+        let facts = read_facts(dir, report);
+        missing_logs += usize::from(facts.missing);
+        window.push(WindowReport {
+            day,
+            signature: Signature::of(report, &facts),
+            account: report.account.trim().to_owned(),
+        });
+    }
+
+    let unknown_exit = window.iter().filter(|entry| entry.signature.exit.is_none()).count();
+    let _ = writeln!(out, "Reports considered: {}", window.len());
+    let _ = writeln!(out, "Unknown exit (no exit code recorded): {unknown_exit} of {}", report_count(window.len()));
+    let _ = writeln!(out, "Logs missing or unreadable: {missing_logs}");
+    if window.is_empty() {
+        let _ = writeln!(out, "No reports in this window.");
+        return out;
+    }
+
+    let mut groups: BTreeMap<Signature, Group> = BTreeMap::new();
+    let mut by_day: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_version: BTreeMap<String, usize> = BTreeMap::new();
+    for entry in &window {
+        *by_day.entry(entry.day.clone()).or_default() += 1;
+        *by_version.entry(entry.signature.client.clone()).or_default() += 1;
+        let group = groups.entry(entry.signature.clone()).or_default();
+        group.count += 1;
+        *group.days.entry(entry.day.clone()).or_default() += 1;
+        let key = entry.account.to_lowercase();
+        let account = group.accounts.entry(key).or_insert_with(|| AccountStats {
+            display: if entry.account.is_empty() { "(unknown)".to_owned() } else { entry.account.clone() },
+            ..AccountStats::default()
+        });
+        account.count += 1;
+        *account.days.entry(entry.day.clone()).or_default() += 1;
+    }
+    let newest_day = by_day.keys().next_back().cloned().unwrap_or_default();
+
+    // A signature that appeared before the window isn't new, even if it came back on the newest
+    // day; only older reports are read for this, and they aren't counted anywhere else.
+    let window_signatures: HashSet<Signature> = groups.keys().cloned().collect();
+    let mut seen_before: HashSet<Signature> = HashSet::new();
+    for report in reports {
+        let Some(day) = report_day(report) else {
+            continue;
+        };
+        let Some(number) = stats_day_number(&day) else {
+            continue;
+        };
+        if number >= cutoff {
+            continue;
+        }
+        let facts = read_facts(dir, report);
+        let signature = Signature::of(report, &facts);
+        if window_signatures.contains(&signature) {
+            seen_before.insert(signature);
+        }
+    }
+    let is_new = |signature: &Signature, group: &Group| group.days.keys().next().is_some_and(|first| first == &newest_day) && !seen_before.contains(signature);
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "By day (UTC):");
+    for (day, count) in &by_day {
+        let _ = writeln!(out, "  {day}  {count:>5}");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "By client version:");
+    let mut versions: Vec<(&String, &usize)> = by_version.iter().collect();
+    versions.sort_by(|(a_version, a_count), (b_version, b_count)| b_count.cmp(a_count).then_with(|| a_version.cmp(b_version)));
+    for (version, count) in versions {
+        let _ = writeln!(out, "  {version:<16} {count:>5}");
+    }
+
+    let mut rows: Vec<(&Signature, &Group)> = groups.iter().collect();
+    rows.sort_by(|(a_signature, a), (b_signature, b)| b.count.cmp(&a.count).then_with(|| a_signature.cmp(b_signature)));
+    let _ = writeln!(out);
+    if rows.len() > STATS_TOP {
+        let hidden_reports: usize = rows.iter().skip(STATS_TOP).map(|(_, group)| group.count).sum();
+        let _ = writeln!(
+            out,
+            "Signatures (exit, top stack frame, last action, client, exe), largest {STATS_TOP} of {} ({} not shown have {}):",
+            rows.len(),
+            rows.len() - STATS_TOP,
+            report_count(hidden_reports)
+        );
+    } else {
+        let _ = writeln!(out, "Signatures (exit, top stack frame, last action, client, exe), largest first:");
+    }
+    for (index, (signature, group)) in rows.iter().take(STATS_TOP).enumerate() {
+        let marker = if is_new(signature, group) { "NEW  " } else { "" };
+        let top = group.top_account();
+        let top_name = top.map_or("(unknown)", |(name, _)| name);
+        let top_count = top.map_or(0, |(_, account)| account.count);
+        let without_top = group.count - top_count;
+        let _ = writeln!(
+            out,
+            "\n  #{}  {marker}{}  (top account {top_name}: {top_count}; without it: {without_top})",
+            index + 1,
+            report_count(group.count)
+        );
+        let _ = writeln!(out, "      exit:     {}", signature.exit_label());
+        let _ = writeln!(out, "      stack:    {}", signature.top_frame);
+        let _ = writeln!(out, "      last:     {}", signature.last_action);
+        let _ = writeln!(out, "      client:   {}", signature.client);
+        let _ = writeln!(out, "      exe:      {}", signature.exe);
+        let day_items: Vec<String> = group
+            .days
+            .iter()
+            .map(|(day, count)| {
+                let top_that_day = top.and_then(|(_, account)| account.days.get(day)).copied().unwrap_or(0);
+                format!("{day} {count} (without top {})", count - top_that_day)
+            })
+            .collect();
+        write_items(&mut out, "      by day:   ", "                ", &day_items);
+        let _ = writeln!(out, "      by version: {} {} (without top {without_top})", signature.client, report_count(group.count));
+    }
+    if rows.len() > STATS_TOP {
+        let hidden_reports: usize = rows.iter().skip(STATS_TOP).map(|(_, group)| group.count).sum();
+        let _ = writeln!(out, "\n  ... and {} more signatures ({}) not shown", rows.len() - STATS_TOP, report_count(hidden_reports));
+    }
+
+    let new_rows: Vec<(&Signature, &Group)> = rows.iter().filter(|(signature, group)| is_new(signature, group)).copied().collect();
+    let _ = writeln!(out);
+    if new_rows.is_empty() {
+        let _ = writeln!(out, "New signatures: none first appeared on {newest_day} (the newest day with reports)");
+    } else {
+        let _ = writeln!(
+            out,
+            "New signatures: {} first appeared on {newest_day}, the newest day with reports (with no earlier reports):",
+            new_rows.len()
+        );
+        for (signature, group) in new_rows.iter().take(STATS_TOP) {
+            let _ = writeln!(
+                out,
+                "  NEW  {}  exit: {} | stack: {} | last: {} | client: {} | exe: {}",
+                report_count(group.count),
+                signature.exit_label(),
+                signature.top_frame,
+                signature.last_action,
+                signature.client,
+                signature.exe
+            );
+        }
+        if new_rows.len() > STATS_TOP {
+            let _ = writeln!(out, "  ... and {} more new signatures", new_rows.len() - STATS_TOP);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    fn id(day: &str, n: u32) -> String {
+        format!("{}-120000-{n:06x}", day.replace('-', ""))
+    }
+
+    /// Writes a report and its log as `store` does; returns the report as kept.
+    #[allow(clippy::too_many_arguments)]
+    fn pair(dir: &Path, day: &str, n: u32, account: &str, client: Option<&str>, exe: Option<&str>, exit: Option<i64>, log: &str) -> Report {
+        let report = Report {
+            id: id(day, n),
+            received_utc: format!("{day} 12:00:00 UTC"),
+            account: account.to_owned(),
+            client: client.map(str::to_owned),
+            exe: exe.map(str::to_owned),
+            exit,
+            ..Report::default()
+        };
+        write(dir, &report, log.as_bytes()).unwrap();
+        report
+    }
+
+    /// The output block of the signature whose printed lines contain `needle`.
+    fn sig_block<'a>(output: &'a str, needle: &str) -> &'a str {
+        output
+            .split("\n  #")
+            .skip(1)
+            .find(|block| block.contains(needle))
+            .unwrap_or_else(|| panic!("no signature block with {needle:?}:\n{output}"))
+    }
+
+    fn header<'a>(output: &'a str, needle: &str) -> &'a str {
+        sig_block(output, needle).lines().next().unwrap_or("")
+    }
+
+    fn has_row(output: &str, fields: &[&str]) -> bool {
+        output.lines().any(|line| line.split_whitespace().collect::<Vec<_>>().as_slice() == fields)
+    }
+
+    const CRASH: i64 = -1_073_741_819;
+
+    #[test]
+    fn groups_by_signature_and_normalises_last_actions_and_stack_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // The same drawing action on two accounts (and different log timestamps) is one
+        // signature.
+        let drawing = |action: &str, frame: &str| {
+            format!(
+                "1794746080.500 INFO  orbit {action}\n\
+                 1794746096.000 ERROR orbit Access violation reading 0x00000006 at 0x68f285 (a crash unless the game handles it): eax=00000000\n\
+                 1794746096.010 ERROR orbit Stack: [esp+0x0] {frame}, [esp+0x4] Other.dll+0x1234\n"
+            )
+        };
+        pair(
+            d,
+            "2026-12-17",
+            1,
+            "Kozak",
+            Some("0.2.0"),
+            Some("DX11"),
+            Some(CRASH),
+            &drawing("Overlay drawing at 1280x720", "Future Soldier DX11.exe+0x28f285"),
+        );
+        pair(
+            d,
+            "2026-12-17",
+            2,
+            "Pepper",
+            Some("0.2.0"),
+            Some("DX11"),
+            Some(CRASH),
+            &drawing("Overlay drawing at 1280x720", "Future Soldier DX11.exe+0x28f285"),
+        );
+        // Different addresses, times, IDs and account names normalise to one action; the
+        // module+offset frame normalises out the absolute address beside it.
+        pair(
+            d,
+            "2026-12-17",
+            3,
+            "Kozak",
+            Some("0.2.0"),
+            Some("DX11"),
+            Some(CRASH),
+            &drawing(
+                "Peer 203.0.113.7:3074: signed in as Kozak from 0x7ffd1234 at 2026-12-15 12:34:56 (run 20261215-120000-abcdef)",
+                "0x6b2f1234 (Future Soldier DX11.exe+0x28f324)",
+            ),
+        );
+        pair(
+            d,
+            "2026-12-17",
+            4,
+            "Pepper",
+            Some("0.2.0"),
+            Some("DX11"),
+            Some(CRASH),
+            &drawing(
+                "Peer 198.51.100.9:4000: signed in as Pepper from 0x7ffe5678 at 2026-12-16 01:02:03 (run 20261216-010203-123456)",
+                "0x6c000000 (Future Soldier DX11.exe+0x28f324)",
+            ),
+        );
+        // No exit code; the last Stack line is used and the crash report lines aren't the last
+        // action. The toast's account name is normalised.
+        let toast = "1794746080.000 INFO  orbit Overlay toast: Cross-Com: signed in as Kozak\n\
+                     1794746090.000 ERROR orbit Stack: [esp+0x0] Old.dll+0x1, [esp+0x4] Other.dll+0x2\n\
+                     1794746096.000 ERROR orbit Access violation reading 0x00000006 at 0x68f285 (a crash unless the game handles it): eax=00000000\n\
+                     1794746096.010 ERROR orbit Stack: [esp+0x0] 0x0048f285 (Audio.dll+0x99), [esp+0x4] Other.dll+0x1234\n";
+        pair(d, "2026-12-17", 5, "Kozak", Some("0.2.0"), Some("DX9"), None, toast);
+        // A bare address at the top of the stack moves with ASLR: both runs are one signature.
+        pair(
+            d,
+            "2026-12-17",
+            6,
+            "Kozak",
+            Some("0.1.12"),
+            Some("DX11"),
+            Some(CRASH),
+            &drawing("Overlay drawing at 1280x720", "0x6b2f1234"),
+        );
+        pair(
+            d,
+            "2026-12-17",
+            7,
+            "Kozak",
+            Some("0.1.12"),
+            Some("DX11"),
+            Some(CRASH),
+            &drawing("Overlay drawing at 1280x720", "0x6c000001"),
+        );
+
+        let reports = list(d);
+        assert_eq!(reports.len(), 7);
+        let out = stats(&reports, d, 30, "2026-12-17");
+        assert!(out.contains("Reports considered: 7"), "{out}");
+        assert!(out.contains("Unknown exit (no exit code recorded): 1 of 7 reports"), "{out}");
+        assert!(out.contains("Logs missing or unreadable: 0"), "{out}");
+
+        let frame = header(&out, "stack:    Future Soldier DX11.exe+0x28f285");
+        assert!(frame.contains("2 reports"), "{frame}");
+        let block = sig_block(&out, "stack:    Future Soldier DX11.exe+0x28f285");
+        assert!(block.contains("last:     Overlay drawing at 1280x720"), "{block}");
+        assert!(block.contains("exit:     0xC0000005 (crash: access violation)"), "{block}");
+        assert!(block.contains("top account Kozak: 1; without it: 1"), "{block}");
+
+        let normalised = "last:     Peer <ip>: signed in as <account> from <hex> at <date> <time> (run <id>)";
+        let block = sig_block(&out, normalised);
+        assert!(block.contains("stack:    Future Soldier DX11.exe+0x28f324"), "{block}");
+        assert!(block.contains("2 reports"), "{block}");
+        assert!(!out.contains("203.0.113.7"), "address normalised:\n{out}");
+        assert!(!out.contains("0x7ffd1234"), "hex normalised:\n{out}");
+        assert!(!out.contains("20261215-120000-abcdef"), "id normalised:\n{out}");
+
+        let block = sig_block(&out, "stack:    Audio.dll+0x99");
+        assert!(block.contains("last:     Overlay toast: Cross-Com: signed in as <account>"), "{block}");
+        assert!(block.contains("exit:     unknown"), "{block}");
+        assert!(!block.contains("Old.dll"), "only the last Stack line counts:\n{block}");
+
+        let block = sig_block(&out, "stack:    <address>");
+        assert!(block.contains("2 reports"), "{block}");
+        assert!(block.contains("client:   0.1.12"), "{block}");
+    }
+
+    #[test]
+    fn window_unknowns_and_bad_or_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let drawing = "1794746096.000 INFO  orbit Overlay drawing at 1280x720\n";
+        pair(d, "2026-12-17", 1, "Kozak", Some("0.2.0"), Some("DX11"), Some(3), drawing);
+        pair(d, "2026-12-15", 2, "Kozak", Some("0.2.0"), Some("DX11"), Some(3), drawing);
+        pair(
+            d,
+            "2026-12-14",
+            3,
+            "Kozak",
+            Some("0.2.0"),
+            Some("DX11"),
+            Some(7),
+            "1794745000.000 INFO  orbit Old signature only\n",
+        );
+        pair(
+            d,
+            "2026-12-18",
+            4,
+            "Kozak",
+            Some("0.2.0"),
+            Some("DX11"),
+            Some(7),
+            "1794747000.000 INFO  orbit Future signature only\n",
+        );
+        // A report whose JSON is there but whose log is gone, without exit, client or exe.
+        let gone = pair(d, "2026-12-16", 5, "Pepper", None, None, None, "");
+        fs::remove_file(d.join("2026-12-16").join(format!("{}.log", stem(&gone)))).unwrap();
+        // Bad or orphan files in the day folders: skipped, not a crash.
+        let day_dir = d.join("2026-12-17");
+        fs::write(day_dir.join("not-a-report.json"), b"{not json").unwrap();
+        fs::write(day_dir.join(format!("{}-Kozak.json", id("2026-12-17", 99))), b"{\"id\": \"broken\"}").unwrap();
+        fs::write(day_dir.join("orphan.log"), b"no report beside me").unwrap();
+        fs::create_dir(d.join("not-a-day")).unwrap();
+
+        let reports = list(d);
+        assert_eq!(reports.len(), 5, "{reports:?}");
+        let out = stats(&reports, d, 3, "2026-12-17");
+        assert!(out.contains("Reports considered: 3"), "{out}");
+        assert!(out.contains("Unknown exit (no exit code recorded): 1 of 3 reports"), "{out}");
+        assert!(out.contains("Logs missing or unreadable: 1"), "{out}");
+        assert!(!out.contains("Old signature only"), "outside the days:\n{out}");
+        assert!(!out.contains("Future signature only"), "after now_day:\n{out}");
+        let block = sig_block(&out, "last:     -");
+        assert!(block.contains("last:     -"), "{block}");
+        assert!(block.contains("stack:    -"), "{block}");
+        assert!(block.contains("exit:     unknown"), "{block}");
+        assert!(block.contains("client:   unknown"), "{block}");
+        assert!(block.contains("exe:      unknown"), "{block}");
+        assert!(has_row(&out, &["2026-12-15", "1"]), "{out}");
+        assert!(has_row(&out, &["2026-12-16", "1"]), "{out}");
+        assert!(has_row(&out, &["2026-12-17", "1"]), "{out}");
+        assert!(!has_row(&out, &["2026-12-14", "1"]), "{out}");
+        assert!(!has_row(&out, &["2026-12-18", "1"]), "{out}");
+
+        let empty = stats(&[], d, 3, "2026-12-17");
+        assert!(empty.contains("Reports considered: 0"), "{empty}");
+        assert!(empty.contains("No reports in this window."), "{empty}");
+        assert!(stats(&reports, d, 0, "2026-12-17").contains("at least 1 day"));
+        assert!(stats(&reports, d, 3, "not-a-day").contains("isn't a UTC day"));
+    }
+
+    #[test]
+    fn counts_days_versions_and_without_the_top_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let drawing = "1794746096.000 INFO  orbit Overlay drawing at 1280x720\n";
+        let add = |day: &str, n: u32, account: &str, client: &str| {
+            // Big has 5 of the 7 reports of the first signature: 3 on the 16th, 2 on the 17th.
+            // Small and Other have one each on the 17th. Client 0.1.12 is a separate signature.
+            pair(d, day, n, account, Some(client), Some("DX11"), Some(CRASH), drawing)
+        };
+        for (n, account) in [(1, "Big"), (2, "Big"), (3, "Big")] {
+            add("2026-12-16", n, account, "0.2.0");
+        }
+        for (n, account) in [(4, "Big"), (5, "Big"), (6, "Small"), (7, "Other")] {
+            add("2026-12-17", n, account, "0.2.0");
+        }
+        add("2026-12-16", 8, "Small", "0.1.12");
+        add("2026-12-17", 9, "Small", "0.1.12");
+        // One day before the two-day window: the same signature, but not counted.
+        add("2026-12-15", 10, "Old", "0.2.0");
+
+        let reports = list(d);
+        assert_eq!(reports.len(), 10);
+        let out = stats(&reports, d, 2, "2026-12-17");
+        assert!(out.contains("Reports considered: 9"), "{out}");
+        assert!(out.contains("2026-12-16 to 2026-12-17 UTC"), "{out}");
+        let block = sig_block(&out, "client:   0.2.0");
+        let header = block.lines().next().unwrap();
+        assert!(header.contains("7 reports"), "{header}");
+        assert!(header.contains("top account Big: 5; without it: 2"), "{header}");
+        assert!(!header.contains("NEW"), "{header}");
+        assert!(block.contains("2026-12-16 3 (without top 0)"), "{block}");
+        assert!(block.contains("2026-12-17 4 (without top 2)"), "{block}");
+        assert!(block.contains("by version: 0.2.0 7 reports (without top 2)"), "{block}");
+        let other = sig_block(&out, "client:   0.1.12");
+        let header = other.lines().next().unwrap();
+        assert!(header.contains("2 reports"), "{header}");
+        assert!(header.contains("top account Small: 2; without it: 0"), "{header}");
+        assert!(has_row(&out, &["0.2.0", "7"]), "{out}");
+        assert!(has_row(&out, &["0.1.12", "2"]), "{out}");
+        assert!(has_row(&out, &["2026-12-16", "4"]), "{out}");
+        assert!(has_row(&out, &["2026-12-17", "5"]), "{out}");
+        assert!(!has_row(&out, &["2026-12-15", "1"]), "the day outside the window isn't counted:\n{out}");
+        assert!(out.contains("Unknown exit (no exit code recorded): 0 of 9 reports"), "{out}");
+    }
+
+    #[test]
+    fn flags_only_signatures_first_seen_on_the_newest_day_with_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let add = |day: &str, n: u32, action: &str| {
+            let log = format!("1794746096.000 INFO  orbit {action}\n");
+            pair(d, day, n, "Kozak", Some("0.2.0"), Some("DX11"), Some(CRASH), &log)
+        };
+        add("2026-12-13", 1, "A action");
+        add("2026-12-17", 2, "A action");
+        add("2026-12-16", 3, "B action");
+        add("2026-12-17", 4, "B action");
+        add("2026-12-17", 5, "C action");
+        add("2026-12-17", 6, "C action");
+        add("2026-12-01", 7, "D action");
+        add("2026-12-17", 8, "D action");
+        add("2026-12-16", 9, "E action");
+
+        let reports = list(d);
+        let out = stats(&reports, d, 5, "2026-12-17");
+        assert!(out.contains("Reports considered: 8"), "{out}");
+        let c = sig_block(&out, "last:     C action");
+        assert!(c.lines().next().unwrap().contains("NEW"), "{c}");
+        assert!(c.lines().next().unwrap().contains("2 reports"), "{c}");
+        for action in ["A action", "B action", "D action", "E action"] {
+            let block = sig_block(&out, &format!("last:     {action}"));
+            assert!(!block.lines().next().unwrap().contains("NEW"), "{action} isn't new:\n{block}");
+        }
+        let new_list = out.split("New signatures:").nth(1).expect("a new-signatures list");
+        assert!(new_list.contains("1 first appeared on 2026-12-17"), "{new_list}");
+        assert!(new_list.contains("NEW  2 reports"), "{new_list}");
+        assert!(new_list.contains("last: C action"), "{new_list}");
+        for action in ["A action", "B action", "D action", "E action"] {
+            assert!(!new_list.contains(action), "{action} isn't in the new list:\n{new_list}");
+        }
+
+        // No reports on the reference day: the newest day with reports is still the one whose
+        // first-seen signatures are new.
+        let stale = stats(&reports, d, 5, "2026-12-20");
+        assert!(stale.contains("newest day with reports") && stale.contains("2026-12-17"));
+    }
+
+    #[test]
+    fn normalisation_and_log_line_parsing() {
+        assert_eq!(normalise_action("Overlay drawing at 1280x720", "Kozak"), "Overlay drawing at 1280x720");
+        assert_eq!(
+            normalise_action("Messages the game sent to its peers, after 120 s: 97 in all, 7301 B: 0x22: 53 / 5743 B", "Kozak"),
+            "Messages the game sent to its peers, after <num> s: <num> in all, <num> B: <hex>: <num> / <num> B"
+        );
+        assert_eq!(normalise_action("Overlay ready (Dx11); F1 opens it", "Kozak"), "Overlay ready (Dx11); F1 opens it");
+        assert_eq!(
+            normalise_action(
+                "Peer 203.0.113.7:3074: signed in as Kozak from 0x7ffd1234 at 2026-12-15 12:34:56 (run 20261215-120000-abcdef)",
+                "Kozak"
+            ),
+            "Peer <ip>: signed in as <account> from <hex> at <date> <time> (run <id>)"
+        );
+        assert_eq!(
+            normalise_action("Peer 203.0.113.7:3074: signed in as Kozak", "Pepper"),
+            "Peer <ip>: signed in as Kozak",
+            "only the report's own account is replaced"
+        );
+        assert_eq!(normalise_action("IPv6 [2001:db8::1]:3074 and [fe80::1%eth0]", "Kozak"), "IPv6 <ip> and <ip>");
+        assert_eq!(
+            normalise_action("Took 1794746096.123 s; id 2f8a1c9e-3b4d-4e5f-8a6b-7c8d9e0f1a2b; frame 12345", "Kozak"),
+            "Took <time> s; id <id>; frame <num>"
+        );
+        assert_eq!(normalise_action("Three  numbers\tand\nlines", "Kozak"), "Three numbers and lines");
+        assert_eq!(replace_account("Kozak2 and Kozak", "Kozak"), "Kozak2 and <account>");
+        assert_eq!(replace_account("Koz", "Kozak"), "Koz");
+
+        assert_eq!(log_message("1794746096.000 INFO  orbit Overlay drawing at 1280x720\r"), "Overlay drawing at 1280x720");
+        assert_eq!(log_message("1794746096.000 ERROR orbit Stack: [esp+0x0] Foo.dll+0x1"), "Stack: [esp+0x0] Foo.dll+0x1");
+        assert_eq!(log_message("not a timestamped line\n"), "not a timestamped line");
+        assert_eq!(log_message(""), "");
+
+        assert_eq!(
+            first_stack_frame("Stack: [esp+0x0] Future Soldier DX11.exe+0x28f285, [esp+0x4] Other.dll+0x1"),
+            Some("Future Soldier DX11.exe+0x28f285".into())
+        );
+        assert_eq!(
+            first_stack_frame("Stack: [esp+0x0] 0x0048f285 (Future Soldier DX11.exe+0x28f285)"),
+            Some("Future Soldier DX11.exe+0x28f285".into())
+        );
+        assert_eq!(first_stack_frame("Stack: [esp+0x0] 0x0048f285"), Some("<address>".into()));
+        assert_eq!(first_stack_frame("Stack: "), None);
+        assert_eq!(first_stack_frame("not a stack"), None);
+    }
 }
 
 #[cfg(test)]
@@ -714,6 +1931,17 @@ mod tests {
         assert!(log.with_extension("json").is_file());
         assert_eq!(find(dir.path(), &id), Some(log));
         assert_eq!(list(dir.path())[0].address, KOZAK);
+        let kept = super::report(dir.path(), &id).unwrap();
+        assert_eq!(kept, report);
+        let shown = detail(&kept);
+        assert!(
+            shown.contains(&format!("Report: {id}"))
+                && shown.contains(&format!("Account: {}", report.account))
+                && shown.contains("Exe: DX11")
+                && shown.contains("Exit: 0xC0000005 (crash: access violation)"),
+            "{shown}"
+        );
+        assert_eq!(super::report(dir.path(), "../../etc/passwd"), None);
 
         // The same run again (the launcher and the DLL at once): the same report.
         let ((_, again), report) = logs.store_at(ip(KOZAK), head, b"the log\n", now + 5);
@@ -723,6 +1951,31 @@ mod tests {
 
         assert_eq!(find(dir.path(), "../../etc/passwd"), None);
         assert_eq!(find(dir.path(), "20261115-123456-zzzzzz"), None);
+    }
+
+    #[test]
+    fn an_unknown_exit_shows_why_and_old_reports_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (logs, _) = logs(dir.path(), true);
+        let head = "POST /api/logs HTTP/1.1\r\nX-Crosscom-Account: Kozak\r\nX-Crosscom-Run: crosscom-20261115-120000.log\r\n\
+                    X-Crosscom-Exit-Reason:  still_open\u{1b}[31m  \r\nContent-Length: 8";
+        let (_, report) = logs.store_at(ip(KOZAK), head, b"the log\n", 1_794_746_096);
+        let report = report.unwrap();
+        assert_eq!(report.exit, None);
+        assert_eq!(report.exit_reason.as_deref(), Some("still_open[31m"), "no control characters");
+        let shown = listing(std::slice::from_ref(&report));
+        assert!(shown.contains("- (still_open[31m)"), "{shown}");
+        let shown = detail(&report);
+        assert!(shown.contains("Exit: -") && shown.contains("Exit reason: still_open[31m"), "{shown}");
+        // Bounded, and no reason means the old "-".
+        assert_eq!(reason(&"a".repeat(200)).as_deref().map(str::len), Some(MAX_REASON));
+        assert_eq!(exit_column(None, None), "-");
+        assert_eq!(exit_column(Some(0), None), "0");
+        assert_eq!(exit_column(None, Some("relaunch_timeout")), "- (relaunch_timeout)");
+        // Reports written before `exit_reason` existed read with none.
+        let old: Report = serde_json::from_str(r#"{"id":"20261115-123456-ab12cd","account":"Kozak","exit":null}"#).unwrap();
+        assert_eq!(old.exit, None);
+        assert_eq!(old.exit_reason, None);
     }
 
     #[test]

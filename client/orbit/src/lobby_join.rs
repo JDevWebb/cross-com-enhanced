@@ -22,6 +22,10 @@ use log::warn;
 use crate::memory::layout;
 use crate::memory::read;
 use crate::memory::read_u32;
+#[cfg(target_arch = "x86")]
+use crate::reason_trace::Attempt;
+#[cfg(target_arch = "x86")]
+use crate::reason_trace_guard::Standing;
 
 /// How long to wait for the library the first time.
 const WAIT: Duration = Duration::from_secs(180);
@@ -75,22 +79,26 @@ fn library_build(base: usize) -> Option<String> {
 }
 
 /// The calls of the library's reason code, traced while it's loaded.
+///
+/// `Err(())` when the library's image changed between finding the places and hooking them: the
+/// caller looks at the library again. `Ok(None)` when this load is left untraced.
 #[cfg(target_arch = "x86")]
-fn trace(base: usize) -> Option<crate::reason_trace::Trace> {
+fn trace(base: usize) -> Result<Option<crate::reason_trace::Trace>, ()> {
     match trace_points(base) {
-        Ok((setter, handler)) => {
-            let hooks = crate::reason_trace::Trace::install(base, setter, handler);
-            if hooks.is_some() {
+        Ok((setter, handler)) => match crate::reason_trace::Trace::install(base, setter, handler) {
+            Attempt::Hooks(hooks) => {
                 info!(
                     "Tracing the game's reasons for leaving a lobby to the code that sets them (library +{setter:#x}, +{handler:#x}; {})",
                     library_build(base).unwrap_or_default()
                 );
+                Ok(Some(hooks))
             }
-            hooks
-        }
+            Attempt::Changed => Err(()),
+            Attempt::Failed => Ok(None),
+        },
         Err(e) => {
             warn!("The game's reasons for leaving a lobby aren't traced to their code (a game build not known: {e})");
-            None
+            Ok(None)
         }
     }
 }
@@ -144,6 +152,8 @@ pub(crate) fn install() {
             // Each load starts its menus afresh.
             let mut last: Option<(u32, u32)> = None;
             #[cfg(target_arch = "x86")]
+            let mut retry = false;
+            #[cfg(target_arch = "x86")]
             let mut traced = match crate::CONFIG.get() {
                 Some(config) if !config.traces_reasons() => {
                     if first_load {
@@ -167,7 +177,15 @@ pub(crate) fn install() {
                             }
                         }
                     }
-                    trace(base)
+                    match trace(base) {
+                        Ok(hooks) => hooks,
+                        Err(()) => {
+                            // The library changed while its code was being read: scan the
+                            // image it has now.
+                            retry = true;
+                            None
+                        }
+                    }
                 }
             };
             // Also left when the hooks are gone though the library is still there at the same base:
@@ -176,9 +194,19 @@ pub(crate) fn install() {
             let mut reloaded = false;
             while crate::memory::module(MODULE) == Some(base) {
                 #[cfg(target_arch = "x86")]
-                if traced.as_ref().is_some_and(|t| !t.hooked()) {
-                    reloaded = true;
+                if retry {
+                    std::thread::sleep(TICK);
                     break;
+                }
+                #[cfg(target_arch = "x86")]
+                if let Some(t) = traced.as_ref() {
+                    match t.standing() {
+                        Standing::Reloaded => {
+                            reloaded = true;
+                            break;
+                        }
+                        Standing::Hooked | Standing::Unknown => {}
+                    }
                 }
                 if let Some(now) = state(menus) {
                     match last {
@@ -205,7 +233,7 @@ pub(crate) fn install() {
                 }
                 std::thread::sleep(TICK);
             }
-            // Its code is gone with it: the hooks are left as they are.
+            // Its code is gone with it: the hooks are retired, not disabled or dropped.
             #[cfg(target_arch = "x86")]
             if let Some(traced) = traced {
                 info!(

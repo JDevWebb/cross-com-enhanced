@@ -6,7 +6,8 @@
 //!   since, so the token alone can't take a member over.
 //! - `POST /v1/heartbeat` with `Authorization: Bearer <secret>` and `{"version", "auto_update",
 //!   "players_online", "relay_ports_in_use", "updater": {"state", "version", "at"}, "role",
-//!   "protocol", "relay_nodes": [{"id", "up", "protocol"}]}` (all but `version` optional): every
+//!   "protocol", "relay_nodes": [{"id", "up", "protocol", "flaps"}]}` (all but `version`
+//!   optional): every
 //!   30 seconds or so. `role` is what the server thinks it is and `protocol` the relay link
 //!   protocol it speaks: both shown to the admin, never taken for what it is (the admin sets role,
 //!   region, ports and pinned address). `relay_nodes` is how a matchmaking server sees its relay
@@ -50,8 +51,9 @@ use crate::store::NodeView;
 use crate::store::Report;
 use crate::store::Store;
 
-/// The biggest body taken: a join or a heartbeat is a few hundred bytes.
-const MAX_BODY: usize = 4096;
+/// The biggest body taken: a join is a few hundred bytes; a heartbeat with all its relay nodes
+/// and the longest ids and counts fits too.
+const MAX_BODY: usize = 8192;
 /// Wrong-token joins answered a minute from one address. The token is 256 random bits, so
 /// guessing it can't work; this only keeps junk cheap. A join with the right token is never
 /// counted, so whoever sends junk can't stop a real server from joining.
@@ -63,6 +65,9 @@ const JOIN_ADDRESSES: usize = 4096;
 const MIN_GAP: i64 = 5;
 /// The most relay nodes a matchmaking server's heartbeat tells of (fits [`MAX_BODY`]).
 pub const MAX_NODES: usize = 32;
+/// The most down transitions a relay node's link may be said to have had. A count above this
+/// isn't something a running matchmaking server produces.
+const MAX_FLAPS: u64 = u32::MAX as u64;
 
 pub struct App {
     pub store: Store,
@@ -251,6 +256,9 @@ struct NodeIn {
     up: bool,
     #[serde(default)]
     protocol: Option<u16>,
+    /// Down transitions since the matchmaking server started (servers before this don't say).
+    #[serde(default)]
+    flaps: u64,
 }
 
 #[derive(Deserialize)]
@@ -319,8 +327,8 @@ async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
         },
     };
     let nodes = match beat.relay_nodes {
-        Some(nodes) if nodes.len() > MAX_NODES || nodes.iter().any(|n| !crate::store::valid_id(&n.id)) => {
-            return error(StatusCode::BAD_REQUEST, "relay_nodes is a list of at most 32 nodes, by their server ids");
+        Some(nodes) if nodes.len() > MAX_NODES || nodes.iter().any(|n| !crate::store::valid_id(&n.id) || n.flaps > MAX_FLAPS) => {
+            return error(StatusCode::BAD_REQUEST, "relay_nodes is a list of at most 32 nodes, by their server ids and flap counts");
         }
         nodes => nodes,
     };
@@ -350,6 +358,7 @@ async fn heartbeat(State(app): State<Arc<App>>, req: Request) -> Reply {
                     id: n.id,
                     up: n.up,
                     protocol: n.protocol,
+                    flaps: n.flaps,
                 })
                 .collect();
             if let Err(e) = app.store.mm_view(&id, &views, now) {
@@ -555,29 +564,40 @@ mod tests {
         app.store.set("eu1", &Setting::Role(Role::Mm)).unwrap();
         app.store.set("seoul", &Setting::Role(Role::Relay)).unwrap();
         assert_eq!(call(&app, "/v1/heartbeat", Some(&relay), &relay_beat("0.1.9", 0)).await.0, StatusCode::OK);
-        let view = |up: bool| json!({"version": "0.1.9", "relay_nodes": [{"id": "seoul", "up": up, "protocol": 1}]}).to_string();
+        let view = |up: bool, flaps: Option<u64>| {
+            let mut node = json!({"id": "seoul", "up": up, "protocol": 1});
+            if let Some(flaps) = flaps {
+                node["flaps"] = json!(flaps);
+            }
+            json!({"version": "0.1.9", "relay_nodes": [node]}).to_string()
+        };
         // From a member that isn't the matchmaking server: not kept.
-        assert_eq!(call(&app, "/v1/heartbeat", Some(&other), &view(false)).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&other), &view(false, Some(1))).await.0, StatusCode::OK);
         let seoul = |app: &Arc<App>| app.store.members().unwrap().into_iter().find(|m| m.id == "seoul").unwrap();
         assert_eq!(seoul(&app).link, None);
-        assert_eq!(call(&app, "/v1/heartbeat", Some(&mm), &view(true)).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&mm), &view(true, Some(38))).await.0, StatusCode::OK);
         let s = seoul(&app);
         assert_eq!((s.role, s.role_seen, s.protocol), (Role::Relay, Some(Role::Relay), Some(1)));
-        assert_eq!(s.link.map(|l| (l.up, l.protocol)), Some((true, Some(1))));
+        assert_eq!(s.link.map(|l| (l.up, l.protocol, l.flaps)), Some((true, Some(1), 38)));
+        // A matchmaking server from before flap counts says none; the count reads as zero.
+        app.last_beat.lock().unwrap().clear();
+        assert_eq!(call(&app, "/v1/heartbeat", Some(&mm), &view(true, None)).await.0, StatusCode::OK);
+        assert_eq!(seoul(&app).link.map(|l| l.flaps), Some(0));
         // The most nodes fit a body; more, or a bad id or role, are refused.
         app.last_beat.lock().unwrap().clear();
         let many: Vec<Value> = (0..MAX_NODES)
-            .map(|i| json!({"id": format!("relay-node-number-{i:02}"), "up": true, "protocol": 65_535}))
+            .map(|i| json!({"id": format!("{}{i:02}", "n".repeat(62)), "up": true, "protocol": 65_535, "flaps": MAX_FLAPS}))
             .collect();
-        let full = json!({"version": "0.1.9-dev", "auto_update": true, "players_online": 100_000, "relay_ports_in_use": 65_535,
+        let full = json!({"version": "v".repeat(32), "auto_update": true, "players_online": 100_000, "relay_ports_in_use": 65_535,
                           "role": "relay", "protocol": 65_535, "relay_nodes": many,
-                          "updater": {"state": "rolled-back", "version": "0.1.10", "at": 1_999_999_999}})
+                          "updater": {"state": "rolled-back", "version": "v".repeat(32), "at": 1_999_999_999}})
         .to_string();
         assert!(full.len() <= MAX_BODY, "{} bytes", full.len());
         assert_eq!(call(&app, "/v1/heartbeat", Some(&mm), &full).await.0, StatusCode::OK);
         for bad in [
             json!({"version": "0.1.9", "relay_nodes": (0..=MAX_NODES).map(|i| json!({"id": format!("n{i}"), "up": true})).collect::<Vec<_>>()}),
             json!({"version": "0.1.9", "relay_nodes": [{"id": "a b", "up": true}]}),
+            json!({"version": "0.1.9", "relay_nodes": [{"id": "seoul", "up": true, "flaps": MAX_FLAPS + 1}]}),
             json!({"version": "0.1.9", "role": "admin"}),
         ] {
             app.last_beat.lock().unwrap().clear();

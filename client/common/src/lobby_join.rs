@@ -37,6 +37,22 @@ pub fn trace_points(image: &[u8]) -> Result<(usize, usize), String> {
     Ok((setter, handler))
 }
 
+/// Whether the bytes at the setter and at the handler are this build's code, as `trace_points`
+/// finds it, and not a hook's jump over it. The caller reads at least as many bytes at each
+/// place as their patterns are long.
+///
+/// Used just before the reason trace's hooks are put in (again): the game loads the library
+/// again at the same address, and a second hook over the first would make a trampoline that
+/// jumps back into its own stub.
+#[must_use]
+pub fn trace_intact(setter: &[u8], handler: &[u8]) -> bool {
+    let matches = |image: &[u8], pattern: Pattern| {
+        let pattern = crate::quick_match::bytes(pattern);
+        image.len() >= pattern.len() && image.iter().zip(&pattern).all(|(b, p)| p.is_none_or(|p| *b == p))
+    };
+    matches(setter, SETTER) && matches(handler, HANDLER)
+}
+
 /// From the address the library keeps for its menus (`menus`) to their state.
 pub const STATE_OBJECT: usize = 0x1a0;
 /// In the state: the screen the menus are on, and the reason for the last change.
@@ -94,6 +110,20 @@ mod tests {
         let mut twice = image.clone();
         twice.extend(bytes(SETTER).iter().map(|b| b.unwrap_or(0)));
         assert!(trace_points(&twice).is_err(), "the setter found twice");
+    }
+
+    #[test]
+    fn the_trace_code_is_recognized_until_a_hook_is_over_it() {
+        let setter: Vec<u8> = bytes(SETTER).iter().map(|b| b.unwrap_or(0x22)).collect();
+        let handler: Vec<u8> = bytes(HANDLER).iter().map(|b| b.unwrap_or(0x33)).collect();
+        assert!(trace_intact(&setter, &handler));
+        let mut hooked = setter.clone();
+        hooked[..5].copy_from_slice(&[0xe9, 0x78, 0x56, 0x34, 0x12]);
+        assert!(!trace_intact(&hooked, &handler), "the setter's jump over it");
+        let mut hooked = handler.clone();
+        hooked[0] = 0xe9;
+        assert!(!trace_intact(&setter, &hooked), "the handler's jump over it");
+        assert!(!trace_intact(&setter[..10], &handler), "too few bytes to tell");
     }
 
     #[test]

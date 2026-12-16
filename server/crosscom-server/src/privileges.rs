@@ -56,6 +56,12 @@ const PRIVILEGES: &[(u32, &str)] = &[
     (0x0405, "Weapon MK14"),
     (0x0406, "Weapon MN913"),
     (0x0410, "Map MH01 Tramway"),
+    // The other two map unlocks (Guerrilla). Each has its own id and the 5xxx/2xxx promotion
+    // twins: the game skips a 5xxx id unless its condition holds, so its 2xxx twin is given too.
+    (0x041A, "Map unlock: Guerrilla (2)"),
+    (0x047E, "Map unlock: Guerrilla (3)"),
+    (6005, "Map unlock: Guerrilla (2)"),
+    (2130, "Map unlock: Guerrilla (3)"),
     (0x0422, "Tiger Stripe Camo"),
     (0x0453, "Winter Digital Camo"),
     (0x13BA, "Unlock an R6 weapon skin"),
@@ -186,6 +192,17 @@ mod tests {
         // Everyone gets the weapons no pack holds.
         for id in [6004, 5090, 2090, 5120, 2120, 2050, 2065] {
             assert!(has(&of(None), id), "{id}");
+        }
+    }
+
+    #[test]
+    fn the_other_guerrilla_maps_are_unlocked_everywhere() {
+        for packs in [None, Some(ARCTIC), Some(KHYBER), Some(ARCTIC | KHYBER)] {
+            let list = of(packs);
+            for id in [1050, 6005, 1150, 2130] {
+                assert!(has(&list, id), "{id} with packs {packs:?}");
+            }
+            assert!(list.len() < 199, "the profile keeps at most 199 ids");
         }
     }
 

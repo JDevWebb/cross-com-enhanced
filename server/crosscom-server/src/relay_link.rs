@@ -8,7 +8,7 @@
 //! - registers a node in the plan (`relay::plan`) on its `Hello`, when the address and ports it
 //!   says it has are those configured, and answers with a `Snapshot` of the node's table (with a
 //!   `Reset` first if the node still has a table from before this server restarted);
-//! - counts a node as up while it's heard (any datagram, its activity reports every 5 s), and
+//! - counts a node as up while it's heard (any datagram, its activity reports every 3 s), and
 //!   down after [`plan::HEALTHY_FOR`] of silence;
 //! - links with a node of another release as long as they share a link protocol (`link.rs`); a
 //!   node with none in common is refused and down at once (its players stay on this server's own
@@ -226,6 +226,8 @@ struct Peer {
     notice_at: Option<Instant>,
     /// Up, as last logged.
     up: bool,
+    /// How many times it's gone down since this server started.
+    flaps: u64,
     /// When it was last sent a `Reset` or a snapshot, and a snapshot.
     synced_at: Option<Instant>,
     snapshot_at: Option<Instant>,
@@ -283,6 +285,7 @@ impl Core {
                 refused: None,
                 notice_at: None,
                 up: false,
+                flaps: 0,
                 synced_at: None,
                 snapshot_at: None,
                 snapshot_id: 0,
@@ -409,6 +412,9 @@ impl Core {
             );
         }
         if peer.registered || peer.up {
+            if peer.up {
+                peer.flaps += 1;
+            }
             peer.registered = false;
             peer.up = false;
             self.plan.nodes().down(&peer.conf.id);
@@ -593,6 +599,7 @@ impl Core {
             let (needs_snapshot, pinned) = needs;
             if peer.up && !up {
                 peer.up = false;
+                peer.flaps += 1;
                 warn!(
                     self.logger,
                     "Relay node {} down: silent for {} s; {pinned} pinned player(s) can't be reached at their relay URL there until their games ask again, and new pairs go elsewhere",
@@ -650,6 +657,7 @@ impl Core {
                     id: peer.conf.id.clone(),
                     up,
                     protocol: if up { peer.link.agreed() } else { None },
+                    flaps: peer.flaps,
                 }
             })
             .collect()

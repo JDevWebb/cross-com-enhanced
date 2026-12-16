@@ -85,7 +85,7 @@ pub const ADOPT_WITHIN: Duration = Duration::from_secs(3);
 /// The most addresses remembered that way per port.
 const PENDING_PER_PORT: usize = 8;
 /// How often the node reports its activity (which also keeps the link open).
-const ACTIVITY_EVERY: Duration = Duration::from_secs(5);
+const ACTIVITY_EVERY: Duration = Duration::from_secs(3);
 /// How long MM may say nothing before the node says hello again, every [`ACTIVITY_EVERY`].
 const MM_QUIET: Duration = Duration::from_secs(15);
 /// Ports per `Activity` op, so each fits a datagram with the widest numbers.

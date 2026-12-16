@@ -206,6 +206,23 @@ if [ -n "$coordinator" ] && [ ! -s "$credentials" ] && [ -z "$token" ]; then
   say "warning: no --token-file, and the node hasn't joined $coordinator: it can't report in until it has a token"
 fi
 
+# --- A needrestart run mustn't restart the server: a restart drops every match and bypasses the
+# coordinator rollout's wait-until-empty guarantee. ---
+needrestart_conf=/etc/needrestart/conf.d/50-cross-com.conf
+if [ -d /etc/needrestart/conf.d ]; then
+  if [ ! -f "$needrestart_conf" ]; then
+    cat >"$needrestart_conf" <<'EOF'
+# Cross-Com: don't let an unattended OS library upgrade restart the server; a restart drops
+# matches and bypasses the coordinator's rollout. Take the update at the next planned restart.
+$nrconf{override_rc}{qr(^cross-com)} = 0;
+EOF
+    chmod 644 "$needrestart_conf"
+    say "wrote $needrestart_conf: needrestart won't restart cross-com"
+  elif ! grep -q 'override_rc.*cross-com' "$needrestart_conf"; then
+    say "warning: $needrestart_conf exists but doesn't keep needrestart off Cross-Com; not changed"
+  fi
+fi
+
 # --- The unit, and the root updater (which waits for /api/info at --info after an update). ---
 if [ "$systemd" -eq 1 ]; then
   command -v systemctl >/dev/null || die "no systemd here: --no-systemd, and start $program_dir/crosscom-server --config $config as crosscom yourself"

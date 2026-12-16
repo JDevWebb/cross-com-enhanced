@@ -51,6 +51,8 @@ use std::io::Cursor;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 
 use byteorder::LittleEndian;
 use byteorder::ReadBytesExt;
@@ -291,6 +293,30 @@ impl Store {
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How long a write may take before it's said: a slow end-of-match save is where a
+    /// scoreboard that hangs after a match would show itself (see `write_timed`).
+    const SLOW_WRITE: Duration = Duration::from_millis(500);
+
+    /// [`Self::write`], timed: a write that takes over [`Self::SLOW_WRITE`] is logged as a
+    /// warning, with what was written, to tell a slow database (or lock wait) from a game-side
+    /// scoreboard hang.
+    fn write_timed(&self, logger: &Logger, method: u32, pid: u32, value_type: u32, rows: &[Row]) -> Result<(), WriteError> {
+        let started = Instant::now();
+        let result = self.write(pid, value_type, rows);
+        let took = started.elapsed();
+        if took > Self::SLOW_WRITE {
+            let values: usize = rows.iter().map(|r| r.values.len()).sum();
+            warn!(
+                logger,
+                "PlayerStatistics.{method}: the write of {} rows ({values} values) took {} ms (over {} ms)",
+                rows.len(),
+                took.as_millis(),
+                Self::SLOW_WRITE.as_millis()
+            );
+        }
+        result
     }
 
     /// Writes a send's rows for `pid`, all or nothing. Refused if the player would keep more than
@@ -577,7 +603,7 @@ impl<CI> Protocol<CI> for PlayerStatistics {
                     );
                 }
             }
-            self.store.write(pid, method, &rows).map_err(|e| match e {
+            self.store.write_timed(logger, method, pid, method, &rows).map_err(|e| match e {
                 WriteError::TooMuch => Error::AccessDenied,
                 WriteError::Database(e) => {
                     slog::error!(logger, "PlayerStatistics.{method}: not kept, the database failed: {e}");

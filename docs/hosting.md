@@ -437,7 +437,12 @@ same report.
 **Where they're kept.** In `logs_dir` (`logs` beside the database: `/srv/crosscom/logs` in the
 Docker volume), a folder a day: `<YYYY-MM-DD>/<report id>-<account>.log`, with a `.json` beside it
 holding what the client said (account, client and launcher versions, DX11 or DX9, Windows
-version, the run's file name, the game's exit code: the launcher knows it on Windows), the client's address and when it came. `logs list` shows a crash's code in hex with what it means (`0xC0000005 (crash: access violation)`). A report ID
+version, the run's file name, the game's exit code: the launcher knows it on Windows, or why
+there isn't one (`X-Crosscom-Exit-Reason`: `no_launcher`, `relaunch_timeout`, `still_open`)),
+the client's address and when it came. `logs list` shows a crash's code in hex with what it
+means (`0xC0000005 (crash: access violation)`), and an unknown code as `- (still_open)` when
+the report says why. Older pending runs the launcher sends in a later batch are `no_launcher`:
+it didn't watch them. A report ID
 is the time it came (UTC) and six random hex digits: `20261115-123456-ab12cd`; the launcher shows
 the player the last one in its Settings, so they can tell you which is theirs. Logs older than
 `logs_keep_days` (30) are deleted as new ones come, and past `logs_max_mb` (2048) in all, the
@@ -451,10 +456,17 @@ docker compose -f docker/compose.yaml exec server /app/crosscom-server \
   --config /srv/crosscom/crosscom-server.toml logs list          # newest first
 docker compose -f docker/compose.yaml exec server /app/crosscom-server \
   --config /srv/crosscom/crosscom-server.toml logs show 20261115-123456-ab12cd
+docker compose -f docker/compose.yaml exec server /app/crosscom-server \
+  --config /srv/crosscom/crosscom-server.toml logs stats --days 30
 ```
 
-(Without Docker: `crosscom-server --config crosscom-server.toml logs list`.) The files are plain
-text in the volume too.
+(Without Docker: `crosscom-server --config crosscom-server.toml logs list`.) `logs show REPORT`
+prints the report's metadata first (account, client, launcher and exe versions, exit and its
+reason, address, run and size), then the log itself. The files are plain text in the volume too.
+`logs stats [--days N]` covers the last 30 UTC days by default and groups
+the reports by crash signature (exit code, top stack frame, last action, client version and
+exe), with counts per day and per version, the total without the signature's top outlier account,
+and the signatures that first appeared on the newest day.
 
 **Turning it off.** `accept_logs = false` (`CROSSCOM_ACCEPT_LOGS=false`) and the server refuses
 them all (`403`). Players turn sending off in the launcher's Settings ("Send game logs to the
@@ -603,12 +615,12 @@ region = "Singapore"                  # optional, for the log
 - **Firewall:** the link port takes UDP from the nodes' addresses only; nothing else is opened.
   A datagram from another address, or not sealed with that node's key, is dropped.
 - **The log** says when a node links, says hello (its release and ports) and is up, and when it
-  goes down (`Relay node ... down`: silent for 15 seconds; new pairs then go to another node, or
+  goes down (`Relay node ... down`: silent for 30 seconds; new pairs then go to another node, or
   to the server's own relay). A node whose address or ports aren't as configured is refused
   (`... not used`). Every ten minutes, a node that did something gets a line of counters: packets
   forwarded, pairs relayed, refusals, packets that came before their introduction.
 - **Restarts:** the server keeps `relay-link-mm.epoch` beside the database. After it restarts,
-  each node forgets its table at its next report (within 5 seconds), so matches relayed by a
+  each node forgets its table at its next report (within 3 seconds), so matches relayed by a
   node end with a restart of the matchmaking server, as they do through its own relay.
 - **Which node:** each node lists the players it's the home of, by country. A player who needs
   the relay is homed by the address the server sees it at, by the regional internet registries'
@@ -688,6 +700,11 @@ sudo deploy/linux/install-relay.sh --id relay-1 --public-ip 203.0.113.10 \
 - **Output:** it prints the `[[relay_nodes.nodes]]` entry for the matchmaking server's settings,
   with the key, and the coordinator commands that make the node a relay. Pass the key on over
   SSH only.
+- **OS library upgrades:** when `/etc/needrestart/conf.d` exists, it writes
+  `/etc/needrestart/conf.d/50-cross-com.conf` so `needrestart` doesn't restart `cross-com` (or
+  `cross-com-coordinator`) after an unattended library upgrade: a restart would drop every
+  match and bypass the coordinator rollout's wait. Those upgrades are taken at the next planned
+  restart; `needrestart -b` shows the restart list.
 - **Firewall:** players need UDP `--ports` (21032-21047 by default). With ufw active, it adds
   one rule and records it, and `--uninstall` removes it. Otherwise it changes no firewall and
   prints the command to run. A node needs no HTTPS name, web server or reverse proxy, and the
@@ -944,7 +961,11 @@ whether matchmaking may use it, and the one address it may report from are set b
 admin on the coordinator, never by the server. A server pinned to an address is refused from any
 other. A relay's ports in use count as players for updates: a relay node isn't told to update
 while matches go through it, however long the rollout has run (and it checks again itself before
-it asks its updater).
+it asks its updater). Today `enabled`, `region` and `ports` on the coordinator are inventory
+metadata it keeps and shows: changing them there does not rewrite the matchmaking server's
+`[relay_nodes]` configuration. That file's node list (address, ports and link key) is what the
+matchmaking server actually uses; keep the two in step by hand. `crosscom-coordinator status`
+says so too.
 
 In a network with relay nodes, the relay nodes get a new release first and the matchmaking server
 gets it last. The matchmaking server is told only when every relay node that reports in and takes
@@ -954,10 +975,11 @@ server always share a relay link protocol in this order, as long as no release s
 `docs/releasing.md`).
 
 Each heartbeat also says what the server thinks it is and the relay link protocol it speaks. A
-matchmaking server also says how it sees each relay node: up or down, and on which protocol.
-The coordinator only shows this; the admin's settings decide. `crosscom-coordinator status` lists
+matchmaking server also says how it sees each relay node: up or down, on which protocol, and how
+many times its link has gone down since the matchmaking server started (its flap count). The
+coordinator only shows this; the admin's settings decide. `crosscom-coordinator status` lists
 each member as up or down (silent for three minutes), with its role, region, release, players,
-relay ports in use and how matchmaking sees it.
+relay ports in use and how matchmaking sees it, including `flaps N` when the count is non-zero.
 
 The token only ever makes a new member: an id that has joined is taken again only with that
 server's own secret, however long it has been silent. A server that lost `coordinator-credentials`

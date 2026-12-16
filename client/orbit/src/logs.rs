@@ -53,6 +53,8 @@ pub(crate) fn start(dir: PathBuf, config: &Config) {
         launcher: None,
         os: system::os_version(),
         exit: None,
+        exit_reason: None,
+        exit_reason_default: None,
     };
     let spawned = std::thread::Builder::new().name("crosscom-logs".into()).spawn(move || {
         runs::prune(&dir);

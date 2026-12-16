@@ -7,15 +7,23 @@
 //! says which call of the library set it. Nothing else in the game is changed: the registers are
 //! put back as they were, and the call goes on to the function.
 //!
-//! Only on the known game build: both places must be found exactly once. The hooks are left
-//! alone when the library is unloaded (its code is gone with it), and made again for the next load.
+//! Only on the known game build: both places must be found exactly once. The game loads its
+//! library again at the same address again and again; each load gets fresh hooks, but a
+//! trampoline that has been published to a stub is never freed, and an image is only patched
+//! when it is still the code that was found (see [`Trace::install`]).
 
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 
+use crosscom_client_common::lobby_join::trace_intact;
+use crosscom_client_common::quick_match::MODULE;
 use log::warn;
 use retour::RawDetour;
+
+use crate::reason_trace_guard::jump_target;
+use crate::reason_trace_guard::Standing;
 
 /// The calls kept.
 const RING: usize = 64;
@@ -60,6 +68,52 @@ static CLOSE_ON: AtomicUsize = AtomicUsize::new(0);
 static CLOSE_SLOTS_ON: AtomicUsize = AtomicUsize::new(0);
 static LIST_RECV_ON: AtomicUsize = AtomicUsize::new(0);
 static DIAL_ON: AtomicUsize = AtomicUsize::new(0);
+
+/// Hooks whose trampoline has been published to a stub, kept for the rest of the run.
+///
+/// Dropping a `RawDetour` writes the original bytes back at its target and frees its
+/// trampoline. Once the library is unloaded that target may be unmapped, or mapped again as
+/// another image, and a thread that entered the stub just before the unload may still have to
+/// go through the trampoline. So a hook that has been given to a stub is never dropped: the
+/// hooks of an old load stay here when the library goes, and a half-made set stays here if it
+/// can't be finished.
+static RETIRED: Mutex<Vec<RawDetour>> = Mutex::new(Vec::new());
+
+/// Serialises installing and retiring hooks, so one install can't see another's half-done
+/// changes to the shared trampoline slots. The stubs take no lock themselves: what makes them
+/// safe is that a published trampoline is never freed and an image is never patched twice.
+static CHANGING: Mutex<()> = Mutex::new(());
+
+/// Lock [`CHANGING`], even if an earlier holder panicked.
+fn changing() -> std::sync::MutexGuard<'static, ()> {
+    CHANGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Keeps hooks that must not be dropped alive (see [`RETIRED`]).
+fn retire(hooks: Vec<RawDetour>) {
+    RETIRED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(hooks);
+}
+
+/// How many bytes at each hook site [`trace_intact`] is given: at least as many as its patterns.
+const SITE_BYTES: usize = 64;
+
+/// Whether the image at `base` is still the library whose code was found at `setter` and
+/// `handler`, and has that code there: not unloaded, not another image, and not still carrying
+/// a hook's jump. Reads fail rather than crash when the library is gone.
+fn traceable(base: usize, setter: usize, handler: usize) -> bool {
+    if crate::memory::module(MODULE) != Some(base) {
+        return false;
+    }
+    let (Some(setter_code), Some(handler_code)) = (crate::memory::read(base + setter, SITE_BYTES), crate::memory::read(base + handler, SITE_BYTES)) else {
+        return false;
+    };
+    trace_intact(&setter_code, &handler_code)
+}
+
+/// The five bytes of a detour's jump at `at`, if they can be read.
+fn patch_bytes(at: usize) -> Option<[u8; 5]> {
+    crate::memory::read(at, 5)?.try_into().ok()
+}
 
 /// A call, from a hook's stub. `frame` is what the stub saved (see `stub!`): flags, EDI, ESI, EBP,
 /// ESP, EBX, EDX, ECX, EAX, then the return address and the first argument on the stack.
@@ -126,6 +180,8 @@ pub(crate) fn install_exe(delta: usize) -> bool {
     static DONE: std::sync::Once = std::sync::Once::new();
     let mut ok = true;
     DONE.call_once(|| {
+        let _changing = changing();
+        let mut hooks = Vec::new();
         for (at, stub, on) in [
             (EXE_CLOSE, close_stub as usize, &CLOSE_ON),
             (EXE_CLOSE_SLOTS, close_slots_stub as usize, &CLOSE_SLOTS_ON),
@@ -143,14 +199,16 @@ pub(crate) fn install_exe(delta: usize) -> bool {
                 }
             };
             // Where it goes on to is set before it's switched on.
-            on.store(std::ptr::from_ref(hook.trampoline()) as usize, Ordering::Relaxed);
+            on.store(std::ptr::from_ref(hook.trampoline()) as usize, Ordering::Release);
             if let Err(e) = unsafe { hook.enable() } {
                 warn!("The game's peer-address and connection-close code isn't traced: {e}");
                 ok = false;
             }
-            // For good: the exe stays loaded.
-            std::mem::forget(hook);
+            // For good: the exe stays loaded, and a failed hook's slot still points at its
+            // trampoline, so it is kept too.
+            hooks.push(hook);
         }
+        retire(hooks);
     });
     ok
 }
@@ -172,45 +230,105 @@ fn bytes_at(at: usize) -> String {
     }
 }
 
+/// What came of trying to hook one load of the library.
+pub(crate) enum Attempt {
+    /// The hooks are in.
+    Hooks(Trace),
+    /// The image was not the one scanned when it was time to patch, so nothing was patched:
+    /// look at the library again (it may have been unloaded and loaded again just then).
+    Changed,
+    /// A hook couldn't be made or enabled: this load is left untraced.
+    Failed,
+}
+
 /// The hooks of one load of the library.
 pub(crate) struct Trace {
     base: usize,
-    /// The setter's offset: where the hook's jump is.
+    /// The setter's and handler's offsets: where the hooks' jumps are.
     setter: usize,
+    handler: usize,
     /// Calls already told of.
     told: usize,
     /// Calls before these hooks were made.
     first: usize,
     hooks: Vec<RawDetour>,
+    /// The bytes each detour wrote at its hook's start: a later look compares these to tell
+    /// this load (still hooked) from the library loaded again at the same place.
+    setter_patch: [u8; 5],
+    handler_patch: [u8; 5],
 }
 
 impl Trace {
     /// Hooks the setter and the handler at `setter` and `handler`, offsets from `base`.
-    pub(crate) fn install(base: usize, setter: usize, handler: usize) -> Option<Self> {
-        let mut hooks = Vec::new();
-        for (at, stub, on) in [(setter, setter_stub as usize, &SETTER_ON), (handler, handler_stub as usize, &HANDLER_ON)] {
+    ///
+    /// The library is loaded again at the same place all the time, so this is careful to patch
+    /// an image exactly once: the image is checked to be the same module with the code found
+    /// there (not gone, not another image, not a hook already), both detours are made before
+    /// either is switched on, and once a trampoline has been published to a stub it is never
+    /// freed ([`RETIRED`]). A hook that fails to enable (or a set that can't be finished) is
+    /// retired rather than dropped, so a thread in its stub never jumps through a stale slot
+    /// into freed memory.
+    pub(crate) fn install(base: usize, setter: usize, handler: usize) -> Attempt {
+        let _changing = changing();
+        // `trace_points` found the two places a moment ago, but the game may have unloaded the
+        // library since (and loaded it again at the same place). Patching on top of a hook
+        // already there would build a trampoline out of our own jump, which would call the stub
+        // for ever. `read` fails instead of crashing when the image is gone.
+        if !traceable(base, setter, handler) {
+            return Attempt::Changed;
+        }
+        // Both detours first: a failure here has published nothing and left nothing patched,
+        // so the disabled hooks made so far are safe to drop (their `Drop` only disables them,
+        // which does nothing when they were never enabled).
+        let mut hooks = Vec::with_capacity(2);
+        for (at, stub) in [(setter, setter_stub as usize), (handler, handler_stub as usize)] {
             // SAFETY: the code at `base + at` is where the patterns found a function's start.
             let hook = unsafe { RawDetour::new((base + at) as *const (), stub as *const ()) };
-            let hook = match hook {
-                Ok(hook) => hook,
+            match hook {
+                Ok(hook) => hooks.push(hook),
                 Err(e) => {
                     warn!("The game's reasons for leaving a lobby aren't traced to their code: {e}");
-                    return None;
+                    return Attempt::Failed;
                 }
-            };
-            on.store(std::ptr::from_ref(hook.trampoline()) as usize, Ordering::Relaxed);
-            if let Err(e) = unsafe { hook.enable() } {
-                warn!("The game's reasons for leaving a lobby aren't traced to their code: {e}");
-                return None;
             }
-            hooks.push(hook);
         }
-        Some(Self {
+        // The detours copied the prologues into their trampolines: check that the image is
+        // still the one they came from before anything is published or patched.
+        if !traceable(base, setter, handler) {
+            return Attempt::Changed;
+        }
+        // Publish both trampolines before either hook can be reached. From here on they must
+        // stay alive whatever happens (the stubs read these slots), so the hooks are retired
+        // rather than dropped if an `enable` fails.
+        SETTER_ON.store(std::ptr::from_ref(hooks[0].trampoline()) as usize, Ordering::Release);
+        HANDLER_ON.store(std::ptr::from_ref(hooks[1].trampoline()) as usize, Ordering::Release);
+        for i in 0..hooks.len() {
+            if let Err(e) = unsafe { hooks[i].enable() } {
+                warn!("The game's reasons for leaving a lobby aren't traced to their code: {e}");
+                retire(hooks);
+                return Attempt::Failed;
+            }
+        }
+        // The jumps actually written, for [`Trace::standing`] to compare against later.
+        let (Some(setter_patch), Some(handler_patch)) = (patch_bytes(base + setter), patch_bytes(base + handler)) else {
+            warn!("The game's reasons for leaving a lobby aren't traced to their code: its code could not be read back");
+            retire(hooks);
+            return Attempt::Changed;
+        };
+        if jump_target(base + setter, &setter_patch) != Some(setter_stub as usize) || jump_target(base + handler, &handler_patch) != Some(handler_stub as usize) {
+            warn!("The game's reasons for leaving a lobby aren't traced to their code: its code changed while it was hooked");
+            retire(hooks);
+            return Attempt::Changed;
+        }
+        Attempt::Hooks(Self {
             base,
             setter,
+            handler,
             told: CALLS.load(Ordering::Relaxed),
             first: CALLS.load(Ordering::Relaxed),
             hooks,
+            setter_patch,
+            handler_patch,
         })
     }
 
@@ -258,11 +376,17 @@ impl Trace {
         format!(" [{count} call(s) of the library's reason code since the last: {}]", out.join("; "))
     }
 
-    /// Whether the library at this base still has the hook at its setter: false when it was
-    /// unloaded and loaded again at the same place (a fresh image, with no hooks), which a poll for
-    /// its being gone can miss.
-    pub(crate) fn hooked(&self) -> bool {
-        crate::memory::read(self.base + self.setter, 1).is_some_and(|b| b[0] == 0xe9)
+    /// What a look at the two hooks' bytes says now: [`Standing::Hooked`] while both still
+    /// carry the jump the detours wrote, [`Standing::Reloaded`] when the library has its own
+    /// code back (unloaded and loaded again at the same place, which a poll for its being gone
+    /// can miss), and [`Standing::Unknown`] when the bytes can't be read just now.
+    ///
+    /// An unreadable site is deliberately not "reloaded": installing over a hook that is
+    /// still there would build a trampoline out of that hook's jump and loop.
+    pub(crate) fn standing(&self) -> Standing {
+        let setter = crate::memory::read(self.base + self.setter, self.setter_patch.len());
+        let handler = crate::memory::read(self.base + self.handler, self.handler_patch.len());
+        crate::reason_trace_guard::standing(setter.as_deref(), &self.setter_patch, handler.as_deref(), &self.handler_patch)
     }
 
     /// Whether there are calls not yet told of.
@@ -275,8 +399,12 @@ impl Trace {
         CALLS.load(Ordering::Relaxed) - self.first
     }
 
-    /// The library is gone: its code with it, so the hooks are left as they are.
+    /// The library is gone: its code with it. Neither hook can be disabled now (that would
+    /// write its original bytes over whatever is at its target by now) nor dropped (that would
+    /// do the same and free a trampoline that a stub in flight may still go through), so they
+    /// are retired for the rest of the run. The next load gets hooks of its own.
     pub(crate) fn forget(self) {
-        std::mem::forget(self.hooks);
+        let _changing = changing();
+        retire(self.hooks);
     }
 }

@@ -56,6 +56,7 @@ pub struct NodeView {
     pub id: String,
     pub up: bool,
     pub protocol: Option<u16>,
+    pub flaps: u64,
 }
 
 /// What the admin sets for a member (never the member itself).
@@ -237,8 +238,8 @@ impl Store {
             }
             kept += db
                 .execute(
-                    "UPDATE servers SET link_up = ?2, link_protocol = ?3, link_at = ?4 WHERE id = ?1 AND role = 'relay'",
-                    params![node.id, node.up, node.protocol, now],
+                    "UPDATE servers SET link_up = ?2, link_protocol = ?3, link_flaps = ?4, link_at = ?5 WHERE id = ?1 AND role = 'relay'",
+                    params![node.id, node.up, node.protocol, node.flaps, now],
                 )
                 .map_err(|e| e.to_string())?;
         }
@@ -252,7 +253,7 @@ impl Store {
         let mut stmt = db
             .prepare(
                 "SELECT id, version, auto_update, players, last_seen, updater_state, updater_version, updater_at, cleared_at,
-                        relay_ports, role, region, pinned_ip, ports, enabled, role_seen, protocol, link_up, link_protocol, link_at
+                        relay_ports, role, region, pinned_ip, ports, enabled, role_seen, protocol, link_up, link_protocol, link_at, link_flaps
                  FROM servers ORDER BY id",
             )
             .map_err(|e| e.to_string())?;
@@ -281,7 +282,12 @@ impl Store {
                     role_seen: r.get::<_, Option<String>>(15)?.as_deref().and_then(Role::parse),
                     protocol: r.get(16)?,
                     link: match (r.get::<_, Option<bool>>(17)?, r.get::<_, Option<i64>>(19)?) {
-                        (Some(up), Some(at)) => Some(LinkSeen { up, protocol: r.get(18)?, at }),
+                        (Some(up), Some(at)) => Some(LinkSeen {
+                            up,
+                            protocol: r.get(18)?,
+                            flaps: r.get(20)?,
+                            at,
+                        }),
                         _ => None,
                     },
                 })
@@ -382,8 +388,8 @@ impl Store {
 
 /// Columns added to `servers` since the first release, for files made before them: what the admin
 /// sets for a member, its relay ports in use, what it says it is and speaks, and how the
-/// matchmaking server sees it.
-const ADDED: [(&str, &str); 11] = [
+/// matchmaking server sees it, and how often its link has gone down.
+const ADDED: [(&str, &str); 12] = [
     ("role", "TEXT NOT NULL DEFAULT 'none'"),
     ("region", "TEXT"),
     ("pinned_ip", "TEXT"),
@@ -395,6 +401,7 @@ const ADDED: [(&str, &str); 11] = [
     ("link_up", "INTEGER"),
     ("link_protocol", "INTEGER"),
     ("link_at", "INTEGER"),
+    ("link_flaps", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn add_columns(conn: &Connection) -> Result<(), String> {
@@ -496,13 +503,14 @@ mod tests {
             5,
         )
         .unwrap();
-        let view = |id: &str, up| NodeView {
+        let view = |id: &str, up, flaps| NodeView {
             id: id.into(),
             up,
             protocol: up.then_some(2),
+            flaps,
         };
         assert_eq!(
-            s.mm_view("eu1", &[view("seoul", true), view("other", true), view("eu1", true), view("ghost", true)], 7)
+            s.mm_view("eu1", &[view("seoul", true, 38), view("other", true, 0), view("eu1", true, 0), view("ghost", true, 0)], 7)
                 .unwrap(),
             1,
             "relays only"
@@ -516,14 +524,20 @@ mod tests {
             Some(LinkSeen {
                 up: true,
                 protocol: Some(2),
+                flaps: 38,
                 at: 7
             })
         );
         assert_eq!((get("other").link, get("eu1").link), (None, None));
-        s.mm_view("eu1", &[view("seoul", false)], 9).unwrap();
+        s.mm_view("eu1", &[view("seoul", false, 39)], 9).unwrap();
         assert_eq!(
             s.members().unwrap().iter().find(|m| m.id == "seoul").unwrap().link,
-            Some(LinkSeen { up: false, protocol: None, at: 9 })
+            Some(LinkSeen {
+                up: false,
+                protocol: None,
+                flaps: 39,
+                at: 9
+            })
         );
     }
 

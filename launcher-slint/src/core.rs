@@ -397,8 +397,9 @@ impl Launcher {
     }
 
     /// Sends the game's pending logs (after moving the last run's aside, when no game has it
-    /// open), unless they're being sent already; what came of it.
-    pub fn send_logs(&self, exit: Option<i32>) -> String {
+    /// open), unless they're being sent already; `exit` is how the run that just ended exited,
+    /// when the launcher watched it. What came of it.
+    pub fn send_logs(&self, exit: Option<logs::Exit>) -> String {
         let Some(dir) = self.game_dir() else {
             return "No game set up.".into();
         };
@@ -406,7 +407,11 @@ impl Launcher {
             return "Logs are being sent.".into();
         }
         let ended = logs::finish_run(&dir);
-        let outcome = logs::send(&dir, RELEASE, ended.zip(exit));
+        let outcome = logs::send(
+            &dir,
+            RELEASE,
+            ended.map(|run| (run, exit.unwrap_or_else(|| logs::Exit::unknown(logs::ExitReason::NoLauncher)))),
+        );
         let said = logs::said(&outcome);
         if let Some(latest) = outcome.sent.first() {
             let mut prefs = self.prefs();

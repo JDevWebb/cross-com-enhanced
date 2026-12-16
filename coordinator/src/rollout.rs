@@ -180,6 +180,8 @@ pub struct LinkSeen {
     pub up: bool,
     /// The link protocol they agreed on, when linked.
     pub protocol: Option<u16>,
+    /// How many times the link has gone down since the matchmaking server started.
+    pub flaps: u64,
     /// When the matchmaking server said so (Unix seconds, the coordinator's clock).
     pub at: i64,
 }

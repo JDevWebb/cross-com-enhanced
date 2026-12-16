@@ -71,8 +71,9 @@ use crate::link::SnapOwner;
 use crate::link::SnapPeer;
 use crate::sessions::Sessions;
 
-/// How long after its last report a node counts as up.
-pub const HEALTHY_FOR: Duration = Duration::from_secs(15);
+/// How long after its last report a node counts as up: tolerance for several dropped reports on
+/// a long or lossy link.
+pub const HEALTHY_FOR: Duration = Duration::from_secs(30);
 /// How often a node reports its ports' activity.
 pub const REPORT_EVERY: Duration = Duration::from_secs(5);
 /// How long a remote port's player must have been quiet, by the node's last report, before the
@@ -1209,6 +1210,7 @@ mod tests {
         assert!(nodes.is_up("seoul", now) && nodes.any_up(now));
         assert!(nodes.is_up("seoul", now + HEALTHY_FOR - Duration::from_millis(1)));
         assert!(!nodes.any_up(now + HEALTHY_FOR), "silent too long");
+        assert!(HEALTHY_FOR >= Duration::from_secs(25), "at least 25 s of silence is tolerated");
     }
 
     #[test]

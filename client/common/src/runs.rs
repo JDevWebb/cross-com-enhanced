@@ -833,6 +833,12 @@ pub struct Meta {
     pub os: Option<String>,
     /// The game's exit code, for the run it belongs to (by file name).
     pub exit: Option<(String, i32)>,
+    /// Why the game's exit code isn't known, for the run it belongs to (by file name): when
+    /// `exit` is absent. Absent for older senders and known codes.
+    pub exit_reason: Option<(String, String)>,
+    /// Why a run's exit code isn't known when `exit_reason` doesn't name it: the launcher's
+    /// older pending runs, which it didn't watch. Not sent with an exit code.
+    pub exit_reason_default: Option<&'static str>,
 }
 
 /// The headers sent with `upload`.
@@ -852,6 +858,10 @@ pub fn headers(upload: &Upload, meta: &Meta) -> Vec<(&'static str, String)> {
     add("X-Crosscom-Run", Some(&upload.run));
     let exit = meta.exit.as_ref().filter(|(run, _)| *run == upload.run).map(|(_, code)| code.to_string());
     add("X-Crosscom-Exit", exit.as_deref());
+    let exit_reason = meta.exit_reason.as_ref().filter(|(run, _)| *run == upload.run).map(|(_, reason)| reason.as_str());
+    let has_code = meta.exit.as_ref().is_some_and(|(run, _)| *run == upload.run);
+    let exit_reason = exit_reason.or_else(|| (!has_code).then_some(meta.exit_reason_default).flatten());
+    add("X-Crosscom-Exit-Reason", exit_reason);
     headers
 }
 
@@ -1307,6 +1317,8 @@ mod tests {
             launcher: Some("0.3.0".into()),
             os: Some("Windows 11 Pro\r\nX-Evil: 1".into()),
             exit: Some((runs(&game)[0].name.clone(), -1_073_741_819)),
+            exit_reason: None,
+            exit_reason_default: None,
         };
         let mut seen = Vec::new();
         let (sent, refused) = send_pending(&game, "https://play.example.org/", &private(), &meta, |body, headers| {
@@ -1338,6 +1350,71 @@ mod tests {
         });
         assert_eq!((sent.len(), refused), (0, Some(Refused::NotSignedIn)));
         assert_eq!(pending_for(&game, "play.example.org", "Kozak").len(), 1);
+    }
+
+    #[test]
+    fn exit_reason_follows_its_run() {
+        let upload = Upload {
+            run: "crosscom-20261115-120000.log".into(),
+            body: String::new(),
+            exe: None,
+            client: None,
+        };
+        let meta = |run: &str, reason: Option<&str>| Meta {
+            account: "Kozak".into(),
+            client: "0.3.0".into(),
+            launcher: Some("0.3.0".into()),
+            os: None,
+            exit: None,
+            exit_reason: reason.map(|reason| (run.to_owned(), reason.to_owned())),
+            exit_reason_default: None,
+        };
+        let header = |meta: &Meta, name: &str| headers(&upload, meta).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+        let own = "crosscom-20261115-120000.log";
+        assert_eq!(header(&meta(own, Some("still_open")), "X-Crosscom-Exit-Reason").as_deref(), Some("still_open"));
+        assert_eq!(header(&meta(own, Some("still_open")), "X-Crosscom-Exit"), None, "no code is invented");
+        assert_eq!(
+            header(&meta("crosscom-20261115-130000.log", Some("still_open")), "X-Crosscom-Exit-Reason"),
+            None,
+            "only for its own run"
+        );
+        assert_eq!(header(&meta(own, Some(" still\r\nopen\u{1b} ")), "X-Crosscom-Exit-Reason").as_deref(), Some("stillopen"));
+        assert_eq!(header(&meta(own, None), "X-Crosscom-Exit-Reason"), None);
+    }
+
+    #[test]
+    fn the_senders_default_reason_explains_older_pending_runs() {
+        let own = "crosscom-20261115-120000.log";
+        let older = "crosscom-20261115-110000.log";
+        let upload = |run: &str| Upload {
+            run: run.into(),
+            body: String::new(),
+            exe: None,
+            client: None,
+        };
+        let meta = |run: &str, code: Option<i32>, reason: Option<&str>, default: Option<&'static str>| Meta {
+            account: "Kozak".into(),
+            client: "0.3.0".into(),
+            launcher: Some("0.3.0".into()),
+            os: None,
+            exit: code.map(|code| (run.to_owned(), code)),
+            exit_reason: reason.map(|reason| (run.to_owned(), reason.to_owned())),
+            exit_reason_default: default,
+        };
+        let header = |meta: &Meta, upload: &Upload, name: &str| headers(upload, meta).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+        // A reason for this run wins, and an older run in the same batch gets the sender's default.
+        let m = meta(own, None, Some("still_open"), Some("no_launcher"));
+        assert_eq!(header(&m, &upload(own), "X-Crosscom-Exit-Reason").as_deref(), Some("still_open"));
+        assert_eq!(header(&m, &upload(older), "X-Crosscom-Exit-Reason").as_deref(), Some("no_launcher"));
+        // A known code is never given a reason; older runs still get the default.
+        let m = meta(own, Some(0), None, Some("no_launcher"));
+        assert_eq!(header(&m, &upload(own), "X-Crosscom-Exit").as_deref(), Some("0"));
+        assert_eq!(header(&m, &upload(own), "X-Crosscom-Exit-Reason"), None);
+        assert_eq!(header(&m, &upload(older), "X-Crosscom-Exit-Reason").as_deref(), Some("no_launcher"));
+        // No default: as before.
+        let m = meta(own, None, None, None);
+        assert_eq!(header(&m, &upload(own), "X-Crosscom-Exit-Reason"), None);
+        assert_eq!(header(&m, &upload(older), "X-Crosscom-Exit-Reason"), None);
     }
 
     #[test]

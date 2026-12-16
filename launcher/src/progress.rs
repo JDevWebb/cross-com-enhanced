@@ -544,7 +544,7 @@ pub fn from_backup(text: &str) -> Result<Vec<Row>, String> {
 }
 
 /// Whether `name` is the exe the game runs as.
-fn is_game_exe(name: &str) -> bool {
+pub(crate) fn is_game_exe(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name == crate::game::EXE_DX11.to_ascii_lowercase() || name == crate::game::EXE_DX9.to_ascii_lowercase()
 }

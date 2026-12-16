@@ -766,7 +766,12 @@ impl Sessions {
 
     /// Whether `a` and `b` have both joined some session other than `except` (their party).
     fn in_a_session_together(&self, a: u32, b: u32, except: Key) -> bool {
-        self.lock().sessions.iter().any(|(k, s)| *k != except && s.joined(a) && s.joined(b))
+        Self::in_a_session_together_in(&self.lock(), a, b, except)
+    }
+
+    /// [`Self::in_a_session_together`], with the sessions already locked (for [`Self::add`]).
+    fn in_a_session_together_in(inner: &Inner, a: u32, b: u32, except: Key) -> bool {
+        inner.sessions.iter().any(|(k, s)| *k != except && s.joined(a) && s.joined(b))
     }
 
     /// Notes that a search offered the session to `pid`. A fresh offer lifts the host having
@@ -808,6 +813,16 @@ impl Sessions {
     /// takes the kind of slot named now.
     pub fn add(&self, key: Key, public: &[u32], private: &[u32]) -> Result<(), Error> {
         let mut inner = self.lock();
+        let host = inner.sessions.get(&key).ok_or(Error::NotFound)?.host;
+        // A party following its host: the game passes the match's key to the party's members
+        // itself, so they come with no search or invitation of their own. Looked up before the
+        // session is borrowed mutably (and the lock is taken once).
+        let with_their_party: Vec<u32> = public
+            .iter()
+            .chain(private)
+            .copied()
+            .filter(|&pid| Self::in_a_session_together_in(&inner, pid, host, key))
+            .collect();
         let session = inner.sessions.get_mut(&key).ok_or(Error::NotFound)?;
         for (&pid, is_private) in public.iter().map(|p| (p, false)).chain(private.iter().map(|p| (p, true))) {
             if !session.participants.contains(&pid) {
@@ -821,8 +836,13 @@ impl Sessions {
             if is_private {
                 session.private.push(pid);
             }
-            if session.wanting.contains(&pid) || session.accepted.contains(&pid) {
+            // The host adding someone a search offered (the searcher reached the host directly,
+            // so `choose` never ran) or a member of its own party is that player joining: without
+            // this they stayed only `added`, and their NAT probes were refused.
+            let joins = session.wanting.contains(&pid) || session.accepted.contains(&pid) || session.offered.contains(&pid) || with_their_party.contains(&pid);
+            if joins {
                 session.wanting.retain(|&p| p != pid);
+                session.offered.retain(|&p| p != pid);
                 session.invited.retain(|i| i.pid != pid);
                 session.accepted.retain(|&p| p != pid);
                 if !session.joined.contains(&pid) {
@@ -983,12 +1003,15 @@ impl Sessions {
             // and only while a search could still offer it.
             let reaches = |w: u32, m: u32| s.wanting.contains(&w) && s.joined(m) && !s.private.contains(&m) && s.matches(&[]);
             let invited = s.invited.iter().any(|i| i.pid == a && i.at.elapsed() < INVITED_FOR) && s.joined(b);
+            // Accepted, but not yet added: the invitation has gone from `invited`, and the game
+            // can probe the session's members while it waits for the host's AddParticipants.
+            let accepted = s.accepted.contains(&a) && s.joined(b);
             // Two players who chose the same open session reach each other: the host adds them a
             // moment apart, and a game that asks to probe the other before that is refused for
             // good (it fails the dial at match load at once, without asking again). Either could
             // join it, which would give the same reach.
             let both_chose = s.wanting.contains(&a) && s.wanting.contains(&b) && s.matches(&[]);
-            reaches(a, b) || reaches(b, a) || invited || both_chose
+            reaches(a, b) || reaches(b, a) || invited || accepted || both_chose
         })
     }
 
@@ -1622,11 +1645,11 @@ mod tests {
         // Added without asking: nothing.
         sessions.add(key, &[11], &[]).unwrap();
         assert!(!sessions.share(10, 11));
-        // Offered both by a search: still nothing, and neither host may add them in.
+        // Offered both by a search: the offer alone reaches nothing (the host adding them is
+        // what makes them a member: see the test below).
         sessions.offer(key, 12);
         sessions.offer(other, 12);
-        sessions.add(other, &[12], &[]).unwrap();
-        assert!(!sessions.share(20, 12));
+        assert!(!sessions.share(20, 12) && !sessions.share(10, 12));
         // Choosing one (asking to reach its host) lets it reach that session's members only.
         sessions.choose(12, 10);
         assert!(sessions.share(10, 12));
@@ -1642,6 +1665,46 @@ mod tests {
         sessions.add(key, &[13], &[]).unwrap();
         sessions.remove(key, &[10]).unwrap();
         assert!(sessions.share(12, 13));
+    }
+
+    #[test]
+    fn a_host_adding_an_offered_searcher_that_never_chose_joins_it() {
+        let sessions = Sessions::default();
+        let key = sessions.create(10, 1, &[(3, 12)]).unwrap();
+        sessions.join(12, key).unwrap();
+        sessions.offer(key, 11);
+        assert!(!sessions.share(11, 12), "an offer alone reaches nothing");
+        // The searcher reached its host directly and was added: no choose() ran.
+        sessions.add(key, &[11], &[]).unwrap();
+        assert!(sessions.get(key).unwrap().joined(11), "the host added it, so it joined");
+        assert!(sessions.share(11, 12), "it and a member can now NAT-probe each other");
+    }
+
+    #[test]
+    fn a_party_brought_member_added_to_a_match_joins_it() {
+        let sessions = Sessions::default();
+        let party = sessions.create(10, 1, &[(7, 1), (3, 0)]).unwrap();
+        sessions.invite(party, 10, 11);
+        sessions.answer(party, 11, true);
+        sessions.add(party, &[11], &[]).unwrap();
+        assert!(sessions.get(party).unwrap().joined(11));
+        let key = sessions.create(10, 1, &[(3, 12)]).unwrap();
+        sessions.join(12, key).unwrap();
+        sessions.add(key, &[11], &[]).unwrap();
+        assert!(sessions.get(key).unwrap().joined(11), "a party member its host added to the match is joined");
+        assert!(sessions.share(11, 12), "it and the match's other member can probe each other");
+    }
+
+    #[test]
+    fn an_accepted_invitee_reaches_the_members_before_it_is_added() {
+        let sessions = Sessions::default();
+        let key = sessions.create(10, 1, &[(7, 1), (3, 0)]).unwrap();
+        sessions.invite(key, 10, 11);
+        sessions.answer(key, 11, true);
+        assert!(sessions.share(11, 10), "accepting keeps the reach the invitation gave");
+        assert!(!sessions.get(key).unwrap().joined(11), "not a member until it's added");
+        sessions.add(key, &[11], &[]).unwrap();
+        assert!(sessions.get(key).unwrap().joined(11));
     }
 
     #[test]

@@ -51,6 +51,21 @@ pub fn one_adapters(address: &[u8], port: u16) -> bool {
 /// game on this PC. Not 2347, which the game's connection to the server asks for.
 pub const FALLBACK_PORTS: std::ops::RangeInclusive<u16> = 2348..=2355;
 
+/// `WSAEADDRINUSE`: the port is held by another socket.
+const IN_USE: u32 = 10048;
+
+/// Whether a failure to open the peer socket on every adapter (`0.0.0.0`) is because its port is
+/// held, so the next try is directly another port.
+///
+/// When the wildcard port is held, binding the one adapter the game asked for beside the holder
+/// succeeds on Windows (without `SO_EXCLUSIVEADDRUSE`) and takes the packets meant for the
+/// wildcard socket: the second game would hijack the first's peer traffic. So an address in use
+/// goes straight to [`FALLBACK_PORTS`], and the game's asked address is only a last resort.
+#[must_use]
+pub fn held_port_goes_to_another_port(error: u32) -> bool {
+    error == IN_USE
+}
+
 /// `address` (a `SOCKADDR_IN`) for `port`.
 #[must_use]
 pub fn with_port(address: &[u8; 16], port: u16) -> [u8; 16] {
@@ -185,9 +200,6 @@ mod hook {
         unsafe { GetModuleHandleA(c"ws2_32.dll".as_ptr().cast()) }
     }
 
-    /// `WSAEADDRINUSE`: the port is held by another socket.
-    const IN_USE: u32 = 10048;
-
     /// The game's `bind`: its socket for other players (UDP, the game's peer-to-peer port) asked
     /// for on one of this PC's addresses is opened on all of them (unless `peer_address` is set),
     /// and on another port if the game's is in use. Any other bind goes as asked.
@@ -206,18 +218,32 @@ mod hook {
         let widen = CHOSEN.get().copied().flatten().is_none();
         let mut result;
         if widen {
+            // The address the game asked for is one adapter's: ask for every adapter instead.
             address[4..8].fill(0);
             result = unsafe { Bind.call(socket, address.as_ptr(), SOCKADDR_IN as i32) };
-            if result != 0 {
-                // As the game asked, if every adapter isn't to be had.
-                let error = unsafe { GetLastError() };
-                warn!("The game's socket for other players couldn't be opened on every adapter (error {error}): on {ip} alone, as the game asked");
-                result = unsafe { Bind.call(socket, name, len) };
-            } else if !BOUND_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let error = unsafe { GetLastError() };
-                info!("The game's socket for other players: opened on every adapter (the game asked for {ip} alone), so players on this PC's network, a VPN and the internet all reach it");
-                unsafe { SetLastError(error) };
+            if result == 0 {
+                if !BOUND_SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let error = unsafe { GetLastError() };
+                    info!("The game's socket for other players: opened on every adapter (the game asked for {ip} alone), so players on this PC's network, a VPN and the internet all reach it");
+                    unsafe { SetLastError(error) };
+                }
+                return result;
             }
+            let error = unsafe { GetLastError() };
+            if super::held_port_goes_to_another_port(error) {
+                // The port is held, likely by another game on this PC. Don't bind the one adapter
+                // the game asked for: on Windows that succeeds beside the wildcard socket and
+                // takes the unicast packets meant for it. Another port of the range first, the
+                // game's own address only if every one is taken.
+                if let Some(done) = another_port(socket, &address, ip) {
+                    return done;
+                }
+                unsafe { SetLastError(error) };
+                return unsafe { Bind.call(socket, name, len) };
+            }
+            // As the game asked, if every adapter isn't to be had for another reason.
+            warn!("The game's socket for other players couldn't be opened on every adapter (error {error}): on {ip} alone, as the game asked");
+            result = unsafe { Bind.call(socket, name, len) };
         } else {
             result = unsafe { Bind.call(socket, name, len) };
         }
@@ -225,19 +251,13 @@ mod hook {
             return result;
         }
         let error = unsafe { GetLastError() };
-        if error != IN_USE {
+        if error != super::IN_USE {
             return result;
         }
         // The game's port is held: by another game on this PC, most likely. The game ignores a
         // socket that wasn't opened, so a second game would play with no peer socket at all, and
         // a player joining it would reach the first.
-        let mut asked = address;
-        if widen {
-            asked[4..8].fill(0);
-        } else {
-            asked[4..8].copy_from_slice(&ip.octets());
-        }
-        match another_port(socket, &asked, ip) {
+        match another_port(socket, &address, ip) {
             Some(done) => done,
             None => {
                 unsafe { SetLastError(error) };
@@ -387,6 +407,16 @@ mod tests {
         let mut v6 = sockaddr([192, 168, 1, 207], 2346);
         v6[0] = 23;
         assert!(!one_adapters(&v6, 2346), "not IPv4");
+    }
+
+    #[test]
+    fn a_wildcard_bind_whose_port_is_held_goes_straight_to_another_port() {
+        // Windows would let the specific-address fallback succeed beside the wildcard socket and
+        // steal its traffic; only an error other than the port being held falls back to it.
+        assert!(held_port_goes_to_another_port(10048), "WSAEADDRINUSE");
+        assert!(!held_port_goes_to_another_port(10049), "WSAEADDRNOTAVAIL");
+        assert!(!held_port_goes_to_another_port(10022), "WSAEINVAL");
+        assert!(!held_port_goes_to_another_port(0));
     }
 
     #[test]

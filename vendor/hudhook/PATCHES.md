@@ -25,6 +25,15 @@ copy):
   logged when it isn't the first.
 - `ImguiDx11Hooks::new` hooks the `Present` that `check()` found, instead of making the dummy
   device a second time and panicking if that one fails (flaky on the systems needing a fallback).
+- When rendering fails with `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET` (the
+  DirectX 11 device is gone for the rest of the session), rendering stops and is said once with
+  `warn!`, instead of logging `Render error: ...` on every `Present`. The hook still calls the
+  game's `Present` through the trampoline; the device is not recreated. The check is
+  `device_lost`, a pure helper unit-tested in the file.
+- Other render errors (for example a pipeline that stays locked) are logged for the first
+  occurrence and then every 600th, so a stuck error can't fill the log at one line per frame.
+  The "Could not lock pipeline" message is carried by the error the caller logs; the check is
+  `render_error_logged`, unit-tested in the file.
 
 `src/renderer/pipeline.rs`:
 - A window with no size (minimised) skips the frame and returns `Ok`, where upstream failed it

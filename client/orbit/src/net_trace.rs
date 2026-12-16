@@ -422,6 +422,9 @@ fn hook(what: &str, at: usize, stub: usize, on: &AtomicUsize, hooks: &mut Vec<Ra
     };
     on.store(std::ptr::from_ref(detour.trampoline()) as usize, Ordering::Relaxed);
     if let Err(e) = unsafe { detour.enable() } {
+        // The detour is dropped here and its trampoline with it: don't leave a stub pointing
+        // at the freed address.
+        on.store(0, Ordering::Relaxed);
         warn!("The game's {what} isn't traced: {e}");
         return false;
     }

@@ -30,6 +30,10 @@ pub fn render(r: &Rollout, members: &[Member], releases: &[String], now: i64) ->
     for m in members {
         member(&mut out, m, now);
     }
+    let _ = writeln!(
+        out,
+        "Note: enabled, region and ports above are inventory the coordinator keeps: changing them does not rewrite a matchmaking server's [relay_nodes] configuration."
+    );
     let _ = writeln!(out, "Signed releases seen: {}", releases.join(", "));
     out
 }
@@ -79,9 +83,10 @@ fn member(out: &mut String, m: &Member, now: i64) {
             Some(l) => {
                 let _ = write!(
                     more,
-                    "  matchmaking sees it {}{} ({})",
+                    "  matchmaking sees it {}{}{} ({})",
                     if l.up { "up" } else { "DOWN" },
                     l.protocol.map(|p| format!(", protocol {p}")).unwrap_or_default(),
+                    if l.flaps > 0 { format!(", flaps {}", l.flaps) } else { String::new() },
                     ago(now, l.at)
                 );
             }
@@ -135,6 +140,7 @@ mod tests {
             link: Some(LinkSeen {
                 up: true,
                 protocol: Some(1),
+                flaps: 38,
                 at: 990,
             }),
             ..member("seoul", Role::Relay)
@@ -159,8 +165,20 @@ mod tests {
             seoul[0].contains("relay (it says none)") && seoul[0].contains("asia-ne") && seoul[0].contains("relay ports in use 3"),
             "{seoul:?}"
         );
-        assert!(seoul[1].contains("matchmaking sees it up, protocol 1 (10s ago)"), "{seoul:?}");
+        assert!(seoul[1].contains("matchmaking sees it up, protocol 1, flaps 38 (10s ago)"), "{seoul:?}");
+        assert!(text.contains("inventory the coordinator keeps") && text.contains("does not rewrite"), "{text}");
         let sg1 = line("sg1");
         assert!(sg1[0].contains("DOWN") && sg1[1].contains("matchmaking hasn't said"), "{sg1:?}");
+        let steady = Member {
+            link: Some(LinkSeen {
+                up: true,
+                protocol: Some(1),
+                flaps: 0,
+                at: 1000,
+            }),
+            ..member("kr1", Role::Relay)
+        };
+        let text = render(&Rollout::default(), &[steady], &[], 1000);
+        assert!(!text.contains("flaps"), "none to show: {text}");
     }
 }

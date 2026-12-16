@@ -140,8 +140,10 @@ impl NatTraversal {
         &self,
         logger: &Logger,
         ctx: &Context,
+        ci: &mut ClientInfo<CI>,
         caller: u32,
         seen: IpAddr,
+        caller_client: IpAddr,
         targets: &[StationURL],
         stations: &[StationURL],
         client_registry: &ClientRegistry<CI>,
@@ -159,6 +161,12 @@ impl NatTraversal {
             targets.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
             stations.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
         );
+        // A pair on a relay: the server tells the target to probe the caller's relay URL below.
+        // The caller may have asked with the target's direct address (it got that before the
+        // pair went on the relay: a party's addresses stay when its host makes the new match
+        // session), so it is still dialing an address that can't be reached. Tell it to probe
+        // the target's relay URL too, so both games send to the pair's relay.
+        let mut caller_probes: Vec<(u32, StationURL)> = Vec::new();
         for url in targets {
             let target = url
                 .params
@@ -200,6 +208,15 @@ impl NatTraversal {
             // And the caller's relay URL, so the target's packets open the way there too: the
             // caller's game is given the target's (`game_session`), and each lets the other in.
             let relayed = crate::relay::probe(caller, seen, other, target_seen, address.ip(), template);
+            if relayed.is_some() && !caller_probes.iter().any(|(pid, _)| *pid == other) {
+                let other_template = peer_template(&self.sessions.registered(other), other, target.connection_id.map(u32::from), target_seen);
+                if let Some(other_relayed) = other_template
+                    .and_then(|t| crate::relay::url(other, caller, seen, caller_client, &t))
+                    .map(|relayed| relayed.url)
+                {
+                    caller_probes.push((other, other_relayed));
+                }
+            }
             // The hosting player's own game: at the server's address as the target reaches it
             // (its LAN's or VPN's), which the game doesn't name itself.
             let hosted = crate::here::host_game_for(caller, address.ip()).and_then(|at| {
@@ -223,6 +240,17 @@ impl NatTraversal {
                 }
             }
         }
+        let method = NatTraversalProtocolMethod::InitiateProbe as u32;
+        for (other, station) in caller_probes {
+            let parameters = InitiateProbeRequest {
+                url_station_to_probe: station.clone(),
+            }
+            .to_bytes();
+            info!(logger, "{caller:#x} probes {station} for {other:#x} (the other side of their relay)");
+            if let Err(e) = quazal::rmc::call_client(logger, ctx, socket, ci, NAT_TRAVERSAL_PROTOCOL_ID, method, parameters, true) {
+                warn!(logger, "Sending a probe request to {caller:#x} failed: {e}");
+            }
+        }
         Ok(())
     }
 }
@@ -244,7 +272,20 @@ impl<CI> NatTraversalProtocolServerTrait<CI> for NatTraversal {
         let registered = self.sessions.registered(pid);
         let stations = own_stations(&registered, &observed);
         let template = peer_template(&registered, pid, ci.connection_id.map(u32::from), at.ip());
-        self.probe(logger, ctx, pid, at.ip(), &request.url_target_list.0, &stations, client_registry, socket, template.as_ref())?;
+        let caller_client = ci.address().ip();
+        self.probe(
+            logger,
+            ctx,
+            ci,
+            pid,
+            at.ip(),
+            caller_client,
+            &request.url_target_list.0,
+            &stations,
+            client_registry,
+            socket,
+            template.as_ref(),
+        )?;
         Ok(RequestProbeInitiationResponse)
     }
 
@@ -279,7 +320,20 @@ impl<CI> NatTraversalProtocolServerTrait<CI> for NatTraversal {
             warn!(logger, "{pid:#x} asked for probes to {station}, not an address of its own; refused");
             return Err(Error::AccessDenied);
         };
-        self.probe(logger, ctx, pid, seen, &request.url_target_list.0, &stations, client_registry, socket, template.as_ref())?;
+        let caller_client = ci.address().ip();
+        self.probe(
+            logger,
+            ctx,
+            ci,
+            pid,
+            seen,
+            caller_client,
+            &request.url_target_list.0,
+            &stations,
+            client_registry,
+            socket,
+            template.as_ref(),
+        )?;
         Ok(RequestProbeInitiationExtResponse)
     }
 }
@@ -377,6 +431,51 @@ mod tests {
             port,
             params: Default::default(),
         }
+    }
+
+    /// A party's host makes a new match session: the party member asks for probes to the host's
+    /// direct address it already had, while the server has just put the pair on a relay. The
+    /// target is told the member's relay URL, and the member must be told the host's: both sides
+    /// then send to the relay, not one to a direct address no packet comes back from.
+    #[test]
+    fn a_relayed_party_starting_a_new_match_is_told_the_relay_route_on_both_sides() {
+        use std::sync::Arc;
+
+        const HOST: u32 = 0x10001d;
+        const MEMBER: u32 = 0x100074;
+        let logger = Logger::root(slog::Discard, slog::o!());
+        let sessions = Arc::new(Sessions::default());
+        let plan = crate::relay::plan::Plan::new(Some(crate::relay::loopback_for_tests(&sessions, 2)), Arc::clone(&sessions), false, logger.clone());
+        let host_seen: IpAddr = "200.229.0.194".parse().unwrap();
+        let member_seen: IpAddr = "203.0.113.74".parse().unwrap();
+        let host_template: StationURL = "udp:/address=200.229.0.194;port=8442;PID=1048605;RVCID=42".parse().unwrap();
+        let member_template: StationURL = "udp:/address=203.0.113.74;port=2346;PID=1048692;RVCID=43".parse().unwrap();
+        sessions.set_urls(HOST, "prudp:/address=200.229.0.194;port=2347".parse().unwrap(), vec![host_template.clone()]);
+        sessions.set_urls(MEMBER, "prudp:/address=203.0.113.74;port=2347".parse().unwrap(), vec![member_template.clone()]);
+        // They were relayed together in the party, then the host made the new match session and
+        // the member joined it from the party.
+        let party = sessions.create(HOST, 1, &[(7, 1), (3, 0)]).unwrap();
+        sessions.invite(party, HOST, MEMBER);
+        sessions.answer(party, MEMBER, true);
+        sessions.add(party, &[MEMBER], &[]).unwrap();
+        plan.needs(&logger, HOST, MEMBER, "couldn't keep a join");
+        let game = sessions.create(HOST, 1, &[(3, 12)]).unwrap();
+        sessions.join(MEMBER, game).unwrap();
+        assert!(sessions.share(HOST, MEMBER));
+        assert!(plan.pair_relayed(HOST, MEMBER));
+
+        // The two relay lookups a probe request makes for a relayed pair: the member's URL for
+        // the host to probe, and the host's URL for the member to probe. Both on the pair's node.
+        let to_host = plan.probe(MEMBER, member_seen, HOST, host_seen, host_seen, Some(&member_template)).unwrap();
+        let to_host_route = plan.url(MEMBER, HOST, host_seen, host_seen, &member_template).unwrap();
+        let to_member = plan.url(HOST, MEMBER, member_seen, member_seen, &host_template).unwrap();
+        assert_eq!(to_host_route.node, crate::relay::plan::NodeId::Local);
+        assert_eq!(to_member.node, crate::relay::plan::NodeId::Local);
+        assert_eq!((to_host.address.as_str(), to_host.port), (to_host_route.url.address.as_str(), to_host_route.url.port));
+        assert_eq!(to_host.address, to_member.url.address, "both sides reach the same relay");
+        assert_ne!(to_host.port, to_member.url.port, "each player's own port on it");
+        assert_eq!(to_host.params.get("RVCID").map(String::as_str), Some("43"));
+        assert_eq!(to_member.url.params.get("RVCID").map(String::as_str), Some("42"));
     }
 
     /// A pair on a relay is sent to the relay only: the caller's public address, which may answer

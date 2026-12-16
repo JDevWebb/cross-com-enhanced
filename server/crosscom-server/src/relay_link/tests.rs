@@ -174,17 +174,27 @@ fn a_node_is_up_while_it_reports_and_down_after_its_silence() {
     let t0 = Instant::now();
     let (plan, core, mut node) = linked(t0);
     let s = |n: u64| t0 + Duration::from_secs(n);
-    assert!(plan.nodes().is_up("sg1", s(14)));
-    assert!(!plan.nodes().is_up("sg1", s(15)));
+    let flaps = || core.health(s(0)).into_iter().map(|h| h.flaps).collect::<Vec<_>>();
+    assert!(plan.nodes().is_up("sg1", s(29)));
+    assert!(!plan.nodes().is_up("sg1", s(30)));
     say(&core, &mut node, vec![activity(Vec::new())], s(10));
-    assert!(plan.nodes().is_up("sg1", s(24)));
+    assert!(plan.nodes().is_up("sg1", s(39)));
+    // The reports due at 13, 16 and 19 s are lost; the node doesn't flap.
+    assert!(core.tick(s(20)).is_empty());
+    assert_eq!(flaps(), vec![0]);
     // Down: nothing is sent to it, not even its periodic snapshot.
     assert!(core.tick(s(100)).is_empty());
     assert!(!plan.nodes().is_up("sg1", s(100)));
+    assert_eq!(flaps(), vec![1], "going down is counted once");
+    assert!(core.tick(s(140)).is_empty());
+    assert_eq!(flaps(), vec![1], "staying down isn't another flap");
     // Back: up again, and its next tick sends the snapshot that's due.
-    say(&core, &mut node, vec![activity(Vec::new())], s(101));
-    let got = take(&core, &mut node, core.tick(s(101)), s(101));
+    say(&core, &mut node, vec![activity(Vec::new())], s(141));
+    let got = take(&core, &mut node, core.tick(s(141)), s(141));
     assert!(snapshot_of(&got).is_some());
+    assert_eq!(flaps(), vec![1], "coming back isn't a flap");
+    assert!(core.tick(s(180)).is_empty());
+    assert_eq!(flaps(), vec![2], "the next loss is");
 }
 
 #[test]
@@ -365,6 +375,7 @@ fn a_node_with_no_protocol_in_common_is_refused_and_its_players_stay_local() {
     let out = core.receive(&hello_again, node_at(), t0);
     assert!(!plan.nodes().is_up("sg1", t0), "down at once, not after its silence");
     assert_eq!(health(t0), vec![("sg1".to_owned(), false, None)]);
+    assert_eq!(core.health(t0)[0].flaps, 1, "going down for the wrong protocol is counted");
     assert_eq!(plan.url(a, b, viewer, viewer, &template).unwrap().node, NodeId::Local, "this server's own relay");
     // It's told which protocols this server speaks, so it can say so too.
     assert_eq!(out.len(), 1);

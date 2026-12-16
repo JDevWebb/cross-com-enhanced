@@ -11,7 +11,7 @@
 //! ```text
 //! crosscom-server [--config crosscom-server.toml]
 //! crosscom-server [--config crosscom-server.toml] add-account NAME [PASSWORD | -]
-//! crosscom-server [--config crosscom-server.toml] logs [list | show REPORT]
+//! crosscom-server [--config crosscom-server.toml] logs [list | show REPORT | stats [--days N]]
 //! crosscom-server [--config crosscom-server.toml] connections [DAYS]
 //! crosscom-server [--config crosscom-server.toml] imports [list | undo NAME]
 //! ```
@@ -96,6 +96,8 @@ enum Command {
     ListLogs,
     /// One report's log.
     ShowLog(String),
+    /// Crash signatures in the players' logs over the last so many UTC days (`logs stats`).
+    LogStats(u32),
     /// The connection records of the last so many days, summed up (`connections`).
     Connections(u64),
     /// The progress players have brought over from other servers (`imports`).
@@ -109,7 +111,18 @@ enum Command {
     },
 }
 
-const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT] | connections [DAYS] | imports [list | undo NAME] | update [VERSION [--rollback]]]";
+const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT | stats [--days N]] | connections [DAYS] | imports [list | undo NAME] | update [VERSION [--rollback]]]";
+
+/// How many days `logs stats` covers without `--days`.
+const DEFAULT_STATS_DAYS: u32 = 30;
+
+/// The number of days a `logs stats` window covers: 1 or more.
+fn stats_days(days: &str) -> Result<u32, String> {
+    match days.parse::<u32>() {
+        Ok(days) if days > 0 => Ok(days),
+        _ => Err(format!("{days} isn't a number of days (1 or more)")),
+    }
+}
 
 fn parse_args() -> Result<(PathBuf, Command), String> {
     parse(std::env::args().skip(1))
@@ -139,6 +152,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Command), S
         [cmd] if cmd == "logs" => Command::ListLogs,
         [cmd, sub] if cmd == "logs" && sub == "list" => Command::ListLogs,
         [cmd, sub, id] if cmd == "logs" && sub == "show" => Command::ShowLog(id.clone()),
+        [cmd, sub] if cmd == "logs" && sub == "stats" => Command::LogStats(DEFAULT_STATS_DAYS),
+        [cmd, sub, flag] if cmd == "logs" && sub == "stats" && flag == "--days" => {
+            return Err("--days needs a number of days (1 or more)".into());
+        }
+        [cmd, sub, flag, days] if cmd == "logs" && sub == "stats" && flag == "--days" => Command::LogStats(stats_days(days)?),
+        [cmd, sub, days] if cmd == "logs" && sub == "stats" => Command::LogStats(stats_days(days)?),
         [cmd] if cmd == "connections" => Command::Connections(30),
         [cmd, days] if cmd == "connections" => Command::Connections(days.parse().map_err(|_| format!("{days} isn't a number of days"))?),
         [cmd] if cmd == "imports" => Command::ListImports,
@@ -201,11 +220,20 @@ fn main() -> ExitCode {
             print!("{}", logs::listing(&logs::list(&config.logs_dir)));
             return ExitCode::SUCCESS;
         }
+        Command::LogStats(days) => {
+            let reports = logs::list(&config.logs_dir);
+            print!("{}", logs::stats(&reports, &config.logs_dir, *days, &logs::today()));
+            return ExitCode::SUCCESS;
+        }
         Command::ShowLog(id) => {
             let Some(path) = logs::find(&config.logs_dir, id) else {
                 eprintln!("no report {id} in {}", config.logs_dir.display());
                 return ExitCode::FAILURE;
             };
+            if let Some(report) = logs::report(&config.logs_dir, id) {
+                print!("{}", logs::detail(&report));
+                println!();
+            }
             return match std::fs::read(&path) {
                 Ok(log) => {
                     use std::io::Write;
@@ -271,7 +299,7 @@ fn main() -> ExitCode {
             }
         }
         Command::ListImports | Command::UndoImport(_) => imports(&config, &accounts, &command),
-        Command::ListLogs | Command::ShowLog(_) | Command::Update { .. } => ExitCode::SUCCESS,
+        Command::ListLogs | Command::LogStats(_) | Command::ShowLog(_) | Command::Update { .. } => ExitCode::SUCCESS,
     }
 }
 
@@ -709,5 +737,26 @@ mod tests {
         assert_eq!(password_from(&b"with spaces "[..]), Ok("with spaces ".into()), "as typed");
         assert!(password_from(&b"\n"[..]).is_err());
         assert!(password_from(&b""[..]).is_err());
+    }
+
+    fn logs_stats_days(args: &[&str]) -> Option<u32> {
+        match parsed(args) {
+            Ok(Command::LogStats(days)) => Some(days),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn logs_stats_takes_a_positive_number_of_days() {
+        assert_eq!(logs_stats_days(&["logs", "stats"]), Some(30));
+        assert_eq!(logs_stats_days(&["logs", "stats", "--days", "7"]), Some(7));
+        assert_eq!(logs_stats_days(&["--config", "x.toml", "logs", "stats", "--days", "1"]), Some(1));
+        assert_eq!(logs_stats_days(&["logs", "stats", "14"]), Some(14));
+        assert!(parsed(&["logs", "stats", "--days"]).is_err());
+        assert!(parsed(&["logs", "stats", "--days", "0"]).is_err());
+        assert!(parsed(&["logs", "stats", "--days", "x"]).is_err());
+        assert!(parsed(&["logs", "stats", "--days", "-1"]).is_err());
+        assert!(parsed(&["logs", "stats", "0"]).is_err());
+        assert!(parsed(&["logs", "stats", "tomorrow"]).is_err());
     }
 }

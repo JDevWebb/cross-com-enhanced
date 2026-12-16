@@ -17,8 +17,6 @@
 //! set. (The record's "most players" limits nothing: an invitation still joined one set to 1.)
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 /// The network mode's object (the online mode's while in a lobby).

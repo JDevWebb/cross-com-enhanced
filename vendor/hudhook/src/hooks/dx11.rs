@@ -2,12 +2,15 @@
 
 use std::ffi::c_void;
 use std::mem;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 use imgui::Context;
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 use windows::core::{Error, Interface, Result, HRESULT};
 use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D::{
@@ -23,7 +26,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGISwapChain, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGISwapChain, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SWAP_CHAIN_DESC,
+    DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
 use super::DummyHwnd;
@@ -41,6 +45,28 @@ struct Trampolines {
 static mut TRAMPOLINES: OnceLock<Trampolines> = OnceLock::new();
 static mut PIPELINE: OnceCell<Mutex<Pipeline<D3D11RenderEngine>>> = OnceCell::new();
 static mut RENDER_LOOP: OnceCell<Box<dyn ImguiRenderLoop + Send + Sync>> = OnceCell::new();
+
+/// Set once a render has failed because the DirectX 11 device was removed or reset. That device
+/// is not coming back (the overlay doesn't recreate it), so for the rest of the session the
+/// hook only passes the game's `Present` on and doesn't try to draw again.
+static RENDERING_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Render errors other than device loss since start, and how often one of them is logged. The
+/// first is always said, then every [`RENDER_ERROR_EVERY`]th: a stuck error would otherwise log
+/// on every `Present` (thousands of lines a second).
+const RENDER_ERROR_EVERY: u32 = 600;
+static RENDER_ERRORS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether a failed render says the DirectX 11 device is gone (`DXGI_ERROR_DEVICE_REMOVED` or
+/// `DXGI_ERROR_DEVICE_RESET`), which retrying in this run can't fix.
+fn device_lost(code: HRESULT) -> bool {
+    code == DXGI_ERROR_DEVICE_REMOVED || code == DXGI_ERROR_DEVICE_RESET
+}
+
+/// Whether the `n`th non-device-lost render error (from 1) is logged.
+fn render_error_logged(n: u32) -> bool {
+    n == 1 || n % RENDER_ERROR_EVERY == 0
+}
 
 unsafe fn init_pipeline(swap_chain: &IDXGISwapChain) -> Result<Mutex<Pipeline<D3D11RenderEngine>>> {
     let hwnd = util::try_out_param(|v| swap_chain.GetDesc(v)).map(|desc| desc.OutputWindow)?;
@@ -66,8 +92,8 @@ fn render(swap_chain: &IDXGISwapChain) -> Result<()> {
         let pipeline = PIPELINE.get_or_try_init(|| init_pipeline(swap_chain))?;
 
         let Some(mut pipeline) = pipeline.try_lock() else {
-            error!("Could not lock pipeline");
-            return Err(Error::from_hresult(HRESULT(-1)));
+            // Said by the caller's log, limited (see `render_error_logged`).
+            return Err(Error::new(HRESULT(-1), "Could not lock pipeline"));
         };
 
         pipeline.prepare_render()?;
@@ -87,8 +113,18 @@ unsafe extern "system" fn dxgi_swap_chain_present_impl(
     let Trampolines { dxgi_swap_chain_present } =
         TRAMPOLINES.get().expect("DirectX 11 trampolines uninitialized");
 
-    if let Err(e) = render(&swap_chain) {
-        error!("Render error: {e:?}");
+    if !RENDERING_DISABLED.load(Ordering::Acquire) {
+        if let Err(e) = render(&swap_chain) {
+            if device_lost(e.code()) {
+                RENDERING_DISABLED.store(true, Ordering::Release);
+                warn!("Overlay rendering off for the rest of the session: the DirectX 11 device was removed or reset ({e:?})");
+            } else {
+                let n = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
+                if render_error_logged(n) {
+                    error!("Render error ({n} since the overlay started; another is logged every {RENDER_ERROR_EVERY}): {e:?}");
+                }
+            }
+        }
     }
 
     trace!("Call IDXGISwapChain::Present trampoline");
@@ -254,5 +290,29 @@ impl Hooks for ImguiDx11Hooks {
         TRAMPOLINES.take();
         PIPELINE.take().map(|p| p.into_inner().take());
         RENDER_LOOP.take(); // should already be null
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Foundation::E_FAIL;
+
+    use super::*;
+
+    #[test]
+    fn device_loss_is_told_from_other_render_errors() {
+        assert!(device_lost(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(device_lost(DXGI_ERROR_DEVICE_RESET));
+        assert!(!device_lost(E_FAIL));
+        assert!(!device_lost(HRESULT(0)));
+    }
+
+    #[test]
+    fn a_repeated_render_error_is_logged_only_occasionally() {
+        assert!(render_error_logged(1), "the first is always said");
+        assert!(!render_error_logged(2));
+        assert!(!render_error_logged(RENDER_ERROR_EVERY - 1));
+        assert!(render_error_logged(RENDER_ERROR_EVERY));
+        assert!(render_error_logged(RENDER_ERROR_EVERY * 2));
     }
 }

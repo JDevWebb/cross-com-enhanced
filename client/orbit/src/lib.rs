@@ -43,6 +43,8 @@ mod punkbuster_state;
 mod quick_match;
 #[cfg(all(windows, target_arch = "x86"))]
 mod reason_trace;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+mod reason_trace_guard;
 #[cfg(all(windows, target_arch = "x86"))]
 mod route_dial;
 #[cfg(any(test, all(windows, target_arch = "x86")))]

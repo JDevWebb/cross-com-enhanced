@@ -126,6 +126,8 @@ pub struct NodeHealth {
     pub up: bool,
     /// The link protocol they speak, while linked.
     pub protocol: Option<u16>,
+    /// How many times the link has gone down since the matchmaking server started.
+    pub flaps: u64,
 }
 
 /// What a heartbeat says of the server besides its release.
@@ -171,7 +173,7 @@ pub fn beat(auto_update: bool, load: &Load, status: Option<&self_update::Status>
             .relay_nodes
             .iter()
             .take(MAX_NODES)
-            .map(|n| json!({ "id": n.id, "up": n.up, "protocol": n.protocol }))
+            .map(|n| json!({ "id": n.id, "up": n.up, "protocol": n.protocol, "flaps": n.flaps }))
             .collect();
         beat["relay_nodes"] = json!(nodes);
     }
@@ -614,13 +616,15 @@ mod tests {
                     id: format!("node-{i}"),
                     up: i % 2 == 0,
                     protocol: (i % 2 == 0).then_some(1),
+                    flaps: u64::from(i as u32),
                 })
                 .collect(),
         };
         let b = beat(true, &load, None);
         assert_eq!(b["role"], "mm");
         assert_eq!(b["relay_nodes"].as_array().unwrap().len(), MAX_NODES, "no more than the coordinator takes");
-        assert_eq!(b["relay_nodes"][1], json!({"id": "node-1", "up": false, "protocol": null}));
+        assert_eq!(b["relay_nodes"][0], json!({"id": "node-0", "up": true, "protocol": 1, "flaps": 0}));
+        assert_eq!(b["relay_nodes"][1], json!({"id": "node-1", "up": false, "protocol": null, "flaps": 1}));
         assert!(b.to_string().len() < 4096);
         // A server that says nothing of the sort sends none of it.
         let plain = beat(false, &players(2), None);

@@ -10,6 +10,7 @@ use std::time::Duration;
 use crosscom_client_net::check;
 use crosscom_launcher::dlc;
 use crosscom_launcher::language;
+use crosscom_launcher::logs;
 use crosscom_launcher::server;
 use crosscom_launcher::settings::OVERLAY_KEYS;
 use slint::ComponentHandle;
@@ -1122,7 +1123,7 @@ fn test_connection_now(w: &AppWindow, l: &Arc<Launcher>, allow_launcher: bool) {
 }
 
 /// Sends the logs waiting to go (as the launcher starts, after a game, or when asked).
-fn send_logs(w: &AppWindow, l: &Arc<Launcher>, exit: Option<i32>) {
+fn send_logs(w: &AppWindow, l: &Arc<Launcher>, exit: Option<logs::Exit>) {
     w.set_logs_sending(true);
     let worker = l.clone();
     let l = l.clone();
@@ -1269,16 +1270,24 @@ fn play(w: &AppWindow, l: &Arc<Launcher>) {
     background(
         w,
         move || {
+            // Taken before the launcher spawns: a game already running has an earlier start.
+            let started = std::time::SystemTime::now();
             let (mut child, said) = worker.play()?;
+            let launch = logs::Launch { pid: child.id(), at: started };
             // The game's own thread: it waits for the game, then sends its logs.
             std::thread::spawn(move || {
                 let first = child.wait().ok().and_then(|status| status.code());
                 // The game starts itself again and that first exe exits: wait for the game.
                 let exit = match after.game_dir() {
-                    Some(dir) => crosscom_launcher::logs::wait_for_game(&dir, first),
-                    None => first,
+                    Some(dir) => logs::wait_for_game(&dir, launch, first),
+                    None => logs::Exit::unknown(logs::ExitReason::NoLauncher),
                 };
-                crate::journal::note(&format!("Play: the game ended (exit code {})", exit.map_or_else(|| "unknown".into(), |c| c.to_string())));
+                let ended = match (exit.code, exit.reason) {
+                    (Some(code), _) => code.to_string(),
+                    (None, Some(reason)) => format!("unknown: {}", reason.as_str()),
+                    (None, None) => "unknown".into(),
+                };
+                crate::journal::note(&format!("Play: the game ended (exit code {ended})"));
                 let _ = weak.upgrade_in_event_loop(move |w| {
                     // "The game is starting." no longer holds once it has ended.
                     w.set_play_said(s(""));
@@ -1286,7 +1295,7 @@ fn play(w: &AppWindow, l: &Arc<Launcher>) {
                     w.set_playing(false);
                     // What the game found about its connection, on the checklist.
                     load_checks(&w, &after);
-                    send_logs(&w, &after, exit);
+                    send_logs(&w, &after, Some(exit));
                 });
             });
             Ok::<_, String>(said)
