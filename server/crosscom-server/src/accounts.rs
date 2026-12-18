@@ -6,7 +6,10 @@
 //! `signup`) and signs in by signing the server's name and the time (`api`'s key login, which
 //! [`Accounts::use_key_login`] lets through once per signature). Accounts made by the server's
 //! operator (`crosscom-server add-account`: test players, bots) have a password instead, kept as
-//! an Argon2 hash; an identity's account has none (an empty hash, which nothing matches).
+//! an Argon2 hash; an identity's account has none (no hash, which nothing matches).
+//! An operator may also add an account straight to the database: put its password in `password`
+//! and leave `password_hash` empty. The first successful sign-in with it replaces the plain
+//! password with its Argon2 hash and clears `password`.
 //!
 //! **Game tokens.** The game sends its sign-in secret inside the Quazal protocol, whose encryption
 //! uses a key every copy of the game shares: anyone who can see a player's traffic can read it. So
@@ -60,6 +63,8 @@ pub enum Error {
     /// The identity has an account already (its name).
     IdentityTaken(String),
     InvalidIdentity,
+    /// The row has both `password` and `password_hash` set: it can't be both.
+    PasswordState,
 }
 
 impl std::fmt::Display for Error {
@@ -72,6 +77,7 @@ impl std::fmt::Display for Error {
             Error::Hash => write!(f, "couldn't hash the password"),
             Error::IdentityTaken(name) => write!(f, "this identity has an account here already: {name}"),
             Error::InvalidIdentity => write!(f, "that isn't an identity"),
+            Error::PasswordState => write!(f, "the account has both password and password_hash set"),
         }
     }
 }
@@ -97,7 +103,8 @@ impl Accounts {
             "CREATE TABLE IF NOT EXISTS accounts (
                 pid INTEGER PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                password_hash TEXT NOT NULL,
+                password_hash TEXT,
+                password TEXT,
                 created INTEGER NOT NULL DEFAULT (unixepoch())
             );
             CREATE TABLE IF NOT EXISTS game_tokens (
@@ -121,6 +128,34 @@ impl Accounts {
         if !columns.iter().any(|c| c == "last_key_login") {
             db.execute_batch("ALTER TABLE accounts ADD COLUMN last_key_login INTEGER NOT NULL DEFAULT 0;")?;
         }
+        if !columns.iter().any(|c| c == "password") {
+            db.execute_batch("ALTER TABLE accounts ADD COLUMN password TEXT;")?;
+        }
+        let password_hash_required: bool = db.query_row("SELECT \"notnull\" FROM pragma_table_info('accounts') WHERE name = 'password_hash'", [], |r| {
+            r.get::<_, i64>(0).map(|notnull| notnull != 0)
+        })?;
+        if password_hash_required {
+            // A plain password can only replace the hash when there's no hash, so the column
+            // has to be nullable. SQLite can't drop NOT NULL in place: rebuild the table,
+            // turning the old empty hash (an identity account's "none") into NULL.
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE accounts RENAME TO accounts_old;
+                CREATE TABLE accounts (
+                    pid INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                    password_hash TEXT,
+                    password TEXT,
+                    created INTEGER NOT NULL DEFAULT (unixepoch()),
+                    global_id TEXT,
+                    last_key_login INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO accounts (pid, name, password_hash, password, created, global_id, last_key_login)
+                    SELECT pid, name, NULLIF(password_hash, ''), password, created, global_id, last_key_login FROM accounts_old;
+                DROP TABLE accounts_old;
+                COMMIT;",
+            )?;
+        }
         db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS accounts_global_id ON accounts (global_id) WHERE global_id IS NOT NULL;")?;
         Ok(Self { db: Mutex::new(db) })
     }
@@ -133,10 +168,7 @@ impl Accounts {
         if password.is_empty() || password.chars().count() > MAX_PASSWORD_LEN || password.contains('\0') {
             return Err(Error::InvalidPassword);
         }
-        let mut salt = [0u8; 16];
-        rand::rngs::OsRng.try_fill_bytes(&mut salt).map_err(|_| Error::Hash)?;
-        let salt = SaltString::encode_b64(&salt).map_err(|_| Error::Hash)?;
-        let hash = Argon2::default().hash_password(password.as_bytes(), &salt).map_err(|_| Error::Hash)?.to_string();
+        let hash = hash_password(password)?;
         let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if db.query_row("SELECT 1 FROM accounts WHERE name = ?1", [name], |_| Ok(())).optional()?.is_some() {
             return Err(Error::NameTaken);
@@ -165,7 +197,7 @@ impl Accounts {
         }
         let next: u32 = db.query_row("SELECT COALESCE(MAX(pid) + 1, ?1) FROM accounts", [FIRST_PID], |r| r.get(0))?;
         db.execute(
-            "INSERT INTO accounts (pid, name, password_hash, global_id) VALUES (?1, ?2, '', ?3)",
+            "INSERT INTO accounts (pid, name, password_hash, global_id) VALUES (?1, ?2, NULL, ?3)",
             params![next, name, global_id],
         )?;
         Ok(next)
@@ -265,27 +297,65 @@ impl Accounts {
         Ok(token)
     }
 
-    /// The account's PID, if the name and password match one: the launcher's sign-in, which
-    /// takes the password only (a token can't make more tokens). An unknown name takes as long as
-    /// a wrong password, so the time taken doesn't tell which names exist.
+    /// The account's PID, if the name and password match one: the game's sign-in (a game token
+    /// can't make more tokens). An unknown name takes as long as a wrong password, so the time
+    /// taken doesn't tell which names exist.
     pub fn verify_password(&self, name: &str, password: &str) -> Result<Option<u32>, Error> {
         if password.chars().count() > MAX_PASSWORD_LEN {
             return Ok(None);
         }
-        let row: Option<(u32, String)> = {
+        let row: Option<(u32, String, Option<String>)> = {
             let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            db.query_row("SELECT pid, password_hash FROM accounts WHERE name = ?1", [name], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?
+            db.query_row("SELECT pid, COALESCE(password_hash, ''), password FROM accounts WHERE name = ?1", [name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?
         };
-        let Some((pid, hash)) = row else {
-            let _ = PasswordHash::new(dummy_hash()).map(|h| Argon2::default().verify_password(password.as_bytes(), &h));
+        let Some((pid, hash, plain)) = row else {
+            dummy_password_check(password);
             return Ok(None);
         };
+        if let Some(plain) = plain {
+            if !hash.is_empty() {
+                return Err(Error::PasswordState);
+            }
+            if !constant_time_eq(plain.as_bytes(), password.as_bytes()) {
+                dummy_password_check(password);
+                return Ok(None);
+            }
+            let hash = hash_password(password)?;
+            let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            db.execute(
+                "UPDATE accounts SET password_hash = ?1, password = NULL WHERE pid = ?2 AND password = ?3",
+                params![hash, pid, plain],
+            )?;
+            return Ok(Some(pid));
+        }
         let Ok(hash) = PasswordHash::new(&hash) else {
             return Ok(None);
         };
         Ok(Argon2::default().verify_password(password.as_bytes(), &hash).is_ok().then_some(pid))
     }
+}
+
+fn hash_password(password: &str) -> Result<String, Error> {
+    let mut salt = [0u8; 16];
+    rand::rngs::OsRng.try_fill_bytes(&mut salt).map_err(|_| Error::Hash)?;
+    let salt = SaltString::encode_b64(&salt).map_err(|_| Error::Hash)?;
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|_| Error::Hash)
+}
+
+/// Compares secrets without stopping at the first byte that differs.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// A check that takes as long as a wrong password, for a name or password row with no hash.
+fn dummy_password_check(password: &str) {
+    let _ = PasswordHash::new(dummy_hash()).map(|h| Argon2::default().verify_password(password.as_bytes(), &h));
 }
 
 /// Whether `secret` has a game token's form.
@@ -392,5 +462,80 @@ mod tests {
         assert!(matches!(accounts.add("has space", "a"), Err(Error::InvalidName)));
         assert!(matches!(accounts.add("ok", ""), Err(Error::InvalidPassword)));
         assert!(matches!(accounts.add("ok", &"x".repeat(MAX_PASSWORD_LEN + 1)), Err(Error::InvalidPassword)));
+    }
+
+    #[test]
+    fn a_plain_password_from_the_database_is_hashed_on_first_sign_in() {
+        let accounts = Accounts::in_memory().unwrap();
+        let pid = FIRST_PID;
+        {
+            let db = accounts.db.lock().unwrap();
+            db.execute("INSERT INTO accounts (pid, name, password) VALUES (?1, 'Kozak', 'hunter2')", [pid]).unwrap();
+        }
+        assert_eq!(accounts.verify("Kozak", "wrong").unwrap(), None);
+        {
+            let db = accounts.db.lock().unwrap();
+            let still_plain: Option<String> = db.query_row("SELECT password FROM accounts WHERE pid = ?1", [pid], |r| r.get(0)).unwrap();
+            assert_eq!(still_plain.as_deref(), Some("hunter2"), "a wrong password doesn't consume it");
+        }
+        assert_eq!(accounts.verify("Kozak", "hunter2").unwrap(), Some(pid));
+        {
+            let db = accounts.db.lock().unwrap();
+            let (hash, plain): (String, Option<String>) = db
+                .query_row("SELECT password_hash, password FROM accounts WHERE pid = ?1", [pid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert!(hash.starts_with("$argon2"), "{hash}");
+            assert_eq!(plain, None, "the plain password is cleared");
+        }
+        assert_eq!(accounts.verify("Kozak", "hunter2").unwrap(), Some(pid), "the game signs in with it again");
+        assert_eq!(accounts.verify("Kozak", "wrong").unwrap(), None);
+    }
+
+    #[test]
+    fn a_row_with_a_plain_and_a_hashed_password_is_refused() {
+        let accounts = Accounts::in_memory().unwrap();
+        let pid = accounts.add("Kozak", "temporary").unwrap();
+        {
+            let db = accounts.db.lock().unwrap();
+            db.execute("UPDATE accounts SET password = 'hunter2' WHERE pid = ?1", [pid]).unwrap();
+        }
+        assert!(matches!(accounts.verify("Kozak", "hunter2"), Err(Error::PasswordState)));
+    }
+
+    #[test]
+    fn adds_the_plain_password_column_to_an_older_database() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE accounts (
+                pid INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                password_hash TEXT NOT NULL,
+                created INTEGER NOT NULL DEFAULT (unixepoch())
+            );",
+        )
+        .unwrap();
+        let hash = hash_password("hunter2").unwrap();
+        db.execute("INSERT INTO accounts (pid, name, password_hash) VALUES (?1, 'Kozak', ?2)", params![FIRST_PID, hash])
+            .unwrap();
+        let accounts = Accounts::with(db).unwrap();
+        let (columns, password_hash_required) = {
+            let db = accounts.db.lock().unwrap();
+            let mut query = db.prepare("SELECT name FROM pragma_table_info('accounts')").unwrap();
+            let rows = query.query_map([], |r| r.get(0)).unwrap();
+            let columns: Vec<String> = rows.collect::<Result<_, _>>().unwrap();
+            let notnull: i64 = db
+                .query_row("SELECT \"notnull\" FROM pragma_table_info('accounts') WHERE name = 'password_hash'", [], |r| r.get(0))
+                .unwrap();
+            (columns, notnull != 0)
+        };
+        assert!(columns.iter().any(|c| c == "password"));
+        assert!(!password_hash_required, "a plain password needs no hash");
+        assert_eq!(accounts.verify("Kozak", "hunter2").unwrap(), Some(FIRST_PID), "the old account still signs in");
+        {
+            let db = accounts.db.lock().unwrap();
+            db.execute("UPDATE accounts SET password = 'hunter3', password_hash = NULL WHERE pid = ?1", [FIRST_PID])
+                .unwrap();
+        }
+        assert_eq!(accounts.verify("Kozak", "hunter3").unwrap(), Some(FIRST_PID));
     }
 }

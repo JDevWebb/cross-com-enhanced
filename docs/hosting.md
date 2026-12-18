@@ -317,6 +317,20 @@ process list.
 
 (Without Docker: `crosscom-server --config crosscom-server.toml add-account NAME`.)
 
+You can also add an account (or give an existing one a known password) straight in the `accounts`
+table, with any SQLite client, while the server is stopped. Put the password in `password` and
+leave `password_hash` empty (NULL):
+
+```sql
+-- For a new account: use the next free PID, at least 1048576 (0x100000).
+INSERT INTO accounts (pid, name, password) VALUES (1048576, 'Kozak', 'hunter2');
+```
+
+On its first successful sign-in the server checks `password`, replaces it with an Argon2 hash in
+`password_hash` and clears `password`. Until then the password is in the database in plain text.
+A row with both `password` and `password_hash` set is refused, and the server logs why the sign-in
+failed.
+
 ## The launcher's API
 
 Always on, on port 80 next to the online config. The launcher uses it; so can a website or a bot.
