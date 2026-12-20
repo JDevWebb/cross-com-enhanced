@@ -21,8 +21,9 @@ const USAGE: &str = "usage: crosscom-coordinator [--db FILE] COMMAND
                                            run the service (default 127.0.0.1:8710; put HTTPS in front). LIST: the
                                            reverse proxies (addresses or networks, such as 127.0.0.1,::1) whose
                                            X-Forwarded-For names the caller; none by default
-  status                                   the rollout, and each server: up or down, role, region, release,
-                                           players, relay ports in use, link protocol, how matchmaking sees it
+  status [--json]                          the rollout, and each server: up or down, role, region, release,
+                                           players, relay ports in use, link protocol, how matchmaking sees it;
+                                           --json is the same for scripts (all counters, zero flaps included)
   join-token [--new]                       make the join token (shown once), replacing any
   release VERSION                          roll a release out (the same as one GitHub shows; for when it's pinned or GitHub lags)
   pause | resume                           tell no server anything / go on (resume also lifts a halt)
@@ -92,6 +93,10 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
             print!("{}", status(&store, t)?);
             Ok(())
         }
+        ["status", "--json"] => {
+            print!("{}", status_json(&store, t)?);
+            Ok(())
+        }
         ["join-token", rest @ ..] if rest.is_empty() || rest == ["--new"] => {
             println!("{}", store.new_join_token()?);
             eprintln!("This is the join token: shown once, the old one no longer works. A server joins with it (`server_id` of 1-64 letters, digits and hyphens).");
@@ -141,7 +146,7 @@ fn run(store: Store, args: &[&str]) -> Result<(), String> {
         _ => Err(USAGE.into()),
     }
     .map(|()| {
-        if !matches!(args, ["serve", ..] | ["status"] | ["join-token", ..]) {
+        if !matches!(args, ["serve", ..] | ["status"] | ["status", "--json"] | ["join-token", ..]) {
             println!("Done. The service picks it up at its next tick.");
         }
     })
@@ -163,6 +168,11 @@ fn set(store: &Store, id: &str, setting: &Setting) -> Result<(), String> {
 /// The rollout and the members, for the admin.
 fn status(store: &Store, now: i64) -> Result<String, String> {
     Ok(crosscom_coordinator::status::render(&store.rollout()?, &store.members()?, &store.releases()?, now))
+}
+
+/// The same status as JSON for scripts.
+fn status_json(store: &Store, now: i64) -> Result<String, String> {
+    Ok(crosscom_coordinator::status::render_json(&store.rollout()?, &store.members()?, &store.releases()?, now))
 }
 
 fn serve(store: Store, listen: &str, github: bool, trusted: Trusted) -> Result<(), String> {

@@ -5,8 +5,10 @@
 //! The body is the log (`text/plain`, the client has already taken the Windows user name and the
 //! password out), at most 4 MiB. Headers say what's known about it, all optional:
 //! `X-Crosscom-Account`, `-Client` (version), `-Launcher` (version), `-Exe` (`DX11` or `DX9`),
-//! `-Os`, `-Run` (the run's file name), `-Exit` (the game's exit code) and `-Exit-Reason` (why
-//! the code is unknown: `no_launcher`, `relaunch_timeout` or `still_open`).
+//! `-Os`, `-Run` (the run's file name), `-Exit` (the game's exit code), `-Exit-Reason` (why
+//! the code is unknown: `no_launcher`, `relaunch_timeout` or `still_open`), and the optional
+//! diagnostics `-Gpu` (adapter and driver version), `-Mods` (loaded third-party module
+//! basenames) and `-Wer` (a recent game WER summary; whitelisted fields only).
 //!
 //! A log is only taken from an address the account it names signed in to the game from in the
 //! last 24 hours (`Online::played_from`): the client DLL sends them and doesn't hold the player's
@@ -75,6 +77,8 @@ const MAX_BYTES_PER_ACCOUNT: u64 = 64 * 1024 * 1024;
 const ACCOUNT_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 /// The longest header value kept.
 const MAX_VALUE: usize = 128;
+/// The longest diagnostic header value kept (module names, WER summary).
+const MAX_LONG_VALUE: usize = 512;
 /// The longest exit reason kept.
 const MAX_REASON: usize = 32;
 /// The longest account name in a file name.
@@ -110,6 +114,15 @@ pub struct Report {
     /// `still_open`); old reports have none.
     #[serde(default)]
     pub exit_reason: Option<String>,
+    /// The display adapter and driver version, when the sender knew them.
+    #[serde(default)]
+    pub gpu: Option<String>,
+    /// Loaded third-party module basenames (no paths), when the in-game client sent them.
+    #[serde(default)]
+    pub mods: Option<String>,
+    /// The newest game WER summary from the last day (whitelisted fields, no paths).
+    #[serde(default)]
+    pub wer: Option<String>,
     pub bytes: u64,
 }
 
@@ -122,7 +135,8 @@ pub struct Logs {
     /// Per account: since when, how many logs and how many bytes.
     by_account: Mutex<HashMap<u32, (Instant, u32, u64)>>,
     /// Runs already taken (account, run name) and their reports: the same run sent again (by the
-    /// launcher and the DLL at once) gets the same report.
+    /// launcher and the DLL at once) gets the same report, with missing metadata filled from the
+    /// later upload. Kept in memory only: a resend after a restart can be kept as a second report.
     taken: Mutex<HashMap<(String, String), String>>,
     at_once: Arc<AtomicUsize>,
     /// Uploads under way per account.
@@ -171,6 +185,13 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 /// A header value as kept: no control characters, at most [`MAX_VALUE`] characters.
 fn text(value: &str) -> String {
     value.chars().filter(|c| !c.is_control()).take(MAX_VALUE).collect::<String>().trim().to_owned()
+}
+
+/// A longer diagnostic header value: printable, bounded at [`MAX_LONG_VALUE`], None if empty.
+fn long_text(value: &str) -> Option<String> {
+    let value: String = value.chars().filter(|c| !c.is_control()).take(MAX_LONG_VALUE).collect();
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
 }
 
 /// An exit reason as kept: printable, on one line, at most [`MAX_REASON`] characters. The
@@ -359,11 +380,33 @@ impl Logs {
 
     fn store_at(&self, client: IpAddr, head: &str, body: &[u8], now: u64) -> (Answer, Option<Report>) {
         let value = |name: &str| header(head, name).map(text).filter(|v| !v.is_empty());
+        let long_value = |name: &str| header(head, name).and_then(long_text);
         let account = value("x-crosscom-account").unwrap_or_default();
         let run = value("x-crosscom-run");
         let created = |id: &str| ("201 Created", serde_json::json!({ "id": id }).to_string());
         let key = run.clone().map(|run| (account.to_lowercase(), run));
         if let Some(id) = key.as_ref().and_then(|k| self.taken.lock().ok()?.get(k).cloned()) {
+            // A duplicate: the launcher and the in-game DLL can both send the same run. Keep the
+            // log body already kept, but fill metadata it lacked (the later sender may know the
+            // exit code/reason).
+            let incoming = Report {
+                id: id.clone(),
+                account: account.clone(),
+                client: value("x-crosscom-client"),
+                launcher: value("x-crosscom-launcher"),
+                exe: value("x-crosscom-exe"),
+                os: value("x-crosscom-os"),
+                exit: value("x-crosscom-exit").and_then(|v| v.parse().ok()),
+                exit_reason: header(head, "x-crosscom-exit-reason").and_then(reason),
+                gpu: value("x-crosscom-gpu"),
+                mods: long_value("x-crosscom-mods"),
+                wer: long_value("x-crosscom-wer"),
+                ..Report::default()
+            };
+            let _store = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(e) = merge_duplicate(&self.settings.dir, &id, &incoming) {
+                eprintln!("couldn't update metadata for duplicate report {id}: {e}");
+            }
             return (created(&id), None);
         }
         let id = new_id(now);
@@ -381,6 +424,9 @@ impl Logs {
             run,
             exit: value("x-crosscom-exit").and_then(|v| v.parse().ok()),
             exit_reason: header(head, "x-crosscom-exit-reason").and_then(reason),
+            gpu: value("x-crosscom-gpu"),
+            mods: long_value("x-crosscom-mods"),
+            wer: long_value("x-crosscom-wer"),
             bytes: body.len() as u64,
         };
         let _store = self.store.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -546,14 +592,54 @@ pub fn find(dir: &Path, id: &str) -> Option<PathBuf> {
 /// The report kept for `id` (the JSON beside its log), if it's kept.
 #[must_use]
 pub fn report(dir: &Path, id: &str) -> Option<Report> {
+    let path = report_path(dir, id)?;
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// The JSON file of report `id`, if it's kept.
+fn report_path(dir: &Path, id: &str) -> Option<PathBuf> {
     if !valid_id(id) {
         return None;
     }
     let prefix = format!("{id}-");
     files(&dir.join(day_of(id)))
         .into_iter()
-        .filter(|(name, ..)| name.starts_with(&prefix) && name.ends_with(".json"))
-        .find_map(|(_, path, _)| serde_json::from_slice(&fs::read(path).ok()?).ok())
+        .find(|(name, ..)| name.starts_with(&prefix) && name.ends_with(".json"))
+        .map(|(_, path, _)| path)
+}
+
+/// Fills metadata a kept report lacks from a duplicate of the same run. The first log body and
+/// the report's identity stay; returns an error only if the kept JSON can't be read/written.
+fn merge_duplicate(dir: &Path, id: &str, incoming: &Report) -> Result<(), String> {
+    fn fill<T: Clone>(slot: &mut Option<T>, new: &Option<T>, changed: &mut bool) {
+        if slot.is_none() {
+            if let Some(value) = new {
+                *slot = Some(value.clone());
+                *changed = true;
+            }
+        }
+    }
+    let Some(path) = report_path(dir, id) else {
+        return Ok(());
+    };
+    let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut kept: Report = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut changed = false;
+    fill(&mut kept.client, &incoming.client, &mut changed);
+    fill(&mut kept.launcher, &incoming.launcher, &mut changed);
+    fill(&mut kept.exe, &incoming.exe, &mut changed);
+    fill(&mut kept.os, &incoming.os, &mut changed);
+    fill(&mut kept.exit, &incoming.exit, &mut changed);
+    fill(&mut kept.exit_reason, &incoming.exit_reason, &mut changed);
+    fill(&mut kept.gpu, &incoming.gpu, &mut changed);
+    fill(&mut kept.mods, &incoming.mods, &mut changed);
+    fill(&mut kept.wer, &incoming.wer, &mut changed);
+    if !changed {
+        return Ok(());
+    }
+    let mut json = serde_json::to_vec_pretty(&kept).map_err(|e| e.to_string())?;
+    json.push(b'\n');
+    fs::write(&path, &json).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// A report's metadata, as `logs show REPORT` prints it above the log.
@@ -571,6 +657,9 @@ pub fn detail(report: &Report) -> String {
     let _ = writeln!(out, "Run: {}", report.run.as_deref().unwrap_or("-"));
     let _ = writeln!(out, "Exit: {}", report.exit.map_or_else(|| "-".to_owned(), exit_text));
     let _ = writeln!(out, "Exit reason: {}", report.exit_reason.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "GPU: {}", report.gpu.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "Mods: {}", report.mods.as_deref().unwrap_or("-"));
+    let _ = writeln!(out, "WER: {}", report.wer.as_deref().unwrap_or("-"));
     let _ = writeln!(out, "Bytes: {}", report.bytes);
     out
 }
@@ -1134,6 +1223,11 @@ fn read_facts(dir: &Path, report: &Report) -> LogFacts {
         if message.is_empty() {
             continue;
         }
+        if message.starts_with("--- Cross-Com launcher log ") || message.starts_with("--- PunkBuster's ") {
+            // Appended diagnostics/other logs aren't game lines: everything after them belongs
+            // to the appended section, not the run's own last action or stack.
+            break;
+        }
         if message.starts_with("Stack:") {
             // The last stack logged is the one the run ended on.
             facts.top_frame = first_stack_frame(message);
@@ -1141,6 +1235,10 @@ fn read_facts(dir: &Path, report: &Report) -> LogFacts {
         }
         if message.starts_with("Access violation") {
             // The crash report itself isn't an action; the line before it is the last action.
+            continue;
+        }
+        if message.starts_with("Logs of the run ") || message.starts_with("Logs not sent") {
+            // Log-upload bookkeeping, not something the game did.
             continue;
         }
         let action = normalise_action(message, &report.account);
@@ -1155,6 +1253,7 @@ fn read_facts(dir: &Path, report: &Report) -> LogFacts {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Signature {
     exit: Option<i64>,
+    exit_reason: Option<String>,
     top_frame: String,
     last_action: String,
     client: String,
@@ -1164,8 +1263,10 @@ struct Signature {
 impl Signature {
     fn of(report: &Report, facts: &LogFacts) -> Self {
         let field = |value: Option<&str>| value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("unknown").to_owned();
+        let exit_reason = report.exit_reason.as_deref().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned);
         Self {
             exit: report.exit,
+            exit_reason,
             top_frame: facts.top_frame.clone().unwrap_or_else(|| STATS_NONE.to_owned()),
             last_action: facts.last_action.clone().unwrap_or_else(|| STATS_NONE.to_owned()),
             client: field(report.client.as_deref()),
@@ -1174,7 +1275,13 @@ impl Signature {
     }
 
     fn exit_label(&self) -> String {
-        self.exit.map_or_else(|| "unknown".to_owned(), exit_text)
+        match self.exit {
+            Some(code) => exit_text(code),
+            None => match self.exit_reason.as_deref() {
+                Some(why) => format!("unknown ({why})"),
+                None => "unknown".to_owned(),
+            },
+        }
     }
 }
 
@@ -1238,15 +1345,31 @@ fn write_items(out: &mut String, label: &str, indent: &str, items: &[String]) {
     let _ = writeln!(out);
 }
 
-/// `crosscom-server logs stats [--days N]`: players' logs over the last `days` UTC days up to
-/// `now_day` (inclusive), grouped into crash signatures by `(exit, top stack frame, last
-/// action, client, exe)`.
+/// What `logs stats` lists and how many signatures it shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatsOptions {
+    /// Also list clean (`exit: 0`) signatures.
+    pub all: bool,
+    /// Most signatures to list in each table; 0 means no limit.
+    pub top: usize,
+}
+
+impl Default for StatsOptions {
+    fn default() -> Self {
+        Self { all: false, top: STATS_TOP }
+    }
+}
+
+/// `crosscom-server logs stats [--days N] [--top N] [--all]`: players' logs over the last
+/// `days` UTC days up to `now_day` (inclusive), grouped into crash signatures by `(exit,
+/// exit reason, top stack frame, last action, client, exe)`. Clean-exit groups are summarized
+/// unless `options.all`; unknown exits are labelled with their reason when the report has one.
 ///
 /// A report's day is its ID's UTC date prefix. A signature is NEW when its first report is on
 /// the newest day that has reports in the window and no report supplied for it is older (even
 /// outside the window); older reports are used only for that check, never counted.
 #[must_use]
-pub fn stats(reports: &[Report], dir: &Path, days: u32, now_day: &str) -> String {
+pub fn stats(reports: &[Report], dir: &Path, days: u32, now_day: &str, options: StatsOptions) -> String {
     let now_day = now_day.trim();
     let Some(anchor) = stats_day_number(now_day) else {
         return format!("logs stats: {now_day:?} isn't a UTC day (YYYY-MM-DD)\n");
@@ -1346,20 +1469,35 @@ pub fn stats(reports: &[Report], dir: &Path, days: u32, now_day: &str) -> String
 
     let mut rows: Vec<(&Signature, &Group)> = groups.iter().collect();
     rows.sort_by(|(a_signature, a), (b_signature, b)| b.count.cmp(&a.count).then_with(|| a_signature.cmp(b_signature)));
+    let clean_reports: usize = rows.iter().filter(|(signature, _)| signature.exit == Some(0)).map(|(_, group)| group.count).sum();
+    let clean_groups = rows.iter().filter(|(signature, _)| signature.exit == Some(0)).count();
+    if !options.all {
+        rows.retain(|(signature, _)| signature.exit != Some(0));
+    }
+    let top = if options.top == 0 { rows.len() } else { options.top };
     let _ = writeln!(out);
-    if rows.len() > STATS_TOP {
-        let hidden_reports: usize = rows.iter().skip(STATS_TOP).map(|(_, group)| group.count).sum();
+    if !options.all && clean_groups > 0 {
         let _ = writeln!(
             out,
-            "Signatures (exit, top stack frame, last action, client, exe), largest {STATS_TOP} of {} ({} not shown have {}):",
+            "Clean exits (exit 0): {} in {clean_groups} signature(s) not listed (pass --all to show them)",
+            report_count(clean_reports)
+        );
+    }
+    if rows.is_empty() {
+        let _ = writeln!(out, "No crash or unknown-exit signatures in this window.");
+    } else if rows.len() > top {
+        let hidden_reports: usize = rows.iter().skip(top).map(|(_, group)| group.count).sum();
+        let _ = writeln!(
+            out,
+            "Signatures (exit, top stack frame, last action, client, exe), largest {top} of {} ({} not shown have {}):",
             rows.len(),
-            rows.len() - STATS_TOP,
+            rows.len() - top,
             report_count(hidden_reports)
         );
     } else {
         let _ = writeln!(out, "Signatures (exit, top stack frame, last action, client, exe), largest first:");
     }
-    for (index, (signature, group)) in rows.iter().take(STATS_TOP).enumerate() {
+    for (index, (signature, group)) in rows.iter().take(top).enumerate() {
         let marker = if is_new(signature, group) { "NEW  " } else { "" };
         let top = group.top_account();
         let top_name = top.map_or("(unknown)", |(name, _)| name);
@@ -1387,9 +1525,9 @@ pub fn stats(reports: &[Report], dir: &Path, days: u32, now_day: &str) -> String
         write_items(&mut out, "      by day:   ", "                ", &day_items);
         let _ = writeln!(out, "      by version: {} {} (without top {without_top})", signature.client, report_count(group.count));
     }
-    if rows.len() > STATS_TOP {
-        let hidden_reports: usize = rows.iter().skip(STATS_TOP).map(|(_, group)| group.count).sum();
-        let _ = writeln!(out, "\n  ... and {} more signatures ({}) not shown", rows.len() - STATS_TOP, report_count(hidden_reports));
+    if rows.len() > top {
+        let hidden_reports: usize = rows.iter().skip(top).map(|(_, group)| group.count).sum();
+        let _ = writeln!(out, "\n  ... and {} more signatures ({}) not shown", rows.len() - top, report_count(hidden_reports));
     }
 
     let new_rows: Vec<(&Signature, &Group)> = rows.iter().filter(|(signature, group)| is_new(signature, group)).copied().collect();
@@ -1402,7 +1540,7 @@ pub fn stats(reports: &[Report], dir: &Path, days: u32, now_day: &str) -> String
             "New signatures: {} first appeared on {newest_day}, the newest day with reports (with no earlier reports):",
             new_rows.len()
         );
-        for (signature, group) in new_rows.iter().take(STATS_TOP) {
+        for (signature, group) in new_rows.iter().take(top) {
             let _ = writeln!(
                 out,
                 "  NEW  {}  exit: {} | stack: {} | last: {} | client: {} | exe: {}",
@@ -1414,8 +1552,8 @@ pub fn stats(reports: &[Report], dir: &Path, days: u32, now_day: &str) -> String
                 signature.exe
             );
         }
-        if new_rows.len() > STATS_TOP {
-            let _ = writeln!(out, "  ... and {} more new signatures", new_rows.len() - STATS_TOP);
+        if new_rows.len() > top {
+            let _ = writeln!(out, "  ... and {} more new signatures", new_rows.len() - top);
         }
     }
     out
@@ -1556,7 +1694,7 @@ mod stats_tests {
 
         let reports = list(d);
         assert_eq!(reports.len(), 7);
-        let out = stats(&reports, d, 30, "2026-12-17");
+        let out = stats(&reports, d, 30, "2026-12-17", StatsOptions::default());
         assert!(out.contains("Reports considered: 7"), "{out}");
         assert!(out.contains("Unknown exit (no exit code recorded): 1 of 7 reports"), "{out}");
         assert!(out.contains("Logs missing or unreadable: 0"), "{out}");
@@ -1625,7 +1763,7 @@ mod stats_tests {
 
         let reports = list(d);
         assert_eq!(reports.len(), 5, "{reports:?}");
-        let out = stats(&reports, d, 3, "2026-12-17");
+        let out = stats(&reports, d, 3, "2026-12-17", StatsOptions::default());
         assert!(out.contains("Reports considered: 3"), "{out}");
         assert!(out.contains("Unknown exit (no exit code recorded): 1 of 3 reports"), "{out}");
         assert!(out.contains("Logs missing or unreadable: 1"), "{out}");
@@ -1643,11 +1781,11 @@ mod stats_tests {
         assert!(!has_row(&out, &["2026-12-14", "1"]), "{out}");
         assert!(!has_row(&out, &["2026-12-18", "1"]), "{out}");
 
-        let empty = stats(&[], d, 3, "2026-12-17");
+        let empty = stats(&[], d, 3, "2026-12-17", StatsOptions::default());
         assert!(empty.contains("Reports considered: 0"), "{empty}");
         assert!(empty.contains("No reports in this window."), "{empty}");
-        assert!(stats(&reports, d, 0, "2026-12-17").contains("at least 1 day"));
-        assert!(stats(&reports, d, 3, "not-a-day").contains("isn't a UTC day"));
+        assert!(stats(&reports, d, 0, "2026-12-17", StatsOptions::default()).contains("at least 1 day"));
+        assert!(stats(&reports, d, 3, "not-a-day", StatsOptions::default()).contains("isn't a UTC day"));
     }
 
     #[test]
@@ -1673,7 +1811,7 @@ mod stats_tests {
 
         let reports = list(d);
         assert_eq!(reports.len(), 10);
-        let out = stats(&reports, d, 2, "2026-12-17");
+        let out = stats(&reports, d, 2, "2026-12-17", StatsOptions::default());
         assert!(out.contains("Reports considered: 9"), "{out}");
         assert!(out.contains("2026-12-16 to 2026-12-17 UTC"), "{out}");
         let block = sig_block(&out, "client:   0.2.0");
@@ -1715,7 +1853,7 @@ mod stats_tests {
         add("2026-12-16", 9, "E action");
 
         let reports = list(d);
-        let out = stats(&reports, d, 5, "2026-12-17");
+        let out = stats(&reports, d, 5, "2026-12-17", StatsOptions::default());
         assert!(out.contains("Reports considered: 8"), "{out}");
         let c = sig_block(&out, "last:     C action");
         assert!(c.lines().next().unwrap().contains("NEW"), "{c}");
@@ -1734,8 +1872,115 @@ mod stats_tests {
 
         // No reports on the reference day: the newest day with reports is still the one whose
         // first-seen signatures are new.
-        let stale = stats(&reports, d, 5, "2026-12-20");
+        let stale = stats(&reports, d, 5, "2026-12-20", StatsOptions::default());
         assert!(stale.contains("newest day with reports") && stale.contains("2026-12-17"));
+    }
+
+    #[test]
+    fn clean_exits_are_summarised_unless_all_and_top_limits_both_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let add = |day: &str, n: u32, exit: Option<i64>, reason: Option<&str>, log: &str| {
+            let report = Report {
+                id: id(day, n),
+                received_utc: format!("{day} 12:00:00 UTC"),
+                account: "Kozak".into(),
+                client: Some("0.2.1".into()),
+                exe: Some("DX11".into()),
+                exit,
+                exit_reason: reason.map(str::to_owned),
+                ..Report::default()
+            };
+            write(d, &report, log.as_bytes()).unwrap();
+        };
+        for n in 1..=5 {
+            add("2026-12-17", n, Some(0), None, "1794746096.000 INFO  orbit Out of lobbies and matches\n");
+        }
+        for n in 6..=8 {
+            add("2026-12-17", n, Some(CRASH), None, "1794746096.000 INFO  orbit Overlay drawing at 1280x720\n");
+        }
+        for n in 9..=10 {
+            add("2026-12-17", n, None, Some("no_launcher"), "1794746096.000 INFO  orbit Peer signed in\n");
+        }
+        add("2026-12-17", 11, None, None, "1794746096.000 INFO  orbit Peer signed in\n");
+
+        let reports = list(d);
+        let default = stats(&reports, d, 30, "2026-12-17", StatsOptions::default());
+        assert!(
+            default.contains("Clean exits (exit 0): 5 reports in 1 signature(s) not listed (pass --all to show them)"),
+            "{default}"
+        );
+        assert!(!default.contains("Out of lobbies and matches"), "clean exit hidden:\n{default}");
+        let block = sig_block(&default, "last:     Overlay drawing at 1280x720");
+        assert!(block.contains("exit:     0xC0000005 (crash: access violation)"), "{block}");
+        assert_eq!(default.matches("\n  #").count(), 3, "crash + two unknown signatures:\n{default}");
+        let blocks: Vec<&str> = default.split("\n  #").skip(1).collect();
+        assert!(blocks.iter().any(|b| b.contains("exit:     unknown (no_launcher)")), "{default}");
+        assert!(blocks.iter().any(|b| b.lines().any(|line| line.trim() == "exit:     unknown")), "{default}");
+
+        let all = stats(&reports, d, 30, "2026-12-17", StatsOptions { all: true, top: 0 });
+        assert!(all.contains("Out of lobbies and matches"), "clean exit shown with --all:\n{all}");
+        assert!(!all.contains("Clean exits (exit 0)"), "--all lists them instead of summarizing:\n{all}");
+        assert_eq!(all.matches("\n  #").count(), 4, "{all}");
+
+        let top = stats(&reports, d, 30, "2026-12-17", StatsOptions { all: false, top: 1 });
+        assert!(top.contains("largest 1 of 3 (2 not shown have 3 reports)"), "{top}");
+        assert_eq!(top.matches("\n  #").count(), 1, "only one signature block is listed:\n{top}");
+        assert!(!top.contains("\n  #2  "), "{top}");
+    }
+
+    #[test]
+    fn log_upload_bookkeeping_is_not_the_last_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let log = "1794746096.000 INFO  orbit Overlay drawing at 1280x720\n\
+                   1794746097.000 INFO  orbit Logs of the run of 2026-12-17 23:51:59 UTC sent: report 20261217-235159-abcdef\n\
+                   1794746098.000 INFO  orbit Logs not sent: the server takes them once this game has signed in; they'll go next time\n";
+        pair(d, "2026-12-17", 1, "Kozak", Some("0.2.1"), Some("DX11"), Some(CRASH), log);
+        let out = stats(&list(d), d, 30, "2026-12-17", StatsOptions::default());
+        let block = sig_block(&out, "stack:    -");
+        assert!(block.contains("last:     Overlay drawing at 1280x720"), "{block}");
+        assert!(!out.contains("Logs of the run"), "{out}");
+    }
+
+    #[test]
+    fn appended_sections_are_not_game_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let log = "1794746096.000 INFO  orbit Overlay drawing at 1280x720\n\
+                   1794746097.000 INFO  orbit Cross-Com loaded\n\
+                   --- Cross-Com launcher log (launcher.log; attached when sent; redacted) ---\n\
+                   2026-12-21 00:00:00 UTC  Play: the game ended (exit code -1)\n\
+                   2026-12-21 00:00:10 UTC  Import: C:\\Users\\<user>\\notes\n\
+                   --- PunkBuster's client log ---\n\
+                   Some PunkBuster line\n";
+        pair(d, "2026-12-17", 1, "Kozak", Some("0.2.2"), Some("DX11"), Some(-1_073_741_819), log);
+        let out = stats(&list(d), d, 30, "2026-12-17", StatsOptions::default());
+        let block = sig_block(&out, "exit:     0xC0000005");
+        assert!(block.contains("last:     Cross-Com loaded"), "{block}");
+        assert!(!out.contains("Play: the game ended") && !out.contains("PunkBuster line"), "{out}");
+    }
+
+    #[test]
+    fn a_clean_only_window_has_no_crash_signatures_unless_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        pair(
+            d,
+            "2026-12-17",
+            1,
+            "Kozak",
+            Some("0.2.1"),
+            Some("DX11"),
+            Some(0),
+            "1794746096.000 INFO  orbit Out of lobbies and matches\n",
+        );
+        let reports = list(d);
+        let out = stats(&reports, d, 30, "2026-12-17", StatsOptions::default());
+        assert!(out.contains("No crash or unknown-exit signatures in this window."), "{out}");
+        assert!(!out.contains("\n  #"), "{out}");
+        let all = stats(&reports, d, 30, "2026-12-17", StatsOptions { all: true, top: 0 });
+        assert!(all.contains("last:     Out of lobbies and matches"), "{all}");
     }
 
     #[test]
@@ -1976,6 +2221,75 @@ mod tests {
         let old: Report = serde_json::from_str(r#"{"id":"20261115-123456-ab12cd","account":"Kozak","exit":null}"#).unwrap();
         assert_eq!(old.exit, None);
         assert_eq!(old.exit_reason, None);
+        assert!(old.gpu.is_none() && old.mods.is_none() && old.wer.is_none());
+    }
+
+    #[test]
+    fn a_duplicate_upload_fills_missing_exit_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let (logs, _) = logs(dir.path(), true);
+        let now = 1_794_746_096;
+        let base = "POST /api/logs HTTP/1.1\r\nX-Crosscom-Account: Kozak\r\nX-Crosscom-Run: crosscom-20261115-120001.log\r\nContent-Length: 10";
+        let ((_, first), report) = logs.store_at(ip(KOZAK), base, b"first log\n", now);
+        let id = serde_json::from_str::<serde_json::Value>(&first).unwrap()["id"].as_str().unwrap().to_owned();
+        let report = report.unwrap();
+        assert!(report.exit.is_none());
+        // The launcher's later upload knows the exit code and launcher version.
+        let later = "POST /api/logs HTTP/1.1\r\nX-Crosscom-Account: Kozak\r\nX-Crosscom-Run: crosscom-20261115-120001.log\r\n\
+             X-Crosscom-Launcher: 0.2.2\r\nX-Crosscom-Exit: -1073741819\r\n\
+             X-Crosscom-Gpu: NVIDIA GeForce RTX 3080 (driver 31.0.15.3623)\r\n\
+             X-Crosscom-Mods: GRFS_PvpBots.asi, dxgi.dll\r\n\
+             X-Crosscom-Wer: APPCRASH Future Soldier DX11.exe 1.0.0.0; exception c0000005 at 0x28f285\r\nContent-Length: 9";
+        let ((_, again), report) = logs.store_at(ip(KOZAK), later, b"second\nlog", now + 5);
+        assert_eq!(again, first);
+        assert!(report.is_none());
+        let kept = super::report(dir.path(), &id).unwrap();
+        assert_eq!(kept.exit, Some(-1_073_741_819));
+        assert_eq!(kept.launcher.as_deref(), Some("0.2.2"));
+        assert_eq!(kept.gpu.as_deref(), Some("NVIDIA GeForce RTX 3080 (driver 31.0.15.3623)"));
+        assert_eq!(kept.mods.as_deref(), Some("GRFS_PvpBots.asi, dxgi.dll"));
+        assert_eq!(kept.wer.as_deref(), Some("APPCRASH Future Soldier DX11.exe 1.0.0.0; exception c0000005 at 0x28f285"));
+        let log = find(dir.path(), &id).unwrap();
+        assert_eq!(fs::read(&log).unwrap(), b"first log\n", "the first body stays");
+        assert_eq!(list(dir.path()).len(), 1);
+        // A later upload never replaces an exit code that's already known.
+        let zero = later.replace("-1073741819", "0");
+        logs.store_at(ip(KOZAK), &zero, b"third log\n", now + 9);
+        assert_eq!(super::report(dir.path(), &id).unwrap().exit, Some(-1_073_741_819));
+        // An upload that only explains the unknown exit fills exit_reason.
+        let base2 = base.replace("120001", "120002");
+        let ((_, second), _) = logs.store_at(ip(KOZAK), &base2, b"second run\n", now + 10);
+        let id2 = serde_json::from_str::<serde_json::Value>(&second).unwrap()["id"].as_str().unwrap().to_owned();
+        let reason_only = "POST /api/logs HTTP/1.1\r\nX-Crosscom-Account: Kozak\r\nX-Crosscom-Run: crosscom-20261115-120002.log\r\n\
+                           X-Crosscom-Exit-Reason: no_launcher\r\nContent-Length: 9";
+        logs.store_at(ip(KOZAK), reason_only, b"duplicate", now + 15);
+        let kept = super::report(dir.path(), &id2).unwrap();
+        assert_eq!(kept.exit, None);
+        assert_eq!(kept.exit_reason.as_deref(), Some("no_launcher"));
+    }
+
+    #[test]
+    fn diagnostic_metadata_is_cleaned_and_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (logs, _) = logs(dir.path(), true);
+        let long = "x".repeat(700);
+        let head = format!(
+            "POST /api/logs HTTP/1.1\r\nX-Crosscom-Account: Kozak\r\nX-Crosscom-Run: crosscom-20261115-120003.log\r\n\
+             X-Crosscom-Gpu: NVIDIA RTX 3080\u{1b}[31m\r\nX-Crosscom-Mods:  GRFS_PvpBots.asi, {long}\u{1b}[0m \r\n\
+             X-Crosscom-Wer: APPCRASH Future Soldier DX11.exe\r\nContent-Length: 1"
+        );
+        let (_, report) = logs.store_at(ip(KOZAK), &head, b"x", 1_794_746_096);
+        let report = report.unwrap();
+        assert_eq!(report.gpu.as_deref(), Some("NVIDIA RTX 3080[31m"));
+        let mods = report.mods.as_deref().unwrap();
+        assert_eq!(mods.chars().count(), MAX_LONG_VALUE);
+        assert!(mods.starts_with("GRFS_PvpBots.asi, "), "{mods}");
+        assert_eq!(report.wer.as_deref(), Some("APPCRASH Future Soldier DX11.exe"));
+        let shown = detail(&report);
+        assert!(
+            shown.contains("GPU: NVIDIA RTX 3080[31m") && shown.contains("Mods: GRFS_PvpBots.asi, ") && shown.contains("WER: APPCRASH Future Soldier DX11.exe"),
+            "{shown}"
+        );
     }
 
     #[test]

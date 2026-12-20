@@ -58,6 +58,10 @@ const SENT: &str = ".sent.log";
 const MIN_HIDDEN: usize = 3;
 /// The longest header value sent.
 const MAX_HEADER: usize = 128;
+/// The longest value of the diagnostic headers (module names, a WER summary).
+const MAX_LONG_HEADER: usize = 512;
+/// The most of the launcher's own log attached to a run.
+const LAUNCHER_TAIL: u64 = 8 * 1024;
 /// The most of PunkBuster's client log that goes with a run: its end, which is the latest of it.
 const PUNKBUSTER_TAIL: u64 = 64 * 1024;
 /// The log PunkBuster's client writes, in each place it has been seen to keep its files.
@@ -785,13 +789,64 @@ pub struct Upload {
     pub client: Option<String>,
 }
 
-/// Reads a run and readies it to send.
+/// The launcher's log beside its settings (`%APPDATA%\Cross-Com\launcher.log`), if APPDATA is set.
+fn launcher_log_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("Cross-Com").join("launcher.log"))
+}
+
+/// The end of the launcher's log, redacted and labelled, to follow the game log in an upload.
+/// It is attached when the run is sent, so it describes the launcher's latest state. None when
+/// there's no such file, it's empty or unreadable.
+fn launcher_section(path: Option<&Path>, private: &Private) -> Option<String> {
+    let path = path?;
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let from = len.saturating_sub(LAUNCHER_TAIL);
+    if file.seek(SeekFrom::Start(from)).is_err() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LAUNCHER_TAIL).read_to_end(&mut bytes).ok()?;
+    if from > 0 {
+        // From the start of a whole line when the tail was cut.
+        let start = bytes.iter().position(|b| *b == b'\n')? + 1;
+        bytes.drain(..start);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let redacted = redact(&text, private);
+    let cut = if from > 0 { format!(", last {} bytes of {len}", bytes.len()) } else { String::new() };
+    let mut section = format!("\n--- Cross-Com launcher log (launcher.log{cut}; attached when sent; redacted) ---\n");
+    section.push_str(redacted.trim_end_matches('\n'));
+    section.push('\n');
+    Some(section)
+}
+
+/// Reads a run and readies it to send, with the end of this PC's launcher log after the game's
+/// log when there is one (see [`prepare_with`]).
 pub fn prepare(run: &Run, private: &Private) -> io::Result<Upload> {
+    let launcher = launcher_log_path();
+    prepare_with(run, private, launcher.as_deref())
+}
+
+/// [`prepare`] with the launcher log at `launcher` (for tests and callers that know the path).
+fn prepare_with(run: &Run, private: &Private, launcher: Option<&Path>) -> io::Result<Upload> {
     let text = read_capped(&run.path)?;
     let (exe, client) = describe(&text);
+    let mut body = redact(&text, private);
+    if let Some(section) = launcher_section(launcher, private) {
+        body.push_str(&section);
+    }
     Ok(Upload {
         run: run.name.clone(),
-        body: cap(redact(&text, private)),
+        body: cap(body),
         exe,
         client,
     })
@@ -815,9 +870,27 @@ fn describe(text: &str) -> (Option<&'static str>, Option<String>) {
     (exe, version.filter(|v| !v.is_empty()))
 }
 
+/// A header value: printable, on one line, at most `max` characters.
+fn clean_to(value: &str, max: usize) -> String {
+    value.chars().filter(|c| !c.is_control()).take(max).collect::<String>().trim().to_owned()
+}
+
 /// A header value: printable, on one line, at most [`MAX_HEADER`] characters.
 fn clean(value: &str) -> String {
-    value.chars().filter(|c| !c.is_control()).take(MAX_HEADER).collect::<String>().trim().to_owned()
+    clean_to(value, MAX_HEADER)
+}
+
+/// The marker the in-game client logs its loaded third-party module names after. A launcher
+/// upload reads it back from the game log so it carries the game process's modules too.
+const MODULES_MARK: &str = "Loaded third-party modules: ";
+
+/// The last `MODULES_MARK` value in a log, cleaned for a header; None if it isn't there.
+fn mods_in_log(text: &str) -> Option<String> {
+    text.lines().rev().find_map(|line| {
+        let (_, rest) = line.split_once(MODULES_MARK)?;
+        let value = clean_to(rest, MAX_LONG_HEADER);
+        (!value.is_empty()).then_some(value)
+    })
 }
 
 /// What's said about the runs sent, beyond each run's own.
@@ -839,6 +912,14 @@ pub struct Meta {
     /// Why a run's exit code isn't known when `exit_reason` doesn't name it: the launcher's
     /// older pending runs, which it didn't watch. Not sent with an exit code.
     pub exit_reason_default: Option<&'static str>,
+    /// The display adapter and driver version (Windows only: `NVIDIA ... (driver ...)`).
+    pub gpu: Option<String>,
+    /// Loaded third-party module basenames (`.asi` modules and DLLs outside the game and
+    /// Windows folders), by name only.
+    pub mods: Option<String>,
+    /// The newest game WER summary from the last day: application/module names and versions,
+    /// exception code and offset; never paths.
+    pub wer: Option<String>,
 }
 
 /// The headers sent with `upload`.
@@ -862,6 +943,15 @@ pub fn headers(upload: &Upload, meta: &Meta) -> Vec<(&'static str, String)> {
     let has_code = meta.exit.as_ref().is_some_and(|(run, _)| *run == upload.run);
     let exit_reason = exit_reason.or_else(|| (!has_code).then_some(meta.exit_reason_default).flatten());
     add("X-Crosscom-Exit-Reason", exit_reason);
+    add("X-Crosscom-Gpu", meta.gpu.as_deref());
+    let mut add_long = |name: &'static str, value: Option<&str>| {
+        if let Some(value) = value.map(|v| clean_to(v, MAX_LONG_HEADER)).filter(|v| !v.is_empty()) {
+            headers.push((name, value));
+        }
+    };
+    let logged_mods = mods_in_log(&upload.body);
+    add_long("X-Crosscom-Mods", meta.mods.as_deref().or(logged_mods.as_deref()));
+    add_long("X-Crosscom-Wer", meta.wer.as_deref());
     headers
 }
 
@@ -1319,6 +1409,9 @@ mod tests {
             exit: Some((runs(&game)[0].name.clone(), -1_073_741_819)),
             exit_reason: None,
             exit_reason_default: None,
+            gpu: Some("NVIDIA GeForce RTX 3080 (driver 31.0.15.3623)".into()),
+            mods: Some("GRFS_PvpBots.asi, dxgi.dll".into()),
+            wer: Some("APPCRASH Future Soldier DX11.exe 1.0.0.0; exception c0000005 at 0x28f285".into()),
         };
         let mut seen = Vec::new();
         let (sent, refused) = send_pending(&game, "https://play.example.org/", &private(), &meta, |body, headers| {
@@ -1335,6 +1428,9 @@ mod tests {
         assert_eq!(header("X-Crosscom-Account"), Some("Kozak"));
         assert_eq!(header("X-Crosscom-Os"), Some("Windows 11 ProX-Evil: 1"), "on one line");
         assert_eq!(header("X-Crosscom-Exit"), Some("-1073741819"));
+        assert_eq!(header("X-Crosscom-Gpu"), Some("NVIDIA GeForce RTX 3080 (driver 31.0.15.3623)"));
+        assert_eq!(header("X-Crosscom-Mods"), Some("GRFS_PvpBots.asi, dxgi.dll"));
+        assert_eq!(header("X-Crosscom-Wer"), Some("APPCRASH Future Soldier DX11.exe 1.0.0.0; exception c0000005 at 0x28f285"));
         assert_eq!(seen[1].1.iter().find(|(n, _)| *n == "X-Crosscom-Exit"), None, "only for its own run");
         assert!(pending_for(&game, "play.example.org", "Kozak").is_empty());
         let still: Vec<PathBuf> = pending(&game).into_iter().map(|r| r.path).collect();
@@ -1368,6 +1464,9 @@ mod tests {
             exit: None,
             exit_reason: reason.map(|reason| (run.to_owned(), reason.to_owned())),
             exit_reason_default: None,
+            gpu: None,
+            mods: None,
+            wer: None,
         };
         let header = |meta: &Meta, name: &str| headers(&upload, meta).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v);
         let own = "crosscom-20261115-120000.log";
@@ -1400,6 +1499,9 @@ mod tests {
             exit: code.map(|code| (run.to_owned(), code)),
             exit_reason: reason.map(|reason| (run.to_owned(), reason.to_owned())),
             exit_reason_default: default,
+            gpu: None,
+            mods: None,
+            wer: None,
         };
         let header = |meta: &Meta, upload: &Upload, name: &str| headers(upload, meta).into_iter().find(|(n, _)| *n == name).map(|(_, v)| v);
         // A reason for this run wins, and an older run in the same batch gets the sender's default.
@@ -1415,6 +1517,107 @@ mod tests {
         let m = meta(own, None, None, None);
         assert_eq!(header(&m, &upload(own), "X-Crosscom-Exit-Reason"), None);
         assert_eq!(header(&m, &upload(older), "X-Crosscom-Exit-Reason"), None);
+    }
+
+    #[test]
+    fn the_launcher_log_tail_is_redacted_and_attached() {
+        let dir = tempdir();
+        let run_path = dir.join("crosscom-20261115-120000.log");
+        fs::write(
+            &run_path,
+            "1794746096.000 INFO  orbit Cross-Com 0.2.2 loaded in Future Soldier DX11.exe from C:\\Users\\jsmith\\GRFS\nhunter2\ngame line\n",
+        )
+        .unwrap();
+        let run = Run {
+            path: run_path,
+            name: "crosscom-20261115-120000.log".into(),
+            sent: false,
+        };
+        let private = Private {
+            names: vec!["jsmith".into()],
+            password: "hunter2".into(),
+            account: "Kozak".into(),
+        };
+        let launcher = dir.join("launcher.log");
+        fs::write(
+            &launcher,
+            "2026-12-17 12:00:00 UTC  Play: started\n2026-12-17 12:00:01 UTC  Import: C:\\Users\\jsmith\\x hunter2\n",
+        )
+        .unwrap();
+        let upload = prepare_with(&run, &private, Some(&launcher)).unwrap();
+        assert!(
+            upload.body.contains("--- Cross-Com launcher log (launcher.log; attached when sent; redacted) ---"),
+            "{}",
+            upload.body
+        );
+        assert!(upload.body.contains("Import: C:\\Users\\<user>\\x <password>"), "{}", upload.body);
+        assert!(!upload.body.contains("jsmith") && !upload.body.contains("hunter2"), "{}", upload.body);
+        assert!(upload.body.contains("game line"));
+        assert_eq!(upload.exe, Some("DX11"));
+
+        let plain = prepare_with(&run, &private, None).unwrap();
+        assert!(!plain.body.contains("Cross-Com launcher log"), "{}", plain.body);
+
+        // Past 8 KiB only whole lines from the end go, with how much of the file was read.
+        let long = dir.join("long-launcher.log");
+        let mut text = String::new();
+        for n in 0..500 {
+            text.push_str(&format!("{n:04} launcher line with some padding to take up room\n"));
+        }
+        fs::write(&long, &text).unwrap();
+        let upload = prepare_with(&run, &private, Some(&long)).unwrap();
+        assert!(upload.body.contains("Cross-Com launcher log (launcher.log, last "), "{}", upload.body);
+        assert!(upload.body.contains("0499 launcher line"), "{}", upload.body);
+        assert!(!upload.body.contains("0000 launcher line"), "{}", upload.body);
+    }
+
+    #[test]
+    fn diagnostic_headers_are_cleaned_and_bounded() {
+        let upload = Upload {
+            run: "crosscom-20261115-120000.log".into(),
+            body: String::new(),
+            exe: None,
+            client: None,
+        };
+        let long = "x".repeat(700);
+        let meta = Meta {
+            account: "Kozak".into(),
+            client: "0.2.2".into(),
+            gpu: Some("NVIDIA RTX 3080\r\nX-Injected: 1".into()),
+            mods: Some(format!("GRFS_PvpBots.asi\u{1b}[31m, {long}")),
+            wer: Some(format!("\u{1b}{long}")),
+            ..Meta::default()
+        };
+        let headers = headers(&upload, &meta);
+        let header = |name: &str| headers.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str());
+        assert_eq!(header("X-Crosscom-Gpu"), Some("NVIDIA RTX 3080X-Injected: 1"));
+        let mods = header("X-Crosscom-Mods").unwrap();
+        assert_eq!(mods.chars().count(), MAX_LONG_HEADER);
+        assert!(mods.starts_with("GRFS_PvpBots.asi[31m, "), "{mods}");
+        assert_eq!(header("X-Crosscom-Wer").unwrap().chars().count(), MAX_LONG_HEADER);
+    }
+
+    #[test]
+    fn launcher_uploads_read_the_games_logged_modules_when_its_meta_has_none() {
+        let upload = Upload {
+            run: "crosscom-20261115-120000.log".into(),
+            body: "1794746096.000 INFO  orbit Cross-Com loaded\n\
+                   1794746096.100 INFO  orbit Loaded third-party modules: GRFS_PvpBots.asi, dxgi.dll\n\
+                   1794746096.200 INFO  orbit Overlay ready\n"
+                .into(),
+            exe: Some("DX11"),
+            client: Some("0.2.2".into()),
+        };
+        let meta = Meta {
+            account: "Kozak".into(),
+            client: "0.2.2".into(),
+            ..Meta::default()
+        };
+        let headers = headers(&upload, &meta);
+        let mods = headers.iter().find(|(n, _)| *n == "X-Crosscom-Mods").map(|(_, v)| v.as_str());
+        assert_eq!(mods, Some("GRFS_PvpBots.asi, dxgi.dll"));
+        assert_eq!(mods_in_log("no modules here\n"), None);
+        assert_eq!(mods_in_log("orbit Loaded third-party modules: \n"), None);
     }
 
     #[test]

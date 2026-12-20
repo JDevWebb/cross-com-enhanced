@@ -11,7 +11,7 @@
 //! ```text
 //! crosscom-server [--config crosscom-server.toml]
 //! crosscom-server [--config crosscom-server.toml] add-account NAME [PASSWORD | -]
-//! crosscom-server [--config crosscom-server.toml] logs [list | show REPORT | stats [--days N]]
+//! crosscom-server [--config crosscom-server.toml] logs [list | show REPORT | stats [--days N] [--top N] [--all]]
 //! crosscom-server [--config crosscom-server.toml] connections [DAYS]
 //! crosscom-server [--config crosscom-server.toml] imports [list | undo NAME]
 //! ```
@@ -97,7 +97,10 @@ enum Command {
     /// One report's log.
     ShowLog(String),
     /// Crash signatures in the players' logs over the last so many UTC days (`logs stats`).
-    LogStats(u32),
+    LogStats {
+        days: u32,
+        options: logs::StatsOptions,
+    },
     /// The connection records of the last so many days, summed up (`connections`).
     Connections(u64),
     /// The progress players have brought over from other servers (`imports`).
@@ -111,7 +114,7 @@ enum Command {
     },
 }
 
-const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT | stats [--days N]] | connections [DAYS] | imports [list | undo NAME] | update [VERSION [--rollback]]]";
+const USAGE: &str = "usage: crosscom-server [--config FILE] [add-account NAME [PASSWORD | -] | logs [list | show REPORT | stats [--days N] [--top N] [--all]] | connections [DAYS] | imports [list | undo NAME] | update [VERSION [--rollback]]]";
 
 /// How many days `logs stats` covers without `--days`.
 const DEFAULT_STATS_DAYS: u32 = 30;
@@ -122,6 +125,47 @@ fn stats_days(days: &str) -> Result<u32, String> {
         Ok(days) if days > 0 => Ok(days),
         _ => Err(format!("{days} isn't a number of days (1 or more)")),
     }
+}
+
+/// Parses the flags after `logs stats`: `[--days N] [--top N] [--all]`, also taking a
+/// positional number of days first for older scripts.
+fn parse_logs_stats(args: &[String]) -> Result<Command, String> {
+    let mut days = DEFAULT_STATS_DAYS;
+    let mut options = logs::StatsOptions::default();
+    let mut have_top = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => {
+                options.all = true;
+                i += 1;
+            }
+            "--days" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err("--days needs a number of days (1 or more)".into());
+                };
+                days = stats_days(value)?;
+                i += 2;
+            }
+            "--top" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err("--top needs a number of signatures (0 for all)".into());
+                };
+                options.top = value.parse::<usize>().map_err(|_| format!("{value} isn't a number of signatures (0 or more)"))?;
+                have_top = true;
+                i += 2;
+            }
+            value if i == 0 && !value.starts_with("--") => {
+                days = stats_days(value)?;
+                i += 1;
+            }
+            other => return Err(format!("unknown logs stats option: {other}")),
+        }
+    }
+    if options.all && !have_top {
+        options.top = 0;
+    }
+    Ok(Command::LogStats { days, options })
 }
 
 fn parse_args() -> Result<(PathBuf, Command), String> {
@@ -152,12 +196,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<(PathBuf, Command), S
         [cmd] if cmd == "logs" => Command::ListLogs,
         [cmd, sub] if cmd == "logs" && sub == "list" => Command::ListLogs,
         [cmd, sub, id] if cmd == "logs" && sub == "show" => Command::ShowLog(id.clone()),
-        [cmd, sub] if cmd == "logs" && sub == "stats" => Command::LogStats(DEFAULT_STATS_DAYS),
-        [cmd, sub, flag] if cmd == "logs" && sub == "stats" && flag == "--days" => {
-            return Err("--days needs a number of days (1 or more)".into());
-        }
-        [cmd, sub, flag, days] if cmd == "logs" && sub == "stats" && flag == "--days" => Command::LogStats(stats_days(days)?),
-        [cmd, sub, days] if cmd == "logs" && sub == "stats" => Command::LogStats(stats_days(days)?),
+        [cmd, sub, rest @ ..] if cmd == "logs" && sub == "stats" => parse_logs_stats(rest)?,
         [cmd] if cmd == "connections" => Command::Connections(30),
         [cmd, days] if cmd == "connections" => Command::Connections(days.parse().map_err(|_| format!("{days} isn't a number of days"))?),
         [cmd] if cmd == "imports" => Command::ListImports,
@@ -220,9 +259,9 @@ fn main() -> ExitCode {
             print!("{}", logs::listing(&logs::list(&config.logs_dir)));
             return ExitCode::SUCCESS;
         }
-        Command::LogStats(days) => {
+        Command::LogStats { days, options } => {
             let reports = logs::list(&config.logs_dir);
-            print!("{}", logs::stats(&reports, &config.logs_dir, *days, &logs::today()));
+            print!("{}", logs::stats(&reports, &config.logs_dir, *days, &logs::today(), *options));
             return ExitCode::SUCCESS;
         }
         Command::ShowLog(id) => {
@@ -299,7 +338,7 @@ fn main() -> ExitCode {
             }
         }
         Command::ListImports | Command::UndoImport(_) => imports(&config, &accounts, &command),
-        Command::ListLogs | Command::LogStats(_) | Command::ShowLog(_) | Command::Update { .. } => ExitCode::SUCCESS,
+        Command::ListLogs | Command::LogStats { .. } | Command::ShowLog(_) | Command::Update { .. } => ExitCode::SUCCESS,
     }
 }
 
@@ -739,24 +778,36 @@ mod tests {
         assert!(password_from(&b""[..]).is_err());
     }
 
-    fn logs_stats_days(args: &[&str]) -> Option<u32> {
+    fn logs_stats(args: &[&str]) -> Option<(u32, logs::StatsOptions)> {
         match parsed(args) {
-            Ok(Command::LogStats(days)) => Some(days),
+            Ok(Command::LogStats { days, options }) => Some((days, options)),
             _ => None,
         }
     }
 
     #[test]
     fn logs_stats_takes_a_positive_number_of_days() {
-        assert_eq!(logs_stats_days(&["logs", "stats"]), Some(30));
-        assert_eq!(logs_stats_days(&["logs", "stats", "--days", "7"]), Some(7));
-        assert_eq!(logs_stats_days(&["--config", "x.toml", "logs", "stats", "--days", "1"]), Some(1));
-        assert_eq!(logs_stats_days(&["logs", "stats", "14"]), Some(14));
+        let defaults = logs::StatsOptions::default();
+        assert_eq!(logs_stats(&["logs", "stats"]), Some((30, defaults)));
+        assert_eq!(logs_stats(&["logs", "stats", "--days", "7"]), Some((7, defaults)));
+        assert_eq!(logs_stats(&["--config", "x.toml", "logs", "stats", "--days", "1"]), Some((1, defaults)));
+        assert_eq!(logs_stats(&["logs", "stats", "14"]), Some((14, defaults)));
+        assert_eq!(logs_stats(&["logs", "stats", "--all"]), Some((30, logs::StatsOptions { all: true, top: 0 })));
+        assert_eq!(logs_stats(&["logs", "stats", "--top", "5"]), Some((30, logs::StatsOptions { all: false, top: 5 })));
+        assert_eq!(logs_stats(&["logs", "stats", "--all", "--top", "5"]), Some((30, logs::StatsOptions { all: true, top: 5 })));
+        assert_eq!(
+            logs_stats(&["--config", "x.toml", "logs", "stats", "--days", "7", "--top", "50", "--all"]),
+            Some((7, logs::StatsOptions { all: true, top: 50 }))
+        );
         assert!(parsed(&["logs", "stats", "--days"]).is_err());
         assert!(parsed(&["logs", "stats", "--days", "0"]).is_err());
         assert!(parsed(&["logs", "stats", "--days", "x"]).is_err());
         assert!(parsed(&["logs", "stats", "--days", "-1"]).is_err());
         assert!(parsed(&["logs", "stats", "0"]).is_err());
         assert!(parsed(&["logs", "stats", "tomorrow"]).is_err());
+        assert!(parsed(&["logs", "stats", "--top"]).is_err());
+        assert!(parsed(&["logs", "stats", "--top", "x"]).is_err());
+        assert!(parsed(&["logs", "stats", "--top", "-1"]).is_err());
+        assert!(parsed(&["logs", "stats", "--bogus"]).is_err());
     }
 }

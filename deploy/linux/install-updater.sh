@@ -49,6 +49,7 @@ if [ -z "$release" ]; then release="$("$program/crosscom-server" --version 2>/de
 text="$(cat "$here/update.sh.in")"
 sub() { text="${text//@$1@/$2}"; }
 sub PROGRAM_DIR "$program"; sub STATE_DIR "$state"; sub STATUS_DIR "$status"; sub ETC_DIR "$etc"
+sub NEEDRESTART_DIR "$root/etc/needrestart/conf.d"
 sub SERVICE "cross-com.service"; sub HEALTH_URL "$health"; sub DOWNLOAD_BASE "$base"; sub ASSET "crosscom-server-linux-x86_64"
 sub SYSTEMCTL "$systemctl_bin"; sub HEALTH_WAIT "$wait"
 text="${text//@RELEASE_KEY_PEM@/$pem}"

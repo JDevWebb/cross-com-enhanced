@@ -1,0 +1,7 @@
+[Unit]
+Description=Cross-Com alert for failed %i
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/cross-com-alert.env
+ExecStart=/opt/cross-com/alert.sh --unit %i

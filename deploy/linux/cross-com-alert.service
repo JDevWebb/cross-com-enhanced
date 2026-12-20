@@ -1,0 +1,7 @@
+[Unit]
+Description=Cross-Com coordinator, backup and service alert check
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/cross-com-alert.env
+ExecStart=/opt/cross-com/alert.sh

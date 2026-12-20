@@ -6,6 +6,7 @@
 //! its own, over HTTPS (`crosscom_client_common::http`). Nothing waits on it. A run the server
 //! doesn't take stays pending for the next start; a refusal for not being signed in is quiet.
 
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Mutex;
@@ -27,6 +28,23 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 static SIGNED_IN: OnceLock<Mutex<mpsc::Sender<()>>> = OnceLock::new();
 
+/// The in-game DLL can't know a run's exit code: it didn't start the game (the launcher does
+/// that, or nobody did). Its uploads say so rather than leaving `exit_reason` blank.
+fn upload_meta(account: &str, os: Option<String>, game_dir: &Path) -> runs::Meta {
+    runs::Meta {
+        account: account.to_owned(),
+        client: env!("CROSSCOM_RELEASE").into(),
+        launcher: None,
+        os,
+        exit: None,
+        exit_reason: None,
+        exit_reason_default: Some("no_launcher"),
+        gpu: system::gpu_adapter(),
+        mods: system::loaded_mods(game_dir),
+        wer: system::wer_summary(),
+    }
+}
+
 /// The game asked for its sign-in details.
 pub(crate) fn signing_in() {
     if let Some(tx) = SIGNED_IN.get().and_then(|t| t.lock().ok()) {
@@ -47,15 +65,7 @@ pub(crate) fn start(dir: PathBuf, config: &Config) {
         let _ = SIGNED_IN.set(Mutex::new(tx));
     }
     let private = runs::Private::of_this_pc(&config.username, &config.password);
-    let meta = runs::Meta {
-        account: config.username.clone(),
-        client: env!("CROSSCOM_RELEASE").into(),
-        launcher: None,
-        os: system::os_version(),
-        exit: None,
-        exit_reason: None,
-        exit_reason_default: None,
-    };
+    let meta = upload_meta(&config.username, system::os_version(), &dir);
     let spawned = std::thread::Builder::new().name("crosscom-logs".into()).spawn(move || {
         runs::prune(&dir);
         let Some(server) = server.filter(|_| send) else {
@@ -81,5 +91,21 @@ pub(crate) fn start(dir: PathBuf, config: &Config) {
     });
     if let Err(e) = spawned {
         warn!("Couldn't start sending the logs: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dll_uploads_say_why_the_exit_code_is_unknown() {
+        let meta = upload_meta("Kozak", None, Path::new("."));
+        assert_eq!(meta.account, "Kozak");
+        assert!(meta.launcher.is_none());
+        assert!(meta.exit.is_none() && meta.exit_reason.is_none());
+        assert_eq!(meta.exit_reason_default, Some("no_launcher"));
+        #[cfg(not(windows))]
+        assert!(meta.gpu.is_none() && meta.mods.is_none() && meta.wer.is_none());
     }
 }

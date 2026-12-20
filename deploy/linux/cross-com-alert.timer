@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Cross-Com alert check
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=10s
+Persistent=false
+Unit=cross-com-alert.service
+
+[Install]
+WantedBy=timers.target

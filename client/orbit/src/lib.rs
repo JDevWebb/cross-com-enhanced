@@ -166,6 +166,9 @@ fn start() {
     };
     let level = loaded.as_ref().ok().and_then(|c| c.log_level.clone());
     logging::init(&dir, "orbit", level.as_deref());
+    if let Some(mods) = crosscom_client_common::system::loaded_mods(&dir) {
+        log::info!("Loaded third-party modules: {mods}");
+    }
     let exe = std::env::current_exe()
         .ok()
         .and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned()))

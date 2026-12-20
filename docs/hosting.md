@@ -201,6 +201,10 @@ log_level = "info"
 # relay_all = false                  # every player's matches through the relay
 ```
 
+`reason_trace = false` turns off the game-side trace of which AI-library code ends a lobby for
+every player (the launcher passes the setting on). It is on (`true`) by default; turn it back on
+temporarily when diagnosing why lobbies or matches end.
+
 and run `target/release/crosscom-server --config crosscom-server.toml`. Port 80 needs root or, on
 Linux, `sudo setcap cap_net_bind_service=+ep target/release/crosscom-server`.
 
@@ -453,10 +457,18 @@ Docker volume), a folder a day: `<YYYY-MM-DD>/<report id>-<account>.log`, with a
 holding what the client said (account, client and launcher versions, DX11 or DX9, Windows
 version, the run's file name, the game's exit code: the launcher knows it on Windows, or why
 there isn't one (`X-Crosscom-Exit-Reason`: `no_launcher`, `relaunch_timeout`, `still_open`)),
-the client's address and when it came. `logs list` shows a crash's code in hex with what it
+the client's address and when it came. Optional diagnostic fields are the display adapter and
+driver version (`gpu`), loaded third-party module basenames (`mods`: `.asi` modules and DLLs
+from outside the game and Windows folders, names only) and the newest game WER summary from
+the last day (`wer`: event type, application/module names and versions, exception code and
+offset; no paths). The log body may end with a labelled, redacted section holding the last
+8 KiB of the launcher's `launcher.log`, attached when the run was sent. `logs list` shows a crash's code in hex with what it
 means (`0xC0000005 (crash: access violation)`), and an unknown code as `- (still_open)` when
 the report says why. Older pending runs the launcher sends in a later batch are `no_launcher`:
-it didn't watch them. A report ID
+it didn't watch them. The in-game client's own uploads (runs started without the launcher) say
+`no_launcher` too: it can't know the game's exit code. If the same run is uploaded twice, the
+first report is kept and metadata it lacked (such as the exit code and its reason) is filled in
+from the later upload. A report ID
 is the time it came (UTC) and six random hex digits: `20261115-123456-ab12cd`; the launcher shows
 the player the last one in its Settings, so they can tell you which is theirs. Logs older than
 `logs_keep_days` (30) are deleted as new ones come, and past `logs_max_mb` (2048) in all, the
@@ -476,11 +488,15 @@ docker compose -f docker/compose.yaml exec server /app/crosscom-server \
 
 (Without Docker: `crosscom-server --config crosscom-server.toml logs list`.) `logs show REPORT`
 prints the report's metadata first (account, client, launcher and exe versions, exit and its
-reason, address, run and size), then the log itself. The files are plain text in the volume too.
-`logs stats [--days N]` covers the last 30 UTC days by default and groups
-the reports by crash signature (exit code, top stack frame, last action, client version and
-exe), with counts per day and per version, the total without the signature's top outlier account,
-and the signatures that first appeared on the newest day.
+reason, GPU, mods, WER, address, run and size), then the log itself. The files are plain text in the volume too.
+`logs stats [--days N] [--top N] [--all]` covers the last 30 UTC days by default and groups
+the reports by crash signature (exit code and, when it is unknown, its reason; top stack frame,
+last action, client version and exe), with counts per day and per version, the total without the
+signature's top outlier account, and the signatures that first appeared on the newest day.
+Clean exits (`exit 0`) are counted in one summary line and hidden unless `--all` is passed;
+`--all` also lists every signature instead of the newest `--top N` (default 20; `--top 0` shows
+all). An unknown exit shows its reason when the report has one, such as
+`unknown (no_launcher)`. Log-upload bookkeeping lines don't count as the last action.
 
 **Turning it off.** `accept_logs = false` (`CROSSCOM_ACCEPT_LOGS=false`) and the server refuses
 them all (`403`). Players turn sending off in the launcher's Settings ("Send game logs to the
@@ -718,7 +734,10 @@ sudo deploy/linux/install-relay.sh --id relay-1 --public-ip 203.0.113.10 \
   `/etc/needrestart/conf.d/50-cross-com.conf` so `needrestart` doesn't restart `cross-com` (or
   `cross-com-coordinator`) after an unattended library upgrade: a restart would drop every
   match and bypass the coordinator rollout's wait. Those upgrades are taken at the next planned
-  restart; `needrestart -b` shows the restart list.
+  restart; `needrestart -b` shows the restart list. The root updater also writes this file after
+  a successful update when the updater itself was installed from this release; an updater
+  installed by an older release is not replaced by a server update, so re-run
+  `install-updater.sh` (or add the file) on nodes that upgraded in place.
 - **Firewall:** players need UDP `--ports` (21032-21047 by default). With ufw active, it adds
   one rule and records it, and `--uninstall` removes it. Otherwise it changes no firewall and
   prints the command to run. A node needs no HTTPS name, web server or reverse proxy, and the
@@ -884,6 +903,128 @@ docker compose -f docker/compose.yaml exec server /app/crosscom-server \
 Undoing an import puts the account's statistics back as they were before it (what they've played
 here since goes too), and lets them import again.
 
+## Backups
+
+A native Linux install keeps its state in two SQLite files:
+`/var/lib/cross-com-coordinator/coordinator.db` and `/var/lib/cross-com/crosscom.db`. Back them
+up with SQLite's online `.backup` rather than a plain file copy (the coordinator uses WAL).
+`deploy/linux/backup.sh` backs up both, plus `/var/lib/cross-com/coordinator-credentials`,
+`/var/lib/cross-com/relay-*.key` and `/etc/cross-com.toml`:
+
+```sh
+sudo install -m 700 deploy/linux/backup.sh /opt/cross-com/backup.sh
+sudo install -m 644 deploy/linux/cross-com-backup.service \
+  deploy/linux/cross-com-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cross-com-backup.timer
+```
+
+Every two hours (`:15`) it writes `/var/backups/cross-com/<UTC stamp>/` with those eight files and
+keeps the newest 48 complete snapshots (about four days). Each SQLite backup waits on a lock
+(busy timeout and retries), is checked with `PRAGMA quick_check`, and is written into a hidden
+temporary directory that is renamed only when complete; a failed run leaves no partial snapshot
+and incomplete ones are removed. The snapshots are root-only (`700` directories, `600` files)
+because they contain the server's credentials and relay keys. The coordinator's join token is
+not in its database (only its hash is kept): store the token separately.
+
+**Off-site copy.** When `/etc/5th-echelon/backup.env` is readable and `rclone` is installed at
+`/usr/local/bin/rclone`, the script mirrors `/var/backups/cross-com` to
+`R2:<BACKUP_R2_BUCKET>/cross-com/<BACKUP_NAME>` using that file's existing R2 credentials (they
+are shared with the host's 5th Echelon backup only by reading the same environment). To use
+another environment file set `CROSSCOM_BACKUP_ENV`; it needs `BACKUP_R2_ENDPOINT`,
+`BACKUP_R2_BUCKET`, `BACKUP_R2_ACCESS_KEY_ID`, `BACKUP_R2_SECRET_ACCESS_KEY` and optionally
+`BACKUP_NAME`. The mirror is **not encrypted** by this script: keep the bucket private or add
+encryption, since the snapshots hold credentials. A failed mirror leaves the local snapshot in
+place and fails the unit, so it shows in `systemctl --failed`.
+
+**Health check.** `deploy/linux/health-check.sh` with `cross-com-health.service` and
+`cross-com-health.timer` (hourly) reports failed Cross-Com units, inactive services, a backup
+older than three hours, or an incomplete snapshot: it logs to the journal and exits non-zero, so
+the failed service is visible in `systemctl --failed`. Install it beside the updater:
+
+```sh
+sudo install -m 700 deploy/linux/health-check.sh /opt/cross-com/health-check.sh
+sudo install -m 644 deploy/linux/cross-com-health.service \
+  deploy/linux/cross-com-health.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cross-com-health.timer
+```
+
+It has no external notification channel of its own.
+
+**Restoring.** Test a restore from a copy first, then stop the service, replace its database with
+the snapshot's file under the service account's ownership, and remove any stale `-wal`/`-shm`
+files before starting it again:
+
+```sh
+sudo systemctl stop cross-com
+sudo cp -p /var/lib/cross-com/crosscom.db /var/lib/cross-com/crosscom.db.before-restore
+sudo install -o crosscom -g crosscom -m 640 \
+  /var/backups/cross-com/<stamp>/crosscom.db /var/lib/cross-com/crosscom.db
+sudo systemctl start cross-com
+```
+
+Do the same for `cross-com-coordinator` with `/var/lib/cross-com-coordinator/coordinator.db`
+(owned by `crosscom-coord`), removing its `coordinator.db-wal` and `coordinator.db-shm`. Check a
+snapshot with `sqlite3 <file> 'PRAGMA integrity_check;'`, or run `crosscom-coordinator --db
+<copy> status` on a copy. `scripts/backup-test.sh` exercises the script in temporary folders,
+including a held SQLite lock and failure cleanup. On a Docker install, back up the volume holding
+`crosscom.db` and the coordinator database the same way.
+
+## Monitoring and alerts
+
+`crosscom-coordinator --db /var/lib/cross-com-coordinator/coordinator.db status --json` prints
+the same local admin status as `status`, as JSON for scripts. It reads the database directly
+(there is no HTTP endpoint), includes every server and the signed releases, and always includes
+counters that are zero:
+
+- `rollout`: `stage`, `target`, `previous`, `stage_since`, `paused`, `pinned`, `rollback`, `note`.
+- `summary`: `servers`, `fresh`, `stale`, `never_seen`, `link_flaps`, `links_down`,
+  `updater_failures`.
+- `servers[]`: `id`, `fresh`, `seen_seconds_ago` (null when never seen), `last_seen`, `version`,
+  `auto_update`, `players`, `relay_ports`, `role`, `role_seen`, `region`, `pinned_ip`, `ports`,
+  `enabled`, `protocol`, `link_flaps`, `link` (`up`, `protocol`, `flaps`, `at`, `fresh` or null)
+  and `updater` (`state`, `version`, `at`, `cleared_at`, `failed` or null). `updater.failed` is
+  true for a `failed` or `rolled-back` report an admin hasn't cleared with `retry`.
+- `generated_at` and `fresh_seconds` (180): a member is fresh when its `last_seen` is within that
+  many seconds.
+
+`deploy/linux/alert.sh` runs minute by minute from `cross-com-alert.timer` and logs problems to
+standard error and the journal, exiting 1 so `systemctl --failed` shows them. It checks:
+
+- every member is fresh and its heartbeat is no more than `CROSSCOM_ALERT_STALE_SECONDS` old
+  (default 90; a member not seen is also reported);
+- no relay link has flaps above 0 or is down;
+- no updater state is `failed`/`rolled-back` without an admin clearing it;
+- `cross-com-backup.service` isn't failed, the newest snapshot is under 3 hours old, every
+  timestamped snapshot has both databases, and the backup filesystem has at least
+  `CROSSCOM_ALERT_DISK_MIN_MB` MiB free (default 512);
+- neither `cross-com` nor `cross-com-coordinator` changed PID (or stopped) since the previous
+  check: PIDs are remembered in `/run/cross-com-alert.state`; the first run only records them,
+  and a manual restart also alerts once.
+
+Install it beside the other scripts and enable its timer:
+
+```sh
+sudo install -m 700 deploy/linux/alert.sh /opt/cross-com/alert.sh
+sudo install -m 644 deploy/linux/cross-com-alert.service \
+  deploy/linux/cross-com-alert.timer deploy/linux/cross-com-alert@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now cross-com-alert.timer
+```
+
+`cross-com-backup.service` has `OnFailure=cross-com-alert@%n.service`, so a failed backup also
+runs the same check immediately with `--unit` naming it (reinstall the backup unit from this
+release to pick that up). There is no built-in email or webhook: a systemd failure and the
+journal are the default signals. Put `CROSSCOM_ALERT_HOOK=/path/to/program` in
+`/etc/cross-com-alert.env` (the units read it when present) to have an executable program
+receive the alert message on its standard input once; a wrapper can forward it to your
+notifier. Other settings: `CROSSCOM_COORDINATOR` (the coordinator binary, default
+`crosscom-coordinator`), `CROSSCOM_COORDINATOR_DB`, `CROSSCOM_BACKUP_ROOT`, and
+`CROSSCOM_ALERT_STATUS_FILE` to read a synthetic or saved status JSON instead of asking the
+coordinator. `scripts/alert-test.sh` exercises healthy and failing statuses, backups, disk space
+and restarts with temporary files.
+
 ## Checking it works
 
 `crosscom-testbot` signs in the way the game does and checks each step:
@@ -947,6 +1088,11 @@ tried again for an hour. It never installs an older release than the one running
 copy for 14 days (`update 0.1.9 --rollback`), and never one below `/etc/cross-com/min-release`
 (the release before the last update). `/api/info` shows `updates` with how the last one went.
 `scripts/updater-test.sh` checks all of this against fake releases.
+
+After a successful update it also writes `/etc/needrestart/conf.d/50-cross-com.conf` when that
+directory exists (see "OS library upgrades" in [The relay](#the-relay)), so an unattended OS
+library upgrade doesn't restart the server. The updater script itself is installed once by
+`install-updater.sh`; re-run that from the new release to update the updater on a host.
 
 ### Being part of a network
 

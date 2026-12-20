@@ -26,7 +26,7 @@ release() { # VERSION [KEY] [SERVES_AS]
 
 # The machine: /opt/cross-com with 0.1.9, a fake systemctl that restarts a tiny web server which
 # answers /api/info with what the installed program says it serves.
-mkdir -p "$t/root/opt/cross-com" "$t/root/var/lib/cross-com" "$t/bin"
+mkdir -p "$t/root/opt/cross-com" "$t/root/var/lib/cross-com" "$t/bin" "$t/root/etc/needrestart/conf.d"
 printf '#!/usr/bin/env bash\n# SERVES=0.1.9\n' >"$t/root/opt/cross-com/crosscom-server"; chmod 755 "$t/root/opt/cross-com/crosscom-server"
 cat >"$t/info.py" <<PY
 import http.server, re, sys
@@ -65,6 +65,8 @@ check "a signed release installs"        '[ "$(state)" = ok ] && [ "$(now_runs)"
 check "the request is taken"             '[ ! -e "$req" ]'
 check "the old program is kept"          '[ "$(cat "$t/root/opt/cross-com/previous/release")" = 0.1.9 ]'
 check "no release below the old one"     '[ "$(cat "$t/root/etc/cross-com/min-release")" = 0.1.9 ]'
+check "the needrestart guard is written" '[ -f "$t/root/etc/needrestart/conf.d/50-cross-com.conf" ] && grep -q "override_rc.*cross-com" "$t/root/etc/needrestart/conf.d/50-cross-com.conf"'
+printf '# custom guard note\n' >"$t/root/etc/needrestart/conf.d/50-cross-com.conf"
 
 release 0.3.0 "$t/other.pem"; ask 0.3.0
 check "another key's signature is refused" '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.2.0 ]'
@@ -79,7 +81,7 @@ ask 0.4.0
 check "a failed release isn't tried again at once"  'grep -q "not trying again" "$t/out"'
 
 # A validly signed bundle served under another release's tag (the version is part of what's signed).
-release 0.5.0; cp -r "$t/dl/v0.5.0" "$t/dl/v0.5.1"; ask 0.5.1
+release 0.5.0; cp -R "$t/dl/v0.5.0" "$t/dl/v0.5.1"; ask 0.5.1
 check "a signed release replayed under another version is refused" '[ "$(state)" = failed ] && [ "$(now_runs)" = 0.2.0 ] && grep -q "isn.t signed by the release key for 0.5.1" "$t/out"'
 
 # Requests that aren't a plain release number are thrown away.
@@ -105,6 +107,7 @@ check "an older release is refused"      '[ "$(state)" = failed ] && [ "$(now_ru
 sed -i 's/SERVES=down/SERVES=0.2.0/' "$t/root/opt/cross-com/previous/crosscom-server"; rm -f "$t/root/var/lib/cross-com-update/failed-0.2.0"
 ask 0.2.0
 check "the kept copy can be put back"    '[ "$(state)" = ok ] && [ "$(now_runs)" = 0.2.0 ]'
+check "an existing needrestart file is left alone" '[ "$(cat "$t/root/etc/needrestart/conf.d/50-cross-com.conf")" = "# custom guard note" ] && grep -q "doesn.t keep needrestart off" "$t/out"'
 
 ln -s /etc/passwd "$req"; "$up" >/dev/null 2>&1
 check "a request that's a link is removed" '[ ! -e "$req" ] && [ ! -L "$req" ] && [ "$(now_runs)" = 0.2.0 ]'

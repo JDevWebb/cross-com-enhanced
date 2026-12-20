@@ -179,6 +179,13 @@ Antivirus programs, Microsoft Defender included, flag `crosscom-launcher.exe` or
 
 After each game you play online, the game's log from that run (`crosscom.log`, next to the game) is sent to the server you played on, so its host can see what went wrong. Before it's sent, your Windows user name and the game's sign-in token are taken out. The server takes logs only from players who have signed in to it from that PC, and keeps them for a limited time.
 
+The report also carries a few diagnostics about the PC and the launcher:
+
+- the graphics adapter's name and driver version;
+- the newest Windows Error Reporting summary for the game from the last 24 hours, if there is one: event type, application and fault-module names and versions, exception code and offset (never paths);
+- when the in-game client uploads the run, the names (not paths) of loaded `.asi` modules and of DLLs loaded from outside the game's and Windows' folders;
+- the end (last 8 KiB) of the launcher's own log (`%APPDATA%\Cross-Com\launcher.log`), attached when a run is sent. It records what the launcher did (Play, the game's exit, imports, and where it closed if it did) and holds no passwords or tokens. The same Windows-user-name and token redaction runs over it.
+
 If PunkBuster, the game's anti-cheat, wrote its own logs during that run, the end of them goes with it: its client log (`pbcl.log`) and, if you hosted, its newest server log. They say why it kicked someone. Other players' internet addresses and PunkBuster IDs in them are taken out, and so is your CD key.
 
 The log also records how the game's own lobby handling went, so that players who are turned away from a lobby, or who leave one within seconds, can be told apart from players who simply left: when the game removes someone from its lobby and with which code, how many open places and members the lobby had at that moment, how the first steps of a joining player's connection went and when, and, every half minute, how many messages of each kind the game sent to the other players (counts and sizes only, not what was in them). It holds no other player's internet address, name or ID. It is part of the same log and goes where the log goes; turning the log off (below) stops it too, and the game's `crosscom.log` keeps it either way.
@@ -187,7 +194,7 @@ The launcher asks GitHub for the latest release when it starts and every few hou
 
 When you [host a server](#host-a-server) for **anyone on the internet**, the launcher asks the community test network to check your server from outside: it sends only your server's port numbers, and the network sees your internet address (as for any connection) and tries those ports at it, once. Hosting for your network and VPN alone asks nothing.
 
-**Settings › Logs › Send game logs after each game** turns it off. The logs stay in the game's `logs` folder either way, so you can still attach them to a report.
+**Settings › Logs › Send game logs after each game** turns it all off: no run, launcher-log tail or diagnostic metadata is sent. The logs stay in the game's `logs` folder either way, so you can still attach them to a report.
 
 While you play online, the client also tells the server about your router: your PC's address on your home network, the port your router forwards to the game (if it does) and how it handles ports. The server gives the forwarded port to the players in your matches, the same way it already gives them your internet address. It also records how each join into a match went: how long the player stayed and both players' router details, by account and without addresses, kept for 90 days, so the server's host can see how often players can't reach each other. **Settings › Network** turns port forwarding off, and with it the router report. The connection test sends the same details, once, when you run it.
 

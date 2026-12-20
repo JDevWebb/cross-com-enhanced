@@ -459,6 +459,9 @@ pub fn send(game_dir: &Path, launcher: &str, exit: Option<(String, Exit)>) -> Ou
         exit: exit_code,
         exit_reason,
         exit_reason_default: Some(ExitReason::NoLauncher.as_str()),
+        gpu: system::gpu_adapter(),
+        mods: None,
+        wer: system::wer_summary(),
     };
     // Only the runs played on this server, as this account: the password hidden is theirs.
     let (sent, refused) = runs::send_pending(game_dir, &host, &private, &meta, |body, headers| post(&host, headers, body));

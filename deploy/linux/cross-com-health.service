@@ -1,0 +1,7 @@
+[Unit]
+Description=Cross-Com backup and service health check
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/cross-com/health-check.sh

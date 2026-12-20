@@ -11,6 +11,7 @@ PROGRAM_DIR='@PROGRAM_DIR@'     # crosscom-server and release, and previous/
 STATE_DIR='@STATE_DIR@'         # the server's folder: update-request is written here
 STATUS_DIR='@STATUS_DIR@'       # root's: update-status.json and what failed
 ETC_DIR='@ETC_DIR@'             # root's: min-release
+NEEDRESTART_DIR='@NEEDRESTART_DIR@' # where needrestart reads drop-in settings
 SERVICE='@SERVICE@'
 HEALTH_URL='@HEALTH_URL@'
 DOWNLOAD_BASE='@DOWNLOAD_BASE@'
@@ -68,6 +69,35 @@ if [ -e "$failed" ] && [ $(( $(now) - $(stat -c %Y "$failed") )) -lt $RETRY_AFTE
 fi
 
 fail() { : >"$failed"; status failed "$wanted" "$1"; exit 0; }
+
+# A needrestart run mustn't restart the server: a restart drops every match and bypasses the
+# coordinator rollout's wait-until-empty guarantee. install-relay.sh writes this file on a fresh
+# install; nodes updated in place didn't get it from the installer, so the updater writes it too.
+ensure_needrestart_guard() {
+  [ -d "$NEEDRESTART_DIR" ] || return 0
+  local conf="$NEEDRESTART_DIR/50-cross-com.conf"
+  if [ -e "$conf" ] || [ -L "$conf" ]; then
+    if [ -L "$conf" ] || ! grep -q 'override_rc.*cross-com' "$conf" 2>/dev/null; then
+      echo "cross-com-update: warning: $conf exists but doesn't keep needrestart off Cross-Com; not changed" >&2
+    fi
+    return 0
+  fi
+  if cat >"$conf.new" <<'EOF'
+# Cross-Com: don't let an unattended OS library upgrade restart the server; a restart drops
+# matches and bypasses the coordinator's rollout. Take the update at the next planned restart.
+$nrconf{override_rc}{qr(^cross-com)} = 0;
+EOF
+  then
+    if chmod 644 "$conf.new" && mv -f "$conf.new" "$conf"; then
+      echo "cross-com-update: wrote $conf: needrestart won't restart cross-com"
+    else
+      echo "cross-com-update: warning: couldn't put $conf in place" >&2
+      rm -f "$conf.new" 2>/dev/null || true
+    fi
+  else
+    echo "cross-com-update: warning: couldn't write $conf (needrestart may restart cross-com)" >&2
+  fi
+}
 
 # The release: the checksums and their signature, then the program.
 if [ "$rollback" -eq 1 ]; then
@@ -129,6 +159,7 @@ for _ in $(seq 1 "$HEALTH_WAIT"); do
 done
 
 if [ "$healthy" -eq 1 ]; then
+  ensure_needrestart_guard
   if [ "$rollback" -eq 1 ]; then
     : >"$STATUS_DIR/failed-$current"
     rm -rf "$PROGRAM_DIR/previous" "$PROGRAM_DIR/rollback-from"

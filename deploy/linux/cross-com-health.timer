@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Cross-Com backup and service health check
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=30s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
