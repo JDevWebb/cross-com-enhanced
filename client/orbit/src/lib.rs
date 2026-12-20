@@ -12,6 +12,8 @@ mod crash;
 #[cfg(windows)]
 mod dll;
 #[cfg(any(test, windows))]
+mod fov;
+#[cfg(any(test, windows))]
 mod host_address;
 #[cfg(any(test, windows))]
 mod host_header;
@@ -236,6 +238,7 @@ fn start() {
     route_dial::install();
     logs::start(dir, config());
     overlay::start(config());
+    fov::install(config());
     // The router's forward for the game's peer-to-peer port, on a thread of its own.
     if let Some(config) = CONFIG.get().filter(|c| c.port_forwarding) {
         if let Some(server) = config.server.clone().filter(|s| crosscom_client_net::keep::wanted(s)) {

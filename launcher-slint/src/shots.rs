@@ -69,6 +69,7 @@ fn ready() -> core::Info {
         dx9: false,
         overlay: true,
         overlay_key: "F5".into(),
+        fov_scale: 100,
         min_players: core::DEFAULT_MIN_PLAYERS,
         send_logs: true,
         port_forwarding: true,
@@ -203,6 +204,7 @@ fn settings(w: &AppWindow) {
     w.set_opt_dx9(view.dx9);
     w.set_opt_overlay(view.overlay);
     w.set_opt_overlay_key(view.overlay_key);
+    w.set_opt_fov_scale(view.fov_scale);
     w.set_opt_send_logs(view.send_logs);
     w.set_opt_port_forwarding(view.port_forwarding);
     w.set_opt_punkbuster_off(view.punkbuster_off);

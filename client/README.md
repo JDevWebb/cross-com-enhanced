@@ -14,12 +14,15 @@ Both read `crosscom.toml` ([example](crosscom.example.toml)) and log to `crossco
 F5 (or `overlay_key`, F1 to F12) opens a panel over the game; it or Esc closes it. While it's open the game gets no mouse or keyboard. Its pages:
 
 - **Server**: the address from `crosscom.toml`, whether it answers, its version and how many players are online.
+- **Video**: the field of view, from the game's own (100%) to 175%. It applies at once and is saved to `crosscom.toml` (`fov_scale`); zoomed views such as the sniper scope stay as the game has them.
 - **News**: the server's news.
 - **Leaderboards**: every player on the server, by mode (All, Conflict, Decoy, Saboteur, Siege, Stockade, Takeover): wins, losses, kills, deaths, objectives and time played. Your own row is highlighted. The game's own Leaderboards screen (friends only) can't be opened on PC.
 - **Account**: the account the game signs in with.
 - **Help**: the keys, and how to report a problem.
 
 Toasts in the top-right corner say when the game signs in ("Cross-Com: signed in as NAME"), when the server stops answering, and when there's news.
+
+The field of view is the one display setting the game has no option for. The launcher's and the overlay's slider set `fov_scale` in `crosscom.toml`; `ubiorbitapi_r2_loader.dll` then scales the fov the game's renderer stores, so what it draws and what it culls agree. Only a view whose fov is at least 0.6 rad is scaled (the game's own threshold), which leaves the sniper scope's 0.1047 alone. The game's own view varies with the scene (about 35° to 45° vertically), and the 3D menus scale with it too.
 
 The server's details come from `GET https://<server>/api/info` (over HTTPS; plain HTTP only for a server set up by a private address without HTTPS, see `client/common/src/http.rs`), asked every minute on a thread of its own. Drawing uses [hudhook](https://github.com/veeenu/hudhook) (patched, in `vendor/hudhook`) and Dear ImGui over the game's DirectX 11 or 9 frames, by the exe's name. It starts 10 s after the game does, as hooking earlier can stop a fullscreen game from starting. If it can't hook (no DirectX device it can use, a library missing) it says why in `crosscom.log` and the game runs without it. `overlay = false` turns it off: nothing is hooked and no requests are made.
 

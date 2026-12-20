@@ -78,6 +78,7 @@ static WINDOW_MOUSE: AtomicBool = AtomicBool::new(false);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Server,
+    Video,
     Lobby,
     News,
     Leaderboards,
@@ -85,8 +86,9 @@ enum Tab {
     Help,
 }
 
-const TABS: [(Tab, &str); 6] = [
+const TABS: [(Tab, &str); 7] = [
     (Tab::Server, "Server"),
+    (Tab::Video, "Video"),
     (Tab::Lobby, "Lobby"),
     (Tab::News, "News"),
     (Tab::Leaderboards, "Leaderboards"),
@@ -130,6 +132,8 @@ pub(super) struct Overlay {
     board_mode: usize,
     board_asked: Option<(usize, Instant)>,
     toasts: Vec<ShownToast>,
+    /// What saving the field of view said (empty: not tried yet).
+    fov_said: String,
     /// The overlay stopped drawing after a panic.
     broken: bool,
     first_frame: bool,
@@ -158,6 +162,7 @@ impl Overlay {
             board_mode: 0,
             board_asked: None,
             toasts: vec![ShownToast { toast: hint, since: None }],
+            fov_said: String::new(),
             broken: false,
             first_frame: true,
         }
@@ -260,6 +265,7 @@ impl Overlay {
                 self.tabs(ui);
                 ui.child_window("##crosscom-page").border(false).build(|| match self.tab {
                     Tab::Server => self.server_page(ui),
+                    Tab::Video => self.video_page(ui),
                     Tab::Lobby => self.lobby_page(ui),
                     Tab::News => self.news_page(ui),
                     Tab::Leaderboards => self.leaderboards_page(ui),
@@ -284,8 +290,19 @@ impl Overlay {
     }
 
     fn tabs(&mut self, ui: &Ui) {
-        let width = self.px(124.0);
-        for (i, (tab, name)) in TABS.into_iter().enumerate() {
+        // Each tab as wide as its name needs (7 of them no longer fit the old fixed 124 px).
+        // If that's still too wide for the panel, all are narrowed in proportion.
+        let spacing = self.px(10.0);
+        let pad = self.px(24.0);
+        let mut widths: Vec<f32> = TABS.iter().map(|(_, name)| ui.calc_text_size(name)[0] + pad).collect();
+        let total: f32 = widths.iter().sum::<f32>() + spacing * (widths.len().saturating_sub(1)) as f32;
+        let avail = ui.content_region_avail()[0];
+        if total > avail && total > 0.0 {
+            for width in &mut widths {
+                *width *= avail / total;
+            }
+        }
+        for (i, ((tab, name), width)) in TABS.into_iter().zip(widths).enumerate() {
             if i > 0 {
                 ui.same_line();
             }
@@ -304,6 +321,63 @@ impl Overlay {
         ui.spacing();
         ui.separator();
         ui.spacing();
+    }
+
+    /// The field of view. The game has no setting of its own: the client scales what its
+    /// renderer projects (the same `fov_scale` the launcher writes into crosscom.toml).
+    fn video_page(&mut self, ui: &Ui) {
+        self.strong(ui, FG, "FIELD OF VIEW");
+        ui.spacing();
+        let _t = ui.push_style_color(StyleColor::Text, SOFT);
+        ui.text_wrapped(
+            "The game has no field-of-view option. The Cross-Com client widens what its renderer draws: \
+             100% is the game's own view, 175% is 1.75 times it. Where the game's view is 45° vertically \
+             (about 73° across at 16:9), 175% makes it 78.8° (about 111° across); the game's own view \
+             varies a little with the scene. Applies at once, in every mode. Zoomed views, such as the \
+             sniper scope, stay as the game has them.",
+        );
+        ui.spacing();
+        let min = i32::from(crosscom_client_common::config::MIN_FOV_SCALE);
+        let max = i32::from(crosscom_client_common::config::MAX_FOV_SCALE);
+        let mut value = i32::from(crate::fov::percent());
+        let changed = ui.slider_config("##crosscom-fov", min, max).display_format("%d%%").build(&mut value);
+        if changed {
+            crate::fov::set_percent(u16::try_from(value).unwrap_or(100));
+        }
+        let saved = ui.is_item_deactivated_after_edit();
+        let percent = crate::fov::percent();
+        ui.spacing();
+        self.label(ui, "Now");
+        ui.text_colored(FG, format!("{percent}% of the game's own view"));
+        ui.spacing();
+        if ui.small_button("Reset to 100%") {
+            crate::fov::set_percent(100);
+            self.save_fov(100);
+        } else if saved {
+            self.save_fov(percent);
+        }
+        if !self.fov_said.is_empty() {
+            ui.spacing();
+            let _t = ui.push_style_color(StyleColor::Text, SOFT);
+            ui.text_wrapped(&self.fov_said);
+        }
+    }
+
+    /// Writes the field-of-view choice into crosscom.toml, so the launcher and the next run
+    /// have it, and says what came of it.
+    fn save_fov(&mut self, percent: u16) {
+        let saved = crosscom_client_common::game_dir()
+            .ok_or_else(|| "the game's folder wasn't found".to_owned())
+            .and_then(|dir| {
+                crosscom_client_common::config::save_fov_scale(&dir, percent).map_err(|e| {
+                    error!("Couldn't save the field of view: {e}");
+                    e.to_string()
+                })
+            });
+        self.fov_said = match saved {
+            Ok(()) => format!("Saved {percent}% to crosscom.toml."),
+            Err(e) => format!("The field of view couldn't be saved: {e}"),
+        };
     }
 
     fn label(&self, ui: &Ui, text: &str) {

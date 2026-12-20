@@ -127,6 +127,8 @@ pub struct Info {
     /// The in-game overlay, and the key that opens it (`F1` to `F12`).
     pub overlay: bool,
     pub overlay_key: String,
+    /// The field of view, as a percentage of the game's own (100 to 175; 100 is the game's).
+    pub fov_scale: u16,
     /// Send the game's logs to the server after each game.
     pub send_logs: bool,
     /// Ask the router to forward the game's port while it runs.
@@ -185,6 +187,8 @@ pub struct Options {
     pub dx9: bool,
     pub overlay: bool,
     pub overlay_key: String,
+    /// The field of view, as a percentage of the game's own (100 to 175).
+    pub fov_scale: u16,
     pub send_logs: bool,
     pub port_forwarding: bool,
     pub punkbuster_off: bool,
@@ -350,6 +354,7 @@ impl Launcher {
             dx9: prefs.dx9,
             overlay: overlay.on,
             overlay_key: overlay.key,
+            fov_scale: config.fov_scale,
             send_logs: config.send_logs,
             port_forwarding: config.port_forwarding,
             punkbuster_off: config.punkbuster_off,
@@ -508,6 +513,9 @@ impl Launcher {
                 config.send_logs = options.send_logs;
                 config.port_forwarding = options.port_forwarding;
                 config.punkbuster_off = options.punkbuster_off;
+                config.fov_scale = options
+                    .fov_scale
+                    .clamp(crosscom_client_common::config::MIN_FOV_SCALE, crosscom_client_common::config::MAX_FOV_SCALE);
                 config.quick_match_min_players = Some(options.min_players.clamp(crosscom_client_common::config::MIN_QUICK_MATCH_PLAYERS, 12));
                 let overlay = settings::Overlay {
                     on: options.overlay,
@@ -1231,6 +1239,7 @@ mod tests {
             dx9: false,
             overlay: true,
             overlay_key: "F5".into(),
+            fov_scale: 100,
             min_players: DEFAULT_MIN_PLAYERS,
             send_logs: true,
             port_forwarding: true,

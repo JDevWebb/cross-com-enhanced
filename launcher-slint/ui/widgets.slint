@@ -647,3 +647,92 @@ export component GroupLabel inherits VerticalLayout {
     Caps { text: root.text.to-uppercase(); }
     Rectangle { height: 1px; background: Theme.line; }
 }
+
+// A slider for a whole number in a range (the field of view). Dragged with the mouse, or with
+// the arrow keys when it has the focus; Home and End go to the ends.
+export component Slider inherits Rectangle {
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <int> step: 1;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in-out property <int> value: 0;
+    callback changed(int);
+    forward-focus: fs;
+
+    height: 28px;
+    width: 260px;
+    opacity: enabled ? 1 : 0.45;
+
+    property <float> span: max(1.0, (root.maximum - root.minimum) * 1.0);
+    property <float> frac: clamp((root.value - root.minimum) * 1.0 / root.span, 0.0, 1.0);
+
+    function set-value(v: int) {
+        let clamped = max(root.minimum, min(root.maximum, v));
+        if root.value == clamped { return; }
+        root.value = clamped;
+        root.changed(root.value);
+    }
+
+    function set-from-x(x: length) {
+        root.set-value(round(root.minimum + clamp(x * 1.0 / root.width, 0.0, 1.0) * root.span));
+    }
+
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-set-value(v) => {
+        if (v.is-float()) { root.set-value(round(v.to-float())); }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.set-from-x(self.mouse-x); fs.focus(); }
+        moved => {
+            if (self.pressed) { root.set-from-x(self.mouse-x); }
+        }
+    }
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (!self.enabled) { return reject; }
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) { root.set-value(root.value + root.step); return accept; }
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.set-value(root.value - root.step); return accept; }
+            if (e.text == Key.Home) { root.set-value(root.minimum); return accept; }
+            if (e.text == Key.End) { root.set-value(root.maximum); return accept; }
+            reject
+        }
+    }
+
+    Rectangle {
+        x: 0;
+        y: (root.height - self.height) / 2;
+        width: root.width;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.control-line;
+    }
+    Rectangle {
+        x: 0;
+        y: (root.height - self.height) / 2;
+        width: root.width * root.frac;
+        height: 4px;
+        border-radius: 2px;
+        background: root.enabled ? Theme.accent : Theme.muted;
+    }
+    thumb := Rectangle {
+        x: clamp(root.width * root.frac - self.width / 2, 0, root.width - self.width);
+        y: (root.height - self.height) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: root.enabled ? Theme.accent : Theme.muted;
+    }
+    Ring { on: fs.has-focus; width: root.width; height: root.height; }
+}

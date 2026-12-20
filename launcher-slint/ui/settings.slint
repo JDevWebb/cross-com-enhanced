@@ -6,7 +6,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Type } from "theme.slint";
-import { Btn, Caps, Tag, Para, Field, LabelledField, Option, Choice, Tabs, Spinner, Switch, SettingRow, GroupLabel } from "widgets.slint";
+import { Btn, Caps, Tag, Para, Field, LabelledField, Option, Choice, Tabs, Spinner, Switch, SettingRow, GroupLabel, Slider } from "widgets.slint";
 import { DlcList, DlcNotice } from "dlc.slint";
 import { InfoView, ProfileRow, Platform } from "types.slint";
 import { AboutScreen } from "about.slint";
@@ -92,6 +92,8 @@ export component SettingsScreen inherits Rectangle {
     in-out property <bool> dx9;
     in-out property <bool> overlay;
     in-out property <int> overlay-key;
+    // The field of view, as a percentage of the game's own (100 to 175).
+    in-out property <int> fov-scale;
     // The game's text language, as an index into info.languages.
     in-out property <int> language;
     callback language-chosen(int);
@@ -313,6 +315,30 @@ export component SettingsScreen inherits Rectangle {
                             model: ["DirectX 11", "DirectX 9"];
                             current: root.dx9 ? 1 : 0;
                             chosen(i) => { root.dx9 = i == 1; root.options-changed(); }
+                        }
+                    }
+                    SettingRow {
+                        title: "Field of view";
+                        sub: "Widens what the game draws: 100% is the game's own view, 175% is 1.75 times it (a 45° view becomes about 79° vertically). The game's own view varies with the scene. Zoomed views such as the sniper scope stay as they are.";
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: end;
+                            Slider {
+                                label: "Field of view, percent of the game's own";
+                                minimum: 100;
+                                maximum: 175;
+                                step: 1;
+                                value <=> root.fov-scale;
+                                changed(v) => { root.fov-scale = v; root.options-changed(); }
+                            }
+                            Text {
+                                text: root.fov-scale + "%";
+                                color: Theme.fg;
+                                font-family: Type.mono;
+                                min-width: 44px;
+                                horizontal-alignment: end;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                     SettingRow {

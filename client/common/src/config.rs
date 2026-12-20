@@ -52,6 +52,10 @@ pub struct Config {
     pub overlay: bool,
     /// The key that opens the overlay's panel: `F1` to `F12`. An unknown name means F5.
     pub overlay_key: String,
+    /// The field of view, as a percentage of the game's own: 100 (the default) up to 175. It
+    /// scales the view the game's renderer projects (the launcher's and the overlay's field of
+    /// view slider); zoomed views such as the sniper scope are left alone.
+    pub fov_scale: u16,
     /// Send each run's log to the server after it (on unless set to false), with the Windows
     /// user name and the password taken out (see `runs`).
     pub send_logs: bool,
@@ -96,6 +100,7 @@ impl Default for Config {
             punkbuster_off: true,
             overlay: true,
             overlay_key: DEFAULT_OVERLAY_KEY.to_owned(),
+            fov_scale: DEFAULT_FOV_SCALE,
             send_logs: true,
             port_forwarding: true,
             peer_address: None,
@@ -115,6 +120,15 @@ impl Config {
 
 /// The overlay's key unless another is chosen.
 pub const DEFAULT_OVERLAY_KEY: &str = "F5";
+
+/// The field of view, in percent of the game's own: no change (the default), and the most the
+/// slider gives. A 45° vertical view (about 73° across at 16:9) becomes 78.8° vertically (about
+/// 111° across) at 175%; the game's own view varies a little with the scene.
+pub const MIN_FOV_SCALE: u16 = 100;
+/// The most the field of view can be widened to.
+pub const MAX_FOV_SCALE: u16 = 175;
+/// The field of view unless another is chosen: the game's own.
+pub const DEFAULT_FOV_SCALE: u16 = MIN_FOV_SCALE;
 
 /// The keys the overlay can open with, by name, with their Windows virtual-key codes.
 pub const OVERLAY_KEYS: [(&str, u16); 12] = [
@@ -148,6 +162,7 @@ pub fn is_intro_video(path: &str) -> bool {
 #[derive(Debug)]
 pub enum Error {
     Read(std::io::Error),
+    Write(std::io::Error),
     /// Only the message and the line: `toml`'s own error quotes the line, which may hold the
     /// password, and these errors go into the log players share.
     Parse {
@@ -162,6 +177,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Read(e) => write!(f, "couldn't read {FILE_NAME}: {e}"),
+            Error::Write(e) => write!(f, "couldn't write {FILE_NAME}: {e}"),
             Error::Parse { message, line: Some(line) } => write!(f, "{FILE_NAME} isn't valid at line {line}: {message}"),
             Error::Parse { message, line: None } => write!(f, "{FILE_NAME} isn't valid: {message}"),
             Error::Invalid(e) => write!(f, "{FILE_NAME}: {e}"),
@@ -205,6 +221,9 @@ impl Config {
                 return Err(Error::Invalid(format!("quick_match_min_players is {MIN_QUICK_MATCH_PLAYERS} to 12, not {n}")));
             }
         }
+        if !(MIN_FOV_SCALE..=MAX_FOV_SCALE).contains(&self.fov_scale) {
+            return Err(Error::Invalid(format!("fov_scale is {MIN_FOV_SCALE} to {MAX_FOV_SCALE}, not {}", self.fov_scale)));
+        }
         for (name, value) in [("username", &self.username), ("password", &self.password), ("cd_key", &self.cd_key)] {
             if value.len() > MAX_LOGIN_FIELD_LEN {
                 return Err(Error::Invalid(format!("{name} is longer than {MAX_LOGIN_FIELD_LEN} characters")));
@@ -235,6 +254,53 @@ impl Config {
             None
         }
     }
+
+    /// The field of view as the multiplier the client draws with: `fov_scale` / 100.
+    #[must_use]
+    pub fn fov_mul(&self) -> f32 {
+        f32::from(self.fov_scale) / 100.0
+    }
+}
+
+/// Writes `fov_scale` into the `crosscom.toml` in `game`, replacing that one line: what the
+/// overlay's field-of-view slider calls to keep a choice for the next run. The rest of the
+/// file (its comments and layout) is kept as it was. (The launcher writes the whole file
+/// itself.)
+pub fn save_fov_scale(game: &Path, percent: u16) -> Result<(), Error> {
+    if !(MIN_FOV_SCALE..=MAX_FOV_SCALE).contains(&percent) {
+        return Err(Error::Invalid(format!("fov_scale is {MIN_FOV_SCALE} to {MAX_FOV_SCALE}, not {percent}")));
+    }
+    let path = game.join(FILE_NAME);
+    let text = std::fs::read_to_string(&path).map_err(Error::Read)?;
+    // The file at hand must make a valid config before it's changed.
+    Config::parse(&text)?;
+
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(text.len() + 24);
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        let is_fov = !replaced && line.trim_start().strip_prefix("fov_scale").is_some_and(|rest| rest.trim_start().starts_with('='));
+        if is_fov {
+            out.push_str("fov_scale = ");
+            out.push_str(&percent.to_string());
+            if line.ends_with('\n') {
+                out.push_str(newline);
+            }
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(newline);
+        }
+        out.push_str(&format!("fov_scale = {percent}"));
+        out.push_str(newline);
+    }
+    // Whatever came out must still be the config it was, plus the choice.
+    Config::parse(&out)?;
+    std::fs::write(&path, out).map_err(Error::Write)
 }
 
 /// What every game token starts with (the server makes them: `crosscom-server`'s `accounts`).
@@ -404,5 +470,36 @@ mod tests {
         assert!(Config::parse("quick_match_min_players = 1").is_err());
         assert!(Config::parse("quick_match_min_players = 13").is_err());
         assert_eq!(Config::parse("").unwrap().quick_match_min_players, None);
+    }
+
+    #[test]
+    fn the_fov_is_one_hundred_to_one_hundred_and_seventy_five_percent() {
+        assert_eq!(Config::default().fov_scale, 100);
+        assert_eq!(Config::parse("fov_scale = 125").unwrap().fov_scale, 125);
+        assert!(Config::parse("fov_scale = 99").is_err());
+        assert!(Config::parse("fov_scale = 176").is_err());
+        assert!(Config::parse("fov_scale = -1").is_err());
+        assert_eq!(Config::parse("fov_scale = 175").unwrap().fov_mul(), 1.75);
+    }
+
+    #[test]
+    fn the_overlay_can_save_the_fov_and_keeps_the_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let before = "# a comment that stays\nusername = \"Kozak\"\nserver = \"example.net\"\nfov_scale = 100\n";
+        std::fs::write(dir.path().join(FILE_NAME), before).unwrap();
+        save_fov_scale(dir.path(), 160).unwrap();
+        let after = std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap();
+        assert_eq!(after, before.replace("fov_scale = 100", "fov_scale = 160"), "only that line changes");
+        let config = Config::load(dir.path()).unwrap();
+        assert_eq!(config.fov_scale, 160);
+        assert_eq!(config.username, "Kozak");
+        assert_eq!(config.server.as_deref(), Some("example.net"));
+        assert!(save_fov_scale(dir.path(), 200).is_err());
+
+        // A file from before the setting existed gets the line added.
+        std::fs::write(dir.path().join(FILE_NAME), "username = \"Kozak\"").unwrap();
+        save_fov_scale(dir.path(), 120).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().fov_scale, 120);
+        assert_eq!(std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap(), "username = \"Kozak\"\nfov_scale = 120\n");
     }
 }
