@@ -225,10 +225,11 @@ pub(crate) enum Event {
 pub(crate) struct Tracker {
     peers: HashMap<SocketAddrV4, Peer>,
     events: Vec<Event>,
-    /// The server's address: a port there is a player (through the relay) when the game sent
-    /// there first (the relay passes nothing on before both players have). One that sent first
-    /// is the server checking the game can be reached from outside (which the game answers):
-    /// those are in `checks`, and left out.
+    /// The server's address: a port there can be a player through a relay (the relay passes
+    /// nothing on before both players have), or the server checking the game can be reached
+    /// from outside (which the game answers). A port that sends a probe first is the check,
+    /// in `checks` and left out, until a message from or to it shows it is a player through a
+    /// relay on the server's own machine.
     server: Option<std::net::Ipv4Addr>,
     checks: std::collections::HashSet<SocketAddrV4>,
 }
@@ -245,15 +246,21 @@ impl Tracker {
         self.peers.get_mut(&peer)
     }
 
-    /// Whether `peer` is one already seen (sent to or heard from).
+    /// Whether `peer` is one already seen (sent to or heard from), a server check address
+    /// included: a packet to a check the game answers is not its first send to a new peer.
     pub(crate) fn knows(&self, peer: SocketAddrV4) -> bool {
-        self.peers.contains_key(&peer)
+        self.peers.contains_key(&peer) || self.checks.contains(&peer)
     }
 
     /// The game sent `packet` to `peer`.
     pub(crate) fn sent(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize) {
         if self.checks.contains(&peer) {
-            return;
+            // The game answers the server's reachability probes with a probe. Anything else sent
+            // to one is a player through a relay on the server's own machine, which sent first.
+            if is_probe(packet, size) {
+                return;
+            }
+            self.checks.remove(&peer);
         }
         let mut events = Vec::new();
         if let Some(p) = self.peer(peer, now, false) {
@@ -273,10 +280,16 @@ impl Tracker {
     pub(crate) fn heard(&mut self, peer: SocketAddrV4, now: Instant, packet: &[u8], size: usize) {
         // (A game's own port at the server's address is the hosting player's game, on its PC.)
         if Some(*peer.ip()) == self.server && peer.port() != crosscom_client_net::keep::GAME_PEER_PORT && !self.peers.contains_key(&peer) {
-            if self.checks.len() < MAX_PEERS {
-                self.checks.insert(peer);
+            // The server's reachability checks, and the game's answers, are probes. A message
+            // from such an address is a player through a relay on the server's own machine,
+            // who sent first: the relay passed its player's messages on before this game did.
+            if is_probe(packet, size) {
+                if self.checks.len() < MAX_PEERS {
+                    self.checks.insert(peer);
+                }
+                return;
             }
-            return;
+            self.checks.remove(&peer);
         }
         let Some(p) = self.peer(peer, now, true) else {
             return;
@@ -341,6 +354,12 @@ impl Tracker {
         }
         events
     }
+}
+
+/// Whether a packet is one of the games' own finding-each-other probes (14 bytes, `a5 00`
+/// sent or `a5 01` an answer), which the server's reachability checks are too.
+fn is_probe(packet: &[u8], size: usize) -> bool {
+    matches!(crate::wire::kind(packet, size), crate::wire::Kind::Probe { .. })
 }
 
 /// `d` for people, to a tenth of a second under a minute.
@@ -1321,10 +1340,14 @@ mod tests {
         t.set_server(Some("144.202.110.74".parse().unwrap()));
         let now = Instant::now();
         let check = at("144.202.110.74:52024");
-        t.heard(check, now, &[], 20);
-        t.sent(check, now + Duration::from_millis(50), &[], 20);
-        t.heard(check, now + Duration::from_millis(90), &[], 20);
+        let mut probe = [0xa5, 0, 0xe8, 0xaa, 0xaa, 0x3a, 0xa2, 0x75, 2, 0, 0, 0, 0, 0];
+        t.heard(check, now, &probe, 14);
+        probe[1] = 1;
+        t.sent(check, now + Duration::from_millis(50), &probe, 14);
+        probe[1] = 0;
+        t.heard(check, now + Duration::from_millis(90), &probe, 14);
         assert_eq!(t.tick(now + NO_ANSWER), vec![], "the server's check, answered by the game");
+        assert!(t.knows(check), "its answer isn't a first send to a new peer");
         // A player through the relay: the game sends to its relay URL first.
         let relayed = at("144.202.110.74:21300");
         t.sent(relayed, now, &[], 20);
@@ -1342,6 +1365,63 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn a_relay_on_the_servers_address_that_sent_first_is_a_player() {
+        let mut t = Tracker::default();
+        t.set_server(Some("144.202.110.74".parse().unwrap()));
+        let start = Instant::now();
+        let relay = at("144.202.110.74:21032");
+        // The relay forwards the other game's message before this game has sent there: a message
+        // isn't the server's reachability check (a probe), so the player is counted from the start.
+        t.heard(relay, start, &message(11), 20);
+        assert!(t.peers.contains_key(&relay), "not held as a server check");
+        assert!(!t.checks.contains(&relay));
+        t.sent(relay, start + Duration::from_millis(300), &message(8), 17);
+        let events = t.tick(start + Duration::from_secs(1));
+        assert!(events.contains(&Event::Trying { peer: relay, heard_first: true }), "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::FirstPacket { .. })).count(), 2, "{events:?}");
+        assert!(t.knows(relay), "later sends to it are no longer first sends");
+    }
+
+    #[test]
+    fn a_server_check_that_turns_out_to_be_a_relay_is_a_player() {
+        let mut t = Tracker::default();
+        t.set_server(Some("144.202.110.74".parse().unwrap()));
+        let start = Instant::now();
+        let relay = at("144.202.110.74:21032");
+        let probe = [0xa5, 0, 0xe8, 0xaa, 0xaa, 0x3a, 0xa2, 0x75, 2, 0, 0, 0, 0, 0];
+        // A probe first looks like the server's check: the game's answer to it is left out.
+        t.heard(relay, start, &probe, 14);
+        t.sent(relay, start + Duration::from_millis(50), &probe, 14);
+        assert!(t.checks.contains(&relay));
+        assert_eq!(t.tick(start + Duration::from_millis(100)), vec![]);
+        // A message arrives from it: it's a player through a relay on the server's own machine.
+        t.heard(relay, start + Duration::from_millis(200), &message(11), 20);
+        assert!(t.peers.contains_key(&relay));
+        assert!(!t.checks.contains(&relay));
+        t.sent(relay, start + Duration::from_millis(300), &message(11), 20);
+        let events = t.tick(start + Duration::from_secs(1));
+        assert!(events.contains(&Event::Trying { peer: relay, heard_first: true }), "{events:?}");
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::FirstPacket { .. })).count(), 2, "{events:?}");
+    }
+
+    #[test]
+    fn a_message_sent_to_a_server_check_address_shows_a_player_through_its_relay() {
+        let mut t = Tracker::default();
+        t.set_server(Some("144.202.110.74".parse().unwrap()));
+        let start = Instant::now();
+        let relay = at("144.202.110.74:21032");
+        let probe = [0xa5, 0, 0xe8, 0xaa, 0xaa, 0x3a, 0xa2, 0x75, 2, 0, 0, 0, 0, 0];
+        t.heard(relay, start, &probe, 14);
+        assert!(t.checks.contains(&relay));
+        t.sent(relay, start + Duration::from_millis(100), &message(11), 20);
+        assert!(t.peers.contains_key(&relay));
+        assert!(!t.checks.contains(&relay));
+        let events = t.tick(start + Duration::from_secs(1));
+        assert!(events.contains(&Event::Trying { peer: relay, heard_first: false }), "{events:?}");
+        assert!(t.knows(relay));
     }
 
     /// A message between games of `body` bytes after its 9-byte head (see `wire.rs`).
