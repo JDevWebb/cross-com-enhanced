@@ -30,6 +30,12 @@ copy):
   `warn!`, instead of logging `Render error: ...` on every `Present`. The hook still calls the
   game's `Present` through the trampoline; the device is not recreated. The check is
   `device_lost`, a pure helper unit-tested in the file.
+- That warning also names what `ID3D11Device::GetDeviceRemovedReason` says became of the device
+  (`DXGI_ERROR_DEVICE_HUNG` for a GPU timeout, a reset, a driver internal error, ...): the failed
+  `Present`'s `DXGI_ERROR_DEVICE_REMOVED` is the same for all of them. When the overlay starts
+  it logs the adapter the game draws on (`Overlay: DirectX 11 adapter: <name> (vendor ..., device
+  ..., N MiB video memory)`), so a player's report names the graphics hardware. Both are only
+  log lines; the helpers `removed_reason_name` and `adapter_name` are unit-tested.
 - Other render errors (for example a pipeline that stays locked) are logged for the first
   occurrence and then every 600th, so a stuck error can't fill the log at one line per frame.
   The "Could not lock pipeline" message is carried by the error the caller logs; the check is

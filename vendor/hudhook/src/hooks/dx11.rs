@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGISwapChain, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_SWAP_CHAIN_DESC,
+    IDXGIDevice, IDXGISwapChain, DXGI_ADAPTER_DESC, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_SWAP_CHAIN_DESC,
     DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
@@ -72,7 +73,9 @@ unsafe fn init_pipeline(swap_chain: &IDXGISwapChain) -> Result<Mutex<Pipeline<D3
     let hwnd = util::try_out_param(|v| swap_chain.GetDesc(v)).map(|desc| desc.OutputWindow)?;
 
     let mut ctx = Context::create();
-    let engine = D3D11RenderEngine::new(&swap_chain.GetDevice()?, &mut ctx)?;
+    let device = swap_chain.GetDevice()?;
+    log_adapter(&device);
+    let engine = D3D11RenderEngine::new(&device, &mut ctx)?;
 
     let Some(render_loop) = RENDER_LOOP.take() else {
         error!("Render loop not yet initialized");
@@ -105,6 +108,53 @@ fn render(swap_chain: &IDXGISwapChain) -> Result<()> {
     Ok(())
 }
 
+/// The DXGI adapter's name: the NUL-terminated UTF-16 string in [`DXGI_ADAPTER_DESC`].
+fn adapter_name(desc: &DXGI_ADAPTER_DESC) -> String {
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    String::from_utf16_lossy(&desc.Description[..end])
+}
+
+/// Says which adapter the game draws on when the overlay starts: a report then names a player's
+/// graphics hardware without asking, and two players hitting the same removal can be compared.
+fn log_adapter(device: &ID3D11Device) {
+    unsafe {
+        let Ok(dxgi) = device.cast::<IDXGIDevice>() else { return };
+        let Ok(adapter) = dxgi.GetAdapter() else { return };
+        let mut desc = DXGI_ADAPTER_DESC::default();
+        if adapter.GetDesc(&mut desc).is_ok() {
+            info!(
+                "Overlay: DirectX 11 adapter: {} (vendor {:04x}, device {:04x}, {} MiB video memory)",
+                adapter_name(&desc),
+                desc.VendorId,
+                desc.DeviceId,
+                desc.DedicatedVideoMemory / (1024 * 1024)
+            );
+        }
+    }
+}
+
+/// Why Windows says the device was removed: `ID3D11Device::GetDeviceRemovedReason`'s code, where
+/// the failed call's `DXGI_ERROR_DEVICE_REMOVED` is the same for a GPU timeout, a reset and a
+/// driver error. `None` when Windows says the device isn't removed.
+fn removed_reason(device: &ID3D11Device) -> Option<HRESULT> {
+    unsafe { device.GetDeviceRemovedReason().err().map(|e| e.code()) }
+}
+
+/// The name of a `GetDeviceRemovedReason` code, for the log line.
+fn removed_reason_name(code: HRESULT) -> &'static str {
+    if code == DXGI_ERROR_DEVICE_HUNG {
+        "DXGI_ERROR_DEVICE_HUNG"
+    } else if code == DXGI_ERROR_DEVICE_RESET {
+        "DXGI_ERROR_DEVICE_RESET"
+    } else if code == DXGI_ERROR_DRIVER_INTERNAL_ERROR {
+        "DXGI_ERROR_DRIVER_INTERNAL_ERROR"
+    } else if code == DXGI_ERROR_DEVICE_REMOVED {
+        "DXGI_ERROR_DEVICE_REMOVED"
+    } else {
+        "unknown"
+    }
+}
+
 unsafe extern "system" fn dxgi_swap_chain_present_impl(
     swap_chain: IDXGISwapChain,
     sync_interval: u32,
@@ -117,7 +167,17 @@ unsafe extern "system" fn dxgi_swap_chain_present_impl(
         if let Err(e) = render(&swap_chain) {
             if device_lost(e.code()) {
                 RENDERING_DISABLED.store(true, Ordering::Release);
-                warn!("Overlay rendering off for the rest of the session: the DirectX 11 device was removed or reset ({e:?})");
+                let reason = swap_chain.GetDevice().ok().and_then(|device| removed_reason(&device));
+                match reason {
+                    Some(code) => warn!(
+                        "Overlay rendering off for the rest of the session: the DirectX 11 device was removed or reset ({e:?}); GetDeviceRemovedReason: 0x{:08X} ({})",
+                        code.0 as u32,
+                        removed_reason_name(code)
+                    ),
+                    None => warn!(
+                        "Overlay rendering off for the rest of the session: the DirectX 11 device was removed or reset ({e:?}); GetDeviceRemovedReason gave no reason"
+                    ),
+                }
             } else {
                 let n = RENDER_ERRORS.fetch_add(1, Ordering::Relaxed) + 1;
                 if render_error_logged(n) {
@@ -314,5 +374,23 @@ mod tests {
         assert!(!render_error_logged(RENDER_ERROR_EVERY - 1));
         assert!(render_error_logged(RENDER_ERROR_EVERY));
         assert!(render_error_logged(RENDER_ERROR_EVERY * 2));
+    }
+
+    #[test]
+    fn a_removed_device_says_why() {
+        assert_eq!(removed_reason_name(DXGI_ERROR_DEVICE_HUNG), "DXGI_ERROR_DEVICE_HUNG");
+        assert_eq!(removed_reason_name(DXGI_ERROR_DEVICE_RESET), "DXGI_ERROR_DEVICE_RESET");
+        assert_eq!(removed_reason_name(DXGI_ERROR_DRIVER_INTERNAL_ERROR), "DXGI_ERROR_DRIVER_INTERNAL_ERROR");
+        assert_eq!(removed_reason_name(DXGI_ERROR_DEVICE_REMOVED), "DXGI_ERROR_DEVICE_REMOVED");
+        assert_eq!(removed_reason_name(E_FAIL), "unknown");
+    }
+
+    #[test]
+    fn an_adapter_name_ends_at_its_nul() {
+        let mut desc = DXGI_ADAPTER_DESC::default();
+        for (slot, unit) in desc.Description.iter_mut().zip("Test GPU".encode_utf16()) {
+            *slot = unit;
+        }
+        assert_eq!(adapter_name(&desc), "Test GPU");
     }
 }
